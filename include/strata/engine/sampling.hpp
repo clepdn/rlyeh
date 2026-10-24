@@ -119,6 +119,51 @@ struct SamplingHistory {
     std::span<const std::uint32_t> tokens;
 };
 
+// One step's candidates and scores, materialized before any draw.
+//
+// Every stage that only penalizes, reorders or removes candidates has already
+// run, so what remains of the step is: an optional XTC branch chosen by one
+// uniform, then the future-entropy blend, then the draw itself -- argmax at
+// temperature 0, Gumbel-max otherwise, over `scores[token] / temperature` in
+// `candidates` order. `sample_logits` performs exactly that; callers that need
+// the distribution rather than a draw (speculative verification) ask for it
+// with sampling_probabilities(), so the two cannot drift apart.
+//
+// `candidates` is ordered the way the draw visits it, which is also the order
+// ties resolve in: descending score with the lower token id first where a
+// truncation stage ranked them, ascending id otherwise.
+struct SamplingDecision {
+    // Draw-space score per vocabulary id.
+    std::vector<double> scores;
+    // The tokens the draw visits, in order. Never empty for non-empty logits.
+    std::vector<std::uint32_t> candidates;
+    // The candidate set after XTC removes the above-threshold tokens. Empty
+    // when the branch cannot change the outcome, so the base set carries the
+    // whole distribution.
+    std::vector<std::uint32_t> xtc_candidates;
+    // Set when the step draws one uniform before the candidate loop and
+    // switches to xtc_candidates when it lands below xtc_probability.
+    bool xtc_draws{};
+    double xtc_probability{};
+    // Normalizer over the whole vocabulary, when a stage needed one.
+    double log_total{};
+    double temperature{1.0};
+};
+
+// Everything in sample_logits() that does not draw. The future-entropy stage
+// is the exception: it runs after the XTC branch and needs the lookahead, so
+// sample_logits applies it to `decision.candidates` itself.
+[[nodiscard]] ValidationResult prepare_sampling_decision(
+    std::span<const float> logits, const SamplingOptions& options,
+    const SamplingHistory& history, SamplingDecision& decision);
+
+// Materializes the distribution `decision` draws from as dense probabilities
+// over the vocabulary: the XTC mixture when that branch can fire, the single
+// candidate set otherwise, and a one-hot row for a greedy decision. `out` must
+// have one entry per score; the entries sum to 1.
+void sampling_probabilities(const SamplingDecision& decision,
+                            std::span<double> probabilities);
+
 // `logprob` and `top` are the model's natural log probabilities: computed from
 // the unmodified logits, before penalties, truncation, and temperature. They
 // describe the model, not the sampler settings, so they stay comparable across

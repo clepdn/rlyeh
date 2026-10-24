@@ -63,6 +63,7 @@ add_library(strata_platform STATIC
     src/platform/compressed_tensors.cpp
     src/platform/diagnostics.cpp
     src/platform/diagnostics_json.cpp
+    src/platform/gguf.cpp
     src/platform/hardware_profile.cpp
     src/platform/json_cursor.cpp
     src/platform/numa_topology.cpp
@@ -125,6 +126,14 @@ add_library(strata_models STATIC
     src/models/kimi_k3/kimi_k3_executor.cpp
     src/models/laguna/laguna_executor.cpp
     src/models/inkling/inkling_executor.cpp
+    src/models/qwen4exp/qwen4exp_executor.cpp
+    src/models/qwen4exp/qwen4exp_runtime.cpp
+    src/models/flint/flint_executor.cpp
+    src/models/flint/flint_runtime.cpp
+    src/models/flint/flint_checkpoint.cpp
+    src/models/flint/flint_routing.cpp
+    src/models/flint/flint_speculation.cpp
+    src/models/flint/flint_cpu_experts.cpp
     src/models/glm52/glm52_ops.cpp
     src/models/gemma4/gemma4_ops.cpp
     src/models/gemma4/gemma4_checkpoint.cpp
@@ -173,6 +182,76 @@ add_library(strata_models STATIC
 )
 target_include_directories(strata_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_models PUBLIC strata_engine)
+
+# Qwen4-Exp device kernels. Independent of the shared CUDA backend so the model
+# can be built for architectures that backend does not target (Turing SM75).
+# Without a CUDA compiler the stub is linked; it fails every entry point and
+# never computes on the host.
+option(STRATA_ENABLE_QWEN4EXP_CUDA "Build the Qwen4-Exp CUDA kernels" ON)
+set(STRATA_QWEN4EXP_CUDA_ARCHITECTURES "75;86" CACHE STRING
+    "CUDA architectures for the Qwen4-Exp kernels")
+if(STRATA_ENABLE_QWEN4EXP_CUDA AND NOT CMAKE_CUDA_COMPILER)
+    check_language(CUDA)
+endif()
+if(STRATA_ENABLE_QWEN4EXP_CUDA AND CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    # Link the device archive with the host toolchain only. nvcc's host
+    # compiler may come from a different C library build (as on NixOS, where
+    # it does); inheriting its implicit link directories would bind the
+    # executable to that libc at run time.
+    set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "")
+    set(CMAKE_CUDA_IMPLICIT_LINK_LIBRARIES "")
+    find_package(CUDAToolkit REQUIRED)
+    find_package(Threads REQUIRED)
+    add_library(strata_qwen4exp_device STATIC
+        src/models/qwen4exp/qwen4exp_device.cu
+)
+    target_include_directories(strata_qwen4exp_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_property(TARGET strata_qwen4exp_device PROPERTY CUDA_ARCHITECTURES ${STRATA_QWEN4EXP_CUDA_ARCHITECTURES})
+    set_property(TARGET strata_qwen4exp_device PROPERTY CUDA_STANDARD 17)
+    set_property(TARGET strata_qwen4exp_device PROPERTY CUDA_RUNTIME_LIBRARY None)
+    set_property(TARGET strata_qwen4exp_device PROPERTY POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(strata_qwen4exp_device PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+    target_link_libraries(strata_qwen4exp_device PUBLIC
+        "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata_qwen4exp_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
+    target_link_libraries(strata_models PUBLIC strata_qwen4exp_device)
+else()
+    target_sources(strata_models PRIVATE src/models/qwen4exp/qwen4exp_device_stub.cpp)
+endif()
+
+# Flint device kernels. Private for the same reason as Qwen4-Exp's: the shared
+# backend targets SM86/SM120, and the local card is Turing (SM75). Without a
+# CUDA compiler the stub is linked; it fails every entry point and never
+# computes on the host.
+option(STRATA_ENABLE_FLINT_CUDA "Build the Flint CUDA kernels" ON)
+set(STRATA_FLINT_CUDA_ARCHITECTURES "75" CACHE STRING
+    "CUDA architectures for the Flint kernels (RTX 2080 SUPER is SM75)")
+if(STRATA_ENABLE_FLINT_CUDA AND NOT CMAKE_CUDA_COMPILER)
+    check_language(CUDA)
+endif()
+if(STRATA_ENABLE_FLINT_CUDA AND CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "")
+    set(CMAKE_CUDA_IMPLICIT_LINK_LIBRARIES "")
+    find_package(CUDAToolkit REQUIRED)
+    find_package(Threads REQUIRED)
+    add_library(strata_flint_device STATIC
+        src/models/flint/flint_device.cu
+)
+    target_include_directories(strata_flint_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_property(TARGET strata_flint_device PROPERTY CUDA_ARCHITECTURES ${STRATA_FLINT_CUDA_ARCHITECTURES})
+    set_property(TARGET strata_flint_device PROPERTY CUDA_STANDARD 17)
+    set_property(TARGET strata_flint_device PROPERTY CUDA_RUNTIME_LIBRARY None)
+    set_property(TARGET strata_flint_device PROPERTY POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(strata_flint_device PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+    target_link_libraries(strata_flint_device PUBLIC
+        "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata_flint_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
+    target_link_libraries(strata_models PUBLIC strata_flint_device)
+else()
+    target_sources(strata_models PRIVATE src/models/flint/flint_device_stub.cpp)
+endif()
 
 add_library(strata_app STATIC
     src/app/runtime.cpp
@@ -401,6 +480,13 @@ if(BUILD_TESTING)
         tests/test_inkling_ops.cpp
         tests/test_inkling_checkpoint.cpp
         tests/test_inkling_runtime.cpp
+        tests/test_qwen4exp.cpp
+        tests/test_flint_device.cpp
+        tests/test_flint.cpp
+        tests/test_flint_speculation.cpp
+        tests/test_flint_cpu_experts.cpp
+        tests/test_flint_gguf.cpp
+        tests/test_gguf.cpp
         tests/test_deepseek_manifest.cpp
         tests/test_deepseek_rank_shard.cpp
         tests/test_deepseek_rank_local_topology.cpp

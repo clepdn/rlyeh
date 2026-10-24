@@ -73,12 +73,18 @@ LAYER_ORDER = [
     "strata_device",
     "strata_kernels",
     "strata_engine",
+    # Model-specific CUDA kernels built outside the shared device backend
+    # (they target architectures it does not, e.g. Turing). Ranked just
+    # below the models tier that is its only consumer.
+    "strata_qwen4exp_device",
+    "strata_flint_device",
     "strata_models",
     "strata_app",
 ]
 
 MODEL_IDENTIFIERS = (
-    "dsv4", "deepseek", "glm", "gemma", "kimi", "laguna", "inkling",
+    "dsv4", "deepseek", "glm", "gemma", "kimi", "laguna", "inkling", "qwen4exp",
+    "flint",
 )
 NO_MODEL_TARGETS = {
     "strata_platform", "strata_device", "strata_kernels", "strata_engine",
@@ -117,6 +123,10 @@ HEADER_OVERRIDES = {
     "model_executor.hpp": "strata_engine",
     "lru_residency.hpp": "strata_engine",
     "quantization.hpp": "strata_platform",
+    # Header-only by construction: the cache has no flint_cache.cpp, so the
+    # same-basename rule that assigns flint_runtime.hpp/flint_checkpoint.hpp
+    # and friends leaves it unowned -- and an unowned header is not scanned.
+    "flint_cache.hpp": "strata_models",
     # model.hpp and checkpoint.hpp each have a same-basename .cpp assigned to
     # strata_models below, so neither needs an override; listed here only as
     # a note that both were checked, not assumed, given the misleading names.
@@ -129,6 +139,7 @@ LOCAL_HEADER_OVERRIDES = {
     "cuda_stats_delta.hpp": "strata_device",
     "inkling_unicode.hpp": "strata_models",
     "laguna_unicode.hpp": "strata_models",
+    "flint_unicode.hpp": "strata_models",
     "executor_support.hpp": "strata_models",
 }
 

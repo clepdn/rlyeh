@@ -32,6 +32,8 @@ enum class PlacementModel : std::uint8_t {
     KimiK3,
     Laguna,
     Inkling,
+    Qwen4Exp,
+    Flint,
 };
 
 enum class PlacementTier : std::uint8_t {

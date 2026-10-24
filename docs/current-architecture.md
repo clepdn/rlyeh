@@ -16,7 +16,7 @@ strata_device     the CUDA backend, or its error-returning stub
 strata_kernels    CPU reference kernels (Q4, INT4 group-128, attention)
 strata_engine     placement solver and cache, residency, sampling, chat and
                   session support, the model registry
-strata_models     seven models, one directory each, plus the shared checkpoint
+strata_models     nine models, one directory each, plus the shared checkpoint
                   reader, tokenizer and placement inventories
 strata_app        RuntimeSession and the OpenAI protocol
 ```
@@ -26,7 +26,7 @@ strata_app        RuntimeSession and the OpenAI protocol
 `strata_models` under `--whole-archive`; see "Model registration" below.
 
 `src/` mirrors this: `src/platform/`, `src/engine/`, `src/app/`, and
-`src/models/{deepseek,glm52,glm53,gemma4,kimi_k3,laguna,inkling,common}/`. Headers mirror
+`src/models/{deepseek,glm52,glm53,gemma4,kimi_k3,laguna,inkling,qwen4exp,flint,common}/`. Headers mirror
 the same ownership under `include/strata/{platform,device,kernels,engine,app}`
 and `include/strata/models/<model>/`. They are private application interfaces:
 their headers and libraries are not installed, and no source or ABI
@@ -40,6 +40,10 @@ fragments under `kernels/cuda/detail/`: lifecycle/core, dense pages, indexing,
 flash/prepared attention, mHC, absorbed attention, matmul/layout, and
 MoE/statistics. The sole Marlin import is `kernels/cuda/marlin_adapter.cu`;
 vendored paths do not leak into the rest of production code.
+
+Qwen4Exp and Flint additionally own model-local CUDA libraries below
+`strata_models`, with matching no-CUDA stubs. Flint's private target defaults to
+SM75 and does not require the shared CUDA backend to target Turing.
 
 ### The layering is enforced, not asserted
 
@@ -80,7 +84,7 @@ string-to-enum chain.
 `--whole-archive` on `strata_models` is load-bearing: a static library drops
 any member nothing references, and nothing references a self-registering
 translation unit by definition. `strata_app` links ahead of it because `ld`
-resolves in one pass. A test asserts all seven models are registered, because
+resolves in one pass. A test asserts all nine models are registered, because
 without the flag `find_model` returns null for every model and the rest of the
 suite still passes.
 
@@ -114,6 +118,13 @@ short convolutions row-serial — both carry row-ordered state — and batches t
 routed MoE expert-major between them; it is bit-identical to its
 token-at-a-time path and defaults off pending measurement.
 
+Flint performs token-serial prefill and decode with a BF16 resident spine and
+BF16 KV. Routed experts stream through bounded pinned-RAM and VRAM caches from
+the original Safetensors shards, using aligned direct reads where supported.
+Routing is exact by default; optional protected resident-expert substitution
+changes decode routes only, with the approximation and cache counters printed
+explicitly. See [operator controls](cli.md#flint-expert-offloading).
+
 Each executor performs its own exact attention, router, shared-expert,
 routed-expert, residual and cache-state transitions. They share lifecycle,
 device planning, storage I/O, route tracing, numerical primitives, chat-prompt
@@ -140,9 +151,9 @@ them on.
 
 Not yet portable: `CudaBackend` is concrete with no virtual members, the CPU
 fallback is a hand-mirrored stub that every new method must be added to twice,
-`CUDA_ARCHITECTURES` is `86 120`, and eleven SM86 gates sit on DeepSeek's
-device paths. A different NVIDIA architecture is an edit; a different vendor is
-not.
+the shared backend's `CUDA_ARCHITECTURES` is `86 120`, and eleven SM86 gates sit
+on DeepSeek's device paths. The model-local Qwen4Exp/Flint CUDA targets cover
+SM75 separately; there is no non-NVIDIA backend in this tree.
 
 ## Equivalence oracle
 
@@ -150,7 +161,7 @@ not.
 present) runs Gemma 4 against `tests/fixtures/gemma4/layer-hash-trace.json` —
 a per-layer hidden-state hash plus per-operation hashes over a fixed prompt.
 The types are model-neutral (`include/strata/platform/diagnostics.hpp`); DeepSeek emits
-the same records, and the remaining five models do not yet.
+the same records; the other adapters do not all emit them.
 
 Its limits, stated because a gate nobody understands is worse than none: it
 covers **prefill only** — once the device KV path engages, a whole device's

@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace strata {
 namespace {

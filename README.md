@@ -36,7 +36,7 @@ make check                       # build and run the test suite
 ```
 
 `--model-type` is one of `gemma4`, `deepseek`, `glm`, `glm53`, `laguna`,
-`inkling`, `kimi-k3`. Add `--devices 0,1` to pin GPUs, `--admission-only --json` to print
+`inkling`, `kimi-k3`, `qwen4exp`, `flint`. Add `--devices 0,1` to pin GPUs, `--admission-only --json` to print
 the placement plan without loading anything.
 
 There is also an OpenAI-compatible server (`strata-server`).
@@ -52,7 +52,9 @@ There is also an OpenAI-compatible server (`strata-server`).
 | **Inkling Small** | 42 layers, 256 experts + 2 sinks, top-6, no rotary | NVFP4 or MXFP4 experts, BF16 elsewhere | Experts stream from RAM |
 | **GLM-5.2** | 78 layers, 256 experts, top-8 | INT4 group-128, W4A16 | Exceeds combined memory; I/O-dependent |
 | **GLM-5.3-Flash** | 45 layers, 3 KDA : 1 sparse MLA, 288 experts + 1 shared, top-8 | FP8 E4M3 block-128, or MXFP4 / NVFP4 routed experts with BF16 shared experts | Text-only; automatic release selection, exact through 2,048 tokens; **3.88 tok/s MXFP4 decode** |
+| **Qwen3.8-Flash-Next** | 48 layers 3 Gated DeltaNet : 1 QSA sparse attention, 512 experts + 1 shared, top-10, 4-stream hyper-connections, n-gram PLE | NVFP4 experts (CSF-compressed scales), MXFP8 spine | On one 8 GiB RTX 2080 SUPER: spine in VRAM, experts stream NVMe → RAM → VRAM; **~8 tok/s decode** ([runbook](docs/models/qwen4exp.md)) |
 | **Kimi-K3** | 93 layers, 3 KDA : 1 gated MLA, 896 experts, top-16 | MXFP4 experts, BF16 elsewhere | 1.45 TB; I/O-dependent, 38.6 s/step. Vision not implemented |
+| **Flint** | 49 layers, 256 experts + 1 shared, top-6, hybrid full/sliding attention with learned sinks | BF16 Safetensors or official NVFP4 GGUF; BF16 KV, FP32 activations | One 8 GiB SM75 GPU: resident spine, exclusive VRAM/RAM expert caches over NVMe, graph-captured GPU-routed decode and hybrid CPU/GPU prefill with RAM-tier experts computed on the CPU; NVFP4 **~79–88 tok/s warm decode** exact at 1–2k context (67 at 16k), ~105 with opt-in substitution; prefill ~330–345 tok/s at 1–2k, 291 at 16k ([usage](docs/cli.md#flint-expert-offloading)) |
 
 Each runs its declared semantics as-is — hybrid compressed attention and
 manifold-constrained hyper-connections for DeepSeek, Kimi Delta Attention and

@@ -3,6 +3,7 @@
 #include "strata/engine/sampling.hpp"
 #include "strata/engine/runtime_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -612,4 +613,199 @@ TEST_CASE("UTF-8 streaming withholds incomplete code points") {
     REQUIRE(strata::complete_utf8_prefix(first) == 1U);
     REQUIRE(strata::complete_utf8_prefix(first + "\x83") == 4U);
     REQUIRE(strata::complete_utf8_prefix("\xC0\x80") == std::string_view::npos);
+}
+
+TEST_CASE("seeded sampling is pinned to a golden token stream") {
+    // Regression pin for the sampler's RNG stream and every stage that feeds
+    // it. The transform pipeline is shared with speculative verification
+    // (prepare_sampling_decision), so a refactor there must not move what a
+    // seeded decode produces: one generator per case, eight consecutive draws.
+    const std::array<float, 12> logits{2.4F, 1.9F, 1.1F, 0.7F, 0.35F, -0.2F,
+                                       -0.6F, -1.2F, -1.9F, 0.05F, 1.55F, -2.6F};
+    const std::array<std::uint32_t, 10> history{6U, 1U, 1U, 7U, 2U, 2U, 9U, 1U, 4U, 0U};
+    std::array<std::uint32_t, 12> counts{};
+    for (const auto token : history) ++counts[token];
+    counts[3] += 2U;
+
+    const strata::FutureEntropyEvaluator lookahead =
+        [](std::span<const std::uint32_t> candidates, std::uint32_t,
+           std::span<double> entropy) {
+            for (std::size_t index = 0U; index < candidates.size(); ++index) {
+                entropy[index] = 0.1 + 0.13 * static_cast<double>(index);
+            }
+            return strata::ValidationResult{};
+        };
+
+    struct GoldenCase {
+        const char* name;
+        strata::SamplingOptions options;
+        bool future_entropy;
+    };
+    std::vector<GoldenCase> cases;
+    {
+        strata::SamplingOptions options;
+        options.temperature = 0.8;
+        cases.push_back({"plain temperature", options, false});
+    }
+    cases.push_back({"greedy", strata::greedy_sampling(), false});
+    {
+        strata::SamplingOptions options;
+        options.temperature = 1.0;
+        options.top_k = 5U;
+        cases.push_back({"top_k", options, false});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 0.9;
+        options.top_p = 0.6;
+        cases.push_back({"top_p", options, false});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 1.2;
+        options.min_p = 0.1;
+        options.frequency_penalty = 0.3;
+        cases.push_back({"min_p and frequency", options, false});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 1.0;
+        options.typical_p = 0.8;
+        cases.push_back({"typical_p", options, false});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 0.7;
+        options.presence_penalty = 0.5;
+        options.frequency_penalty = 0.2;
+        options.repetition_penalty = 1.1;
+        options.no_repeat_ngram = 3U;
+        options.dry_multiplier = 0.9;
+        options.dry_allowed_length = 2U;
+        options.logit_bias = {{2U, 0.7}, {9U, -1.5}};
+        cases.push_back({"penalties, dry, ban, bias", options, false});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 0.85;
+        options.top_k = 8U;
+        options.xtc_probability = 0.4;
+        options.xtc_threshold = 0.1;
+        cases.push_back({"xtc", options, false});
+    }
+    {
+        strata::SamplingOptions options = strata::greedy_sampling();
+        options.xtc_probability = 0.5;
+        options.xtc_threshold = 0.1;
+        cases.push_back({"greedy with xtc", options, false});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 1.0;
+        options.min_p = 0.05;
+        options.future_entropy_candidates = 3U;
+        options.future_entropy_alpha = 0.5;
+        options.future_entropy_top_n = 5U;
+        cases.push_back({"future entropy", options, true});
+    }
+    {
+        strata::SamplingOptions options;
+        options.temperature = 1.3;
+        options.top_logprobs = 3U;
+        options.return_logprobs = true;
+        cases.push_back({"reporting", options, false});
+    }
+
+    // Eight draws per case from one generator seeded with 20'260'1022.
+    const std::vector<std::vector<std::uint32_t>> golden{
+        {0U, 1U, 10U, 1U, 2U, 1U, 0U, 0U},   // plain temperature
+        {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U},     // greedy
+        {0U, 0U, 2U, 1U, 2U, 10U, 3U, 0U},    // top_k
+        {0U, 0U, 1U, 0U, 1U, 1U, 0U, 10U},    // top_p
+        {0U, 10U, 10U, 10U, 10U, 0U, 5U, 1U}, // min_p and frequency
+        {10U, 10U, 0U, 0U, 0U, 0U, 0U, 10U},  // typical_p
+        {0U, 1U, 10U, 0U, 2U, 1U, 0U, 10U},   // penalties, dry, ban, bias
+        {0U, 4U, 1U, 1U, 0U, 4U, 1U, 1U},     // xtc
+        {0U, 0U, 10U, 0U, 10U, 0U, 10U, 10U}, // greedy with xtc
+        {0U, 10U, 1U, 10U, 1U, 1U, 10U, 10U}, // future entropy
+        {0U, 1U, 10U, 1U, 2U, 1U, 0U, 3U},    // reporting
+    };
+    REQUIRE(golden.size() == cases.size());
+
+    const strata::SamplingHistory sampling_history{counts, history};
+    for (std::size_t index = 0U; index < cases.size(); ++index) {
+        std::mt19937_64 generator(20'260'1022ULL);
+        std::vector<std::uint32_t> observed;
+        for (std::size_t draw = 0U; draw < golden[index].size(); ++draw) {
+            const auto sampled = strata::sample_logits(
+                logits, cases[index].options, sampling_history, generator,
+                cases[index].future_entropy ? lookahead
+                                            : strata::FutureEntropyEvaluator{});
+            REQUIRE(sampled.ok());
+            observed.push_back(sampled.token);
+        }
+        REQUIRE((observed == golden[index]));
+    }
+}
+
+TEST_CASE("the materialized distribution is what the draw visits") {
+    // prepare_sampling_decision + sampling_probabilities is the interface
+    // speculative verification draws from; it has to agree with the sampler's
+    // own draws token for token in distribution, including the XTC mixture.
+    const std::array<float, 6> logits{2.0F, 1.4F, 0.6F, 0.0F, -0.9F, 1.0F};
+    const std::array<std::uint32_t, 6> history{1U, 3U, 1U, 4U, 1U};
+    strata::SamplingOptions options;
+    options.temperature = 0.9;
+    options.top_k = 5U;
+    options.xtc_probability = 0.4;
+    options.xtc_threshold = 0.1;
+    const strata::SamplingHistory sampling_history{{}, history};
+
+    strata::SamplingDecision decision;
+    const auto prepared = strata::prepare_sampling_decision(
+        logits, options, sampling_history, decision);
+    REQUIRE(prepared.ok());
+    REQUIRE(decision.scores.size() == logits.size());
+    REQUIRE(!decision.candidates.empty());
+
+    std::array<double, 6> probabilities{};
+    strata::sampling_probabilities(decision, probabilities);
+    double mass = 0.0;
+    for (const auto value : probabilities) {
+        REQUIRE(value >= 0.0);
+        mass += value;
+    }
+    REQUIRE(std::abs(mass - 1.0) < 1e-9);
+
+    // Only the survivors carry mass, and the draw agrees at scale.
+    for (std::uint32_t token = 0U; token < logits.size(); ++token) {
+        if (probabilities[token] == 0.0) continue;
+        REQUIRE(std::find(decision.candidates.begin(), decision.candidates.end(), token) !=
+                decision.candidates.end());
+    }
+    constexpr std::size_t kDraws = 40'000U;
+    std::mt19937_64 generator(23U);
+    std::array<std::size_t, 6> tally{};
+    for (std::size_t draw = 0U; draw < kDraws; ++draw) {
+        ++tally[strata::sample_logits(logits, options, sampling_history, generator).token];
+    }
+    for (std::uint32_t token = 0U; token < logits.size(); ++token) {
+        const double observed = static_cast<double>(tally[token]) / kDraws;
+        REQUIRE(std::abs(observed - probabilities[token]) < 0.015);
+    }
+}
+
+TEST_CASE("greedy decisions materialize as a one-hot row") {
+    const std::array<float, 5> logits{1.0F, 3.0F, 3.0F, -1.0F, 0.5F};
+    strata::SamplingDecision decision;
+    REQUIRE(strata::prepare_sampling_decision(
+        logits, strata::greedy_sampling(), {}, decision).ok());
+    std::array<double, 5> probabilities{};
+    strata::sampling_probabilities(decision, probabilities);
+    // Ties go to the lower id, exactly as the sampler's argmax does.
+    REQUIRE(probabilities[1] == 1.0);
+    REQUIRE(probabilities[2] == 0.0);
+    for (std::uint32_t token = 0U; token < logits.size(); ++token) {
+        if (token != 1U) REQUIRE(probabilities[token] == 0.0);
+    }
 }

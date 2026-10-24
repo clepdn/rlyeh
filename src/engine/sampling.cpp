@@ -199,6 +199,41 @@ void record_natural_logprobs(std::span<const float> logits, std::uint32_t chosen
     }
 }
 
+// Adds `weight` times the draw distribution over `candidates` into `out`.
+// Greedy decisions are the sampler's argmax, taken first in candidate order so
+// ties resolve exactly as they do in the draw; warm decisions are
+// softmax(score / temperature) restricted to the candidates, which is what
+// Gumbel-max draws from.
+void add_mass(std::span<double> out, const std::vector<double>& scores,
+              const std::vector<std::uint32_t>& candidates, double temperature,
+              double weight) {
+    if (weight <= 0.0 || candidates.empty()) return;
+    if (temperature <= 0.0) {
+        std::uint32_t best = candidates.front();
+        for (const auto token : candidates) {
+            if (scores[token] > scores[best]) best = token;
+        }
+        out[best] += weight;
+        return;
+    }
+    double total = 0.0;
+    for (const auto token : candidates) total += std::exp(scores[token] / temperature);
+    if (!(total > 0.0) || !std::isfinite(total)) {
+        // Every survivor is banned: the argmax is the only defined answer, so
+        // keep it rather than emit an all-zero row.
+        std::uint32_t best = candidates.front();
+        for (const auto token : candidates) {
+            if (scores[token] > scores[best]) best = token;
+        }
+        out[best] += weight;
+        return;
+    }
+    const double scale = weight / total;
+    for (const auto token : candidates) {
+        out[token] += scale * std::exp(scores[token] / temperature);
+    }
+}
+
 }  // namespace
 
 double normalized_top_n_entropy(std::span<const float> logits,
@@ -241,45 +276,22 @@ double future_entropy_alpha_at(const SamplingOptions& options,
     return std::clamp(alpha, -1.0, 1.0);
 }
 
-TokenLogprob sample_logits(
+ValidationResult prepare_sampling_decision(
     std::span<const float> logits, const SamplingOptions& options,
-    const SamplingHistory& history, std::mt19937_64& generator,
-    const FutureEntropyEvaluator& lookahead) {
-    TokenLogprob result;
+    const SamplingHistory& history, SamplingDecision& decision) {
+    ValidationResult result;
+    // The vectors are reused across steps, so capacity survives a decode.
+    decision.scores.clear();
+    decision.candidates.clear();
+    decision.xtc_candidates.clear();
+    decision.xtc_draws = false;
+    decision.xtc_probability = options.xtc_probability;
+    decision.log_total = 0.0;
+    decision.temperature = options.temperature;
     if (logits.empty()) return result;
 
-    const bool penalized = options.presence_penalty != 0.0 ||
-        options.frequency_penalty != 0.0 || options.repetition_penalty != 1.0 ||
-        options.dry_multiplier != 0.0 || options.no_repeat_ngram != 0U ||
-        !options.logit_bias.empty();
-    const bool ordered = options.top_k != 0U || options.top_p < 1.0 ||
-        options.typical_p < 1.0;
-    const bool future_entropy = options.future_entropy_candidates != 0U;
-    const bool truncated = ordered || options.min_p > 0.0 ||
-        options.xtc_probability > 0.0 || future_entropy;
-    const bool reporting = options.top_logprobs != 0U || options.return_logprobs;
-
-    // Default decode path: no stage touches the distribution, so draw straight
-    // from the logits without materializing scores or an index vector.
-    if (!penalized && !truncated && !reporting) {
-        if (options.temperature <= 0.0) {
-            result.token = static_cast<std::uint32_t>(std::distance(
-                logits.begin(), std::max_element(logits.begin(), logits.end())));
-            return result;
-        }
-        double best = kNegativeInfinity;
-        for (std::size_t token = 0U; token < logits.size(); ++token) {
-            const double score = static_cast<double>(logits[token]) /
-                options.temperature + draw_gumbel(generator);
-            if (score > best) {
-                best = score;
-                result.token = static_cast<std::uint32_t>(token);
-            }
-        }
-        return result;
-    }
-
-    std::vector<double> scores(logits.begin(), logits.end());
+    auto& scores = decision.scores;
+    decision.scores.assign(logits.begin(), logits.end());
 
     if (options.presence_penalty != 0.0 || options.frequency_penalty != 0.0 ||
         options.repetition_penalty != 1.0) {
@@ -303,13 +315,21 @@ TokenLogprob sample_logits(
     }
 
     const double maximum = *std::max_element(scores.begin(), scores.end());
-    // top_p, typical_p and XTC are all defined against probabilities; min_p and
-    // the n-gram ban are pure logit comparisons and need no normalizer.
+    // top_p, typical_p, XTC and future entropy are all defined against
+    // probabilities; min_p and the n-gram ban are pure logit comparisons and
+    // need no normalizer.
+    const bool future_entropy = options.future_entropy_candidates != 0U;
     const bool needs_total = options.top_p < 1.0 || options.typical_p < 1.0 ||
         options.xtc_probability > 0.0 || future_entropy;
     const double log_total = needs_total ? log_sum_exp(scores, maximum) : 0.0;
+    decision.log_total = log_total;
 
-    std::vector<std::uint32_t> candidates;
+    const bool ordered = options.top_k != 0U || options.top_p < 1.0 ||
+        options.typical_p < 1.0;
+    const bool truncated = ordered || options.min_p > 0.0 ||
+        options.xtc_probability > 0.0 || future_entropy;
+
+    auto& candidates = decision.candidates;
     if (options.top_k != 0U && options.top_p >= 1.0) {
         select_top(scores, std::min<std::size_t>(options.top_k, scores.size()),
                    candidates);
@@ -318,7 +338,9 @@ TokenLogprob sample_logits(
         if (options.top_k != 0U && candidates.size() > options.top_k) {
             candidates.resize(options.top_k);
         }
-    } else if (truncated) {
+    } else {
+        // Nothing narrowed the row (or only min_p/future entropy will), so the
+        // draw visits the whole vocabulary in ascending id order.
         candidates.resize(scores.size());
         std::iota(candidates.begin(), candidates.end(), 0U);
     }
@@ -356,26 +378,27 @@ TokenLogprob sample_logits(
         candidates.resize(kept);
     }
 
-    // XTC draws before the candidate loop so the RNG stream stays a function of
-    // the options alone, not of how many candidates happened to survive.
+    // XTC is the step's only branch that consumes randomness. Both outcomes are
+    // reported here so a caller that needs the distribution can fold them
+    // together, and a caller that draws can switch sets after its uniform.
     if (options.xtc_probability > 0.0 && candidates.size() > 1U) {
-        if (draw_uniform(generator) < options.xtc_probability) {
-            const double threshold_score = log_total + std::log(options.xtc_threshold);
-            std::vector<std::uint32_t> above;
-            for (const auto token : candidates) {
-                if (scores[token] >= threshold_score) above.push_back(token);
-            }
-            if (above.size() > 1U) {
-                const auto weakest = *std::min_element(
-                    above.begin(), above.end(),
-                    [&scores](std::uint32_t left, std::uint32_t right) {
-                        if (scores[left] != scores[right]) return scores[left] < scores[right];
-                        return left < right;
-                    });
-                std::erase_if(candidates, [&scores, threshold_score, weakest](
-                                              std::uint32_t token) {
-                    return token != weakest && scores[token] >= threshold_score;
+        decision.xtc_draws = true;
+        const double threshold_score = log_total + std::log(options.xtc_threshold);
+        std::vector<std::uint32_t> above;
+        for (const auto token : candidates) {
+            if (scores[token] >= threshold_score) above.push_back(token);
+        }
+        if (above.size() > 1U) {
+            const auto weakest = *std::min_element(
+                above.begin(), above.end(),
+                [&scores](std::uint32_t left, std::uint32_t right) {
+                    if (scores[left] != scores[right]) return scores[left] < scores[right];
+                    return left < right;
                 });
+            decision.xtc_candidates.reserve(candidates.size());
+            for (const auto token : candidates) {
+                if (token != weakest && scores[token] >= threshold_score) continue;
+                decision.xtc_candidates.push_back(token);
             }
         }
     }
@@ -386,10 +409,56 @@ TokenLogprob sample_logits(
         candidates.assign(1U, static_cast<std::uint32_t>(std::distance(
             scores.begin(), std::max_element(scores.begin(), scores.end()))));
     }
+    return result;
+}
+
+void sampling_probabilities(const SamplingDecision& decision,
+                            std::span<double> probabilities) {
+    std::fill(probabilities.begin(), probabilities.end(), 0.0);
+    // The uniform decides the branch with probability xtc_probability, so the
+    // step's distribution is that mixture; with no alternative set the branch
+    // cannot change the outcome and the base set carries all of it.
+    const double weight =
+        decision.xtc_candidates.empty() ? 0.0 : decision.xtc_probability;
+    add_mass(probabilities, decision.scores, decision.candidates,
+             decision.temperature, 1.0 - weight);
+    if (weight > 0.0) {
+        add_mass(probabilities, decision.scores, decision.xtc_candidates,
+                 decision.temperature, weight);
+    }
+}
+
+TokenLogprob sample_logits(
+    std::span<const float> logits, const SamplingOptions& options,
+    const SamplingHistory& history, std::mt19937_64& generator,
+    const FutureEntropyEvaluator& lookahead) {
+    TokenLogprob result;
+    if (logits.empty()) return result;
+
+    SamplingDecision decision;
+    auto prepared = prepare_sampling_decision(logits, options, history, decision);
+    if (!prepared.ok()) {
+        result.errors = std::move(prepared.errors);
+        return result;
+    }
+    // Both views alias the decision, so the stages below read and rewrite the
+    // same scores the draw will use.
+    auto& scores = decision.scores;
+    auto& candidates = decision.candidates;
+
+    // XTC draws before the candidate loop so the RNG stream stays a function of
+    // the options alone, not of how many candidates happened to survive. The
+    // draw happens even when the branch cannot change the outcome.
+    if (decision.xtc_draws &&
+        draw_uniform(generator) < decision.xtc_probability &&
+        !decision.xtc_candidates.empty()) {
+        candidates = decision.xtc_candidates;
+    }
 
     // Future entropy runs last, so its forward passes are spent only on tokens
     // every cheaper stage has already accepted. With one candidate left there
     // is no ranking to change, and the lookahead is skipped rather than paid.
+    const bool future_entropy = options.future_entropy_candidates != 0U;
     if (future_entropy && candidates.size() > 1U) {
         if (!lookahead) {
             result.errors.emplace_back(
@@ -439,7 +508,8 @@ TokenLogprob sample_logits(
             const auto token = candidates[index];
             double blended = 0.0;
             if (probability_exponent != 0.0) {
-                blended += probability_exponent * (scores[token] - log_total);
+                blended += probability_exponent *
+                    (scores[token] - decision.log_total);
             }
             if (entropy_exponent != 0.0) {
                 blended += entropy_exponent *
@@ -449,23 +519,18 @@ TokenLogprob sample_logits(
         }
     }
 
-    if (options.temperature <= 0.0) {
+    // The candidate list is always populated, so the untruncated case no longer
+    // needs its own all-tokens path: candidates is the whole vocabulary there.
+    if (decision.temperature <= 0.0) {
         const auto better = [&scores](std::uint32_t left, std::uint32_t right) {
             return scores[left] < scores[right];
         };
-        result.token = truncated
-            ? *std::max_element(candidates.begin(), candidates.end(), better)
-            : static_cast<std::uint32_t>(std::distance(
-                  scores.begin(), std::max_element(scores.begin(), scores.end())));
-    } else if (truncated) {
-        result.token = gumbel_max(candidates, scores, options.temperature, generator);
+        result.token = *std::max_element(candidates.begin(), candidates.end(), better);
     } else {
-        std::vector<std::uint32_t> all(scores.size());
-        std::iota(all.begin(), all.end(), 0U);
-        result.token = gumbel_max(all, scores, options.temperature, generator);
+        result.token = gumbel_max(candidates, scores, decision.temperature, generator);
     }
 
-    if (reporting) {
+    if (options.top_logprobs != 0U || options.return_logprobs) {
         record_natural_logprobs(logits, result.token, options.top_logprobs, result);
     }
     return result;

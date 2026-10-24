@@ -28,6 +28,16 @@ std::filesystem::path gemma4_tokenizer_fixture() {
            "models/gemma4/tokenizer.json";
 }
 
+std::filesystem::path flint_tokenizer_fixture() {
+    auto path = std::filesystem::path(STRATA_SOURCE_DIR) /
+                "models/flint/tokenizer.json";
+    if (!std::filesystem::exists(path)) {
+        path = std::filesystem::path(STRATA_SOURCE_DIR) /
+               "build/flint-tokenizer.json";
+    }
+    return path;
+}
+
 }  // namespace
 
 TEST_CASE("GLM single-user chat rendering matches the pinned template") {
@@ -216,4 +226,85 @@ TEST_CASE("non-ASCII letters are not pretokenized as digit runs") {
                                             "abc123");
     REQUIRE(digits.ok());
     REQUIRE(digits.value == std::vector<std::string>({"abc", "123"}));
+}
+
+TEST_CASE("Flint pre-tokenizer isolates digits in threes, CJK runs, and GPT-4 letter runs") {
+    const auto boundaries = [](std::string_view text) {
+        const auto result =
+            strata::pretokenize(strata::TokenizerContract::Flint, text);
+        REQUIRE(result.ok());
+        return result.value;
+    };
+    // The checkpoint's pre_tokenizer is a Sequence: \p{N}{1,3} isolated, then
+    // the CJK ranges isolated, then the GPT-4o letter/punctuation/whitespace
+    // pattern, then ByteLevel. Each line below was checked against
+    // tokenizers.js loading the checkpoint's own tokenizer.json.
+    REQUIRE(boundaries("Hello world!") ==
+            std::vector<std::string>({"Hello", " world", "!"}));
+    REQUIRE(boundaries("1234567") ==
+            std::vector<std::string>({"123", "456", "7"}));
+    REQUIRE(boundaries("CamelCase don't") ==
+            std::vector<std::string>({"Camel", "Case", " don't"}));
+    REQUIRE(boundaries("  two  spaces") ==
+            std::vector<std::string>({" ", " two", " ", " spaces"}));
+    REQUIRE(boundaries("snake_case CamelCase") ==
+            std::vector<std::string>({"snake", "_case", " Camel", "Case"}));
+    REQUIRE(boundaries("x-y+z") ==
+            std::vector<std::string>({"x", "-y", "+z"}));
+    REQUIRE(boundaries("1,234.56") ==
+            std::vector<std::string>({"1", ",", "234", ".", "56"}));
+    REQUIRE(boundaries("«quote»") ==
+            std::vector<std::string>({"«quote", "»"}));
+    REQUIRE(boundaries("日本語test") ==
+            std::vector<std::string>({"日本語", "test"}));
+    REQUIRE(boundaries("中文，test") ==
+            std::vector<std::string>({"中文", "，test"}));
+    // The chunk a stage produces ends the string for the next stage, so a
+    // whitespace run before an isolated number or CJK run is emitted whole.
+    REQUIRE(boundaries("abc  123") ==
+            std::vector<std::string>({"abc", "  ", "123"}));
+    REQUIRE(boundaries("a\n 123") ==
+            std::vector<std::string>({"a", "\n", " ", "123"}));
+    // Unicode 16 additions: absent from the shared Unicode 15 Laguna/Inkling
+    // tables, so these used to split where the checkpoint's Rust tokenizer
+    // (tokenizers 0.22.2) keeps one piece. U+0897 ARABIC PEPET, U+1C89/U+1C8A
+    // CYRILLIC TJE, U+105C0 TULU-TIGALARI, U+10D40 GARAY DIGIT ZERO.
+    REQUIRE(boundaries("a\xE0\xA2\x97") ==
+            std::vector<std::string>({"a\xE0\xA2\x97"}));
+    REQUIRE(boundaries("a\xE1\xB2\x8A") ==
+            std::vector<std::string>({"a\xE1\xB2\x8A"}));
+    REQUIRE(boundaries(" \xE1\xB2\x89") ==
+            std::vector<std::string>({" \xE1\xB2\x89"}));
+    REQUIRE(boundaries("a\xF0\x90\x97\x80") ==
+            std::vector<std::string>({"a\xF0\x90\x97\x80"}));
+    REQUIRE(boundaries("1\xF0\x90\xB5\x80") ==
+            std::vector<std::string>({"1\xF0\x90\xB5\x80"}));
+    REQUIRE(boundaries("\xF0\x90\x97\x80\xF0\x90\x97\x81") ==
+            std::vector<std::string>({"\xF0\x90\x97\x80\xF0\x90\x97\x81"}));
+}
+
+TEST_CASE("real Flint tokenizer is accepted and matches the checkpoint contract") {
+    const auto path = flint_tokenizer_fixture();
+    if (!std::filesystem::exists(path)) SKIP("pinned Flint tokenizer fixture is absent");
+    const auto tokenizer = strata::ModelTokenizer::load(path.string());
+    REQUIRE(tokenizer.ok());
+    REQUIRE(tokenizer.value.vocabulary_size() == 150144U);
+    REQUIRE(tokenizer.value.token_id("<|begin_of_text|>") == 150000);
+    REQUIRE(tokenizer.value.token_id("<|assistant|>") == 150004);
+    REQUIRE(tokenizer.value.token_id("<|developer|>") == 150018);
+    REQUIRE(tokenizer.value.token_id("<|reserved_150143|>") == 150143);
+
+    const auto encoded = tokenizer.value.encode("Hello world!");
+    REQUIRE(encoded.ok());
+    REQUIRE(encoded.value ==
+            std::vector<std::uint32_t>({9479U, 1571U, 0U}));
+    const auto unicode = tokenizer.value.encode("olá");
+    REQUIRE(unicode.ok());
+    REQUIRE(unicode.value == std::vector<std::uint32_t>({322U, 1334U}));
+    const auto decoded = tokenizer.value.decode(unicode.value);
+    REQUIRE(decoded.ok());
+    REQUIRE(decoded.value == "olá");
+    const auto special = tokenizer.value.encode("<|user|>hi");
+    REQUIRE(special.ok());
+    REQUIRE(special.value == std::vector<std::uint32_t>({150003U, 5921U}));
 }

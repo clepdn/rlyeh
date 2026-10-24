@@ -1150,6 +1150,10 @@ struct OpenCheckpoints {
         case PlacementModel::KimiK3:
             return build_kimi_k3_inventory(checkpoints.kimi->manifest(),
                                            context_tokens);
+        case PlacementModel::Qwen4Exp:
+            break;
+        case PlacementModel::Flint:
+            break;
     }
     ParseResult<PlacementInventory> result;
     result.errors.emplace_back("unknown placement model");
@@ -1177,6 +1181,14 @@ struct OpenCheckpoints {
             return kDeepSeekV4ExecutionContract.maximum_context_tokens;
         case PlacementModel::KimiK3:
             return kKimiK3ExecutionContract.maximum_context_tokens;
+        case PlacementModel::Qwen4Exp:
+            // The checkpoint's max_position_embeddings; the runtime's own
+            // context argument sizes its caches.
+            return 262144U;
+        case PlacementModel::Flint:
+            // config.json's max_position_embeddings. The runtime's own context
+            // argument sizes the KV caches; planning does not preselect them.
+            return 262144U;
     }
     return 0U;
 }
@@ -1262,6 +1274,18 @@ PlacementPlanResult plan_model_placement_impl(const PlacementRequest& request,
             checkpoints.kimi = std::move(opened.value);
             break;
         }
+        case PlacementModel::Qwen4Exp:
+            // The Qwen4-Exp runtime sizes its VRAM/RAM/NVMe tiers itself at
+            // load and reports them; there is no planner inventory yet.
+            result.errors.emplace_back(
+                "qwen4exp places its own tiers at load; no placement inventory");
+            return result;
+        case PlacementModel::Flint:
+            // Flint also sizes its VRAM/RAM/NVMe expert tiers at load from the
+            // declared cache budgets; the planner has no inventory for it.
+            result.errors.emplace_back(
+                "flint places its own tiers at load; no placement inventory");
+            return result;
     }
 
     std::vector<std::string> admission_notes;

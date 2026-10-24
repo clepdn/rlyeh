@@ -44,6 +44,8 @@ enum class RuntimeModel : std::uint8_t {
     KimiK3,
     Laguna,
     Inkling,
+    Qwen4Exp,
+    Flint,
 };
 
 struct RuntimeConfig {

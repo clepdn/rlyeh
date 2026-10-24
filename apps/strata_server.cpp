@@ -90,7 +90,7 @@ void stop_server(int) {
 void usage() {
     std::cerr
         << "usage: strata-server --model DIR --model-type "
-           "gemma4|deepseek|glm|glm53|laguna|inkling|kimi-k3\n"
+           "gemma4|deepseek|glm|glm53|laguna|inkling|kimi-k3|flint\n"
         << "                     [--model-id ID] [--host ADDRESS] [--port N]\n"
         << "                     [--context-size N] [--max-new N]\n"
         << "                     [--devices 0,1,2] [--vram-fraction F]\n"
@@ -254,7 +254,9 @@ bool parse_options(int argc, char** argv, Options& options) {
         return options.model.empty() && options.model_type.empty() &&
                !options.dry_run;
     }
-    if (!options.devices_explicit) options.devices = {0, 1, 2};
+    // Unset means every visible device (RuntimeConfig's contract); the old
+    // {0, 1, 2} default named the development box's three GPUs.
+    if (!options.devices_explicit) options.devices.clear();
     if (options.model_id.empty() && !options.model.empty()) {
         options.model_id = std::filesystem::path(options.model).filename().string();
     }

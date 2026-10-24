@@ -312,6 +312,32 @@ bool fill_dsv4_host_moe_partials(
 
 }  // namespace
 
+TEST_CASE("CUDA-free builds reject GLM sparse and register-fed entry points") {
+    if (strata::CudaBackend::compiled()) SKIP("requires a build without CUDA");
+    strata::CudaBackend backend;
+    const strata::CudaGlm53Expert expert{};
+    const strata::CudaGlm53MlaRequest mla{};
+    const strata::CudaGlm53SparseScoresRequest scores{};
+    const strata::CudaGlm53IndexSelectRequest index{};
+    const auto unavailable = [](const strata::ValidationResult& result) {
+        REQUIRE(!result.ok());
+        REQUIRE(result.errors.size() == 1U);
+        REQUIRE(result.errors.front() == "CUDA support was not compiled into this build");
+    };
+    REQUIRE(!strata::CudaBackend::glm53_regfed_expert_admissible(expert));
+    REQUIRE(!strata::CudaBackend::glm53_regfed_expert_prepacked(expert));
+    unavailable(backend.prepack_glm53_regfed_expert(0, expert));
+    unavailable(backend.enqueue_glm53_regfed_expert_gate_up(0, {}, {}, 1U));
+    unavailable(backend.collect_glm53_regfed_expert_gate_up(0, {}, {}));
+    unavailable(backend.enqueue_glm53_regfed_expert_down(0, {}, {}, 1U));
+    unavailable(backend.collect_glm53_regfed_expert_down(0, {}));
+    unavailable(backend.glm53_sparse_mla_decode_to_mhc(mla, {}, {}));
+    unavailable(backend.glm53_sparse_mla_decode_finish(mla, {}));
+    unavailable(backend.glm53_sparse_scores(0, scores, {}));
+    unavailable(backend.glm53_sparse_attend(0, {}, {}));
+    unavailable(backend.glm53_index_select(0, index, {}, {}));
+}
+
 TEST_CASE("fragment prepack accepts admissible weights and refuses the rest") {
     const auto devices = strata::CudaBackend::available_devices();
     if (!strata::CudaBackend::compiled() || devices.empty()) return;

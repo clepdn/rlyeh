@@ -20,13 +20,20 @@ identical mechanism `docs/experiments/0121` names for Cause B ("luck, not
 correctness"), still present one tier up, undetected until now because
 nothing tested any *single* target's link closure in isolation.
 
-This script does: for each of the six `strata_*` static archives (already
-built -- this check needs a build directory, unlike `check_layers.py`, which is
-purely static), extract the defined and undefined global symbols with `nm`.
-For every ordered pair (lower tier, higher tier), any symbol undefined in the
-lower archive but defined in the higher one is an upward link dependency --
-a real one, proven by the linker's own symbol table, not inferred from an
-include.
+This script does: for each `strata_*` static archive that this build directory
+actually configured and built (this check needs a build directory, unlike
+`check_layers.py`, which is purely static), extract the defined and undefined
+global symbols with `nm`. Which targets those are comes from CMake's own
+`CMakeFiles/TargetDirectories.txt`, so a target skipped by an option -- the
+Qwen4-Exp and Flint device archives under `-DSTRATA_ENABLE_*_CUDA=OFF`, whose
+stub `.cpp` CMakeLists.txt folds into `strata_models` instead -- is reported
+as inactive rather than demanded as a missing archive; a target that *is*
+configured but has not been built still fails, and a build directory with no
+such metadata is rejected outright rather than silently scanning nothing.
+For every ordered pair (lower tier, higher tier) among the active targets, any
+symbol undefined in the lower archive but defined in the higher one is an
+upward link dependency -- a real one, proven by the linker's own symbol table,
+not inferred from an include.
 
 Recorded exceptions are shared with `check_layers.py`: entries in
 `layer_exceptions.py` may carry a `symbol_objects` list of `.o` basenames.
@@ -95,6 +102,40 @@ def run_nm(archive: Path) -> list[tuple[str, str, str]]:
     return entries
 
 
+def configured_targets(build_dir: Path) -> set[str]:
+    """Target names CMake actually configured in this build directory.
+
+    CMake writes CMakeFiles/TargetDirectories.txt listing every configured
+    target's `<name>.dir` directory. A target declared in CMakeLists.txt but
+    skipped by an option -- the Qwen4-Exp and Flint device archives under
+    -DSTRATA_ENABLE_*_CUDA=OFF, where CMakeLists.txt instead folds their stub
+    .cpp into strata_models -- has no entry here and produces no archive by
+    construction. Demanding its archive would fail every CPU-only build for a
+    library nobody asked to build, while scanning nothing for it would be
+    silent, so the two are separated: an inactive target is reported and
+    skipped, an active target with no archive still fails below.
+    """
+    listing = build_dir / "CMakeFiles" / "TargetDirectories.txt"
+    if not listing.exists():
+        print(f"check-symbols: {listing} does not exist -- {build_dir} is not "
+              f"a configured CMake build directory (configure it, or point "
+              f"this check at one); without it there is no way to tell a "
+              f"target skipped by an option from an active one never built",
+              file=sys.stderr)
+        raise SystemExit(2)
+    names: set[str] = set()
+    for line in listing.read_text(encoding="utf-8").splitlines():
+        basename = line.strip().rstrip("/").rsplit("/", 1)[-1]
+        if basename.endswith(".dir"):
+            names.add(basename[: -len(".dir")])
+    if not names:
+        print(f"check-symbols: {listing} lists no targets -- cannot tell "
+              f"which strata_* archives this build is supposed to contain",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return names
+
+
 def build_exception_index() -> dict[str, list[dict]]:
     """object basename -> exceptions whose symbol_objects list it."""
     index: dict[str, list[dict]] = {}
@@ -116,15 +157,26 @@ def main() -> int:
               "CMakeLists.txt", file=sys.stderr)
         return 2
 
+    configured = configured_targets(build_dir)
+    inactive = [t for t in targets if t not in configured]
+
     archives: dict[str, Path] = {}
     for target in targets:
+        if target not in configured:
+            continue
         archive = build_dir / f"lib{target}.a"
         if not archive.exists():
-            print(f"check-symbols: {archive} does not exist -- build first "
-                  f"(this check reads real archives, it cannot run "
-                  f"statically)", file=sys.stderr)
+            print(f"check-symbols: {archive} does not exist -- {target} is "
+                  f"configured in this build directory but not built yet; "
+                  f"build first (this check reads real archives, it cannot "
+                  f"run statically)", file=sys.stderr)
             return 2
         archives[target] = archive
+    if not archives:
+        print("check-symbols: none of the strata_* targets in CMakeLists.txt "
+              "are configured in this build directory -- nothing to inspect",
+              file=sys.stderr)
+        return 2
 
     # Per target: defined-symbol set (global, any section), and a map of
     # undefined symbol -> set of .o basenames that reference it undefined.
@@ -145,9 +197,13 @@ def main() -> int:
     violations: list[str] = []
     excepted: list[str] = []
 
-    for lower in LAYER_ORDER:
+    # Only tiers actually configured here: an inactive target has no archive
+    # to read, so pairing it would be a KeyError dressed up as coverage.
+    present = [t for t in LAYER_ORDER if t in archives]
+
+    for lower in present:
         lower_rank = LAYER_ORDER.index(lower)
-        for higher in LAYER_ORDER:
+        for higher in present:
             higher_rank = LAYER_ORDER.index(higher)
             if higher_rank <= lower_rank:
                 continue
@@ -185,6 +241,9 @@ def main() -> int:
 
     print(f"check-symbols: {len(archives)} archives inspected via nm "
           f"(CURRENT_PHASE={CURRENT_PHASE})")
+    if inactive:
+        print(f"  not configured in this build directory, no archive expected "
+              f"(target skipped by a CMake option): {', '.join(inactive)}")
     print()
     print(f"== exceptions applied ({len(excepted)}) ==")
     for line in excepted:

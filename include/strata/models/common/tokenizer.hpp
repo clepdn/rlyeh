@@ -13,6 +13,8 @@
 
 namespace strata {
 
+struct GgufMetadata;
+
 enum class TokenizerContract : std::uint8_t {
     Glm52,
     DeepSeekV4,
@@ -20,6 +22,8 @@ enum class TokenizerContract : std::uint8_t {
     KimiK3,
     Laguna,
     Inkling,
+    Qwen4Exp,
+    Flint,
 };
 
 [[nodiscard]] ParseResult<std::vector<std::string>> pretokenize(
@@ -37,6 +41,14 @@ public:
     // gets its own loader rather than a flag on the JSON one.
     [[nodiscard]] static ParseResult<ModelTokenizer> load_kimi_k3(
         const std::string& model_directory);
+    // Reconstructs the byte-level BPE tokenizer of a GGUF file whose
+    // `tokenizer.ggml.model` is `gpt2`: the tokens array is the vocabulary
+    // (index = id), `token_type` separates normal pieces from control/user
+    // defined specials, and `merges` is the ordered pair list. The Flint
+    // contract is enforced (pre-tokenizer `flint`, 150,144 tokens, 149,744
+    // merges).
+    [[nodiscard]] static ParseResult<ModelTokenizer> load_gguf_gpt2(
+        const GgufMetadata& metadata);
     [[nodiscard]] ParseResult<std::vector<std::uint32_t>> encode(
         std::string_view text) const;
     [[nodiscard]] ParseResult<std::string> decode(

@@ -1,8 +1,11 @@
 #include "strata/models/common/tokenizer.hpp"
 
+#include "strata/platform/gguf.hpp"
+
 #include "../../platform/json_cursor.hpp"
 #include "../inkling/inkling_unicode.hpp"
 #include "../laguna/laguna_unicode.hpp"
+#include "flint_unicode.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -518,6 +521,92 @@ void emit_pretoken(std::string_view text, const std::vector<Rune>& runes,
     return result;
 }
 
+// Qwen3.5/Qwen4-Exp's pre-tokenizer, Isolated, alternatives in order:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)
+//   |[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+//   |\p{N}
+//   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+//   |\s*[\r\n]+ |\s+(?!\S) |\s+
+// It differs from GLM's in admitting combining marks into letter runs (and
+// excluding them from the punctuation class) and in emitting digits one at a
+// time.
+[[nodiscard]] ParseResult<std::vector<std::string>> pretokenize_qwen(
+    std::string_view text, const std::vector<Rune>& runes) {
+    ParseResult<std::vector<std::string>> result;
+    const auto count = runes.size();
+    const auto letterish = [&](std::size_t i) {
+        return runes[i].kind == RuneKind::Letter || runes[i].kind == RuneKind::Mark;
+    };
+    std::size_t cursor = 0U;
+    while (cursor < count) {
+        const auto begin = cursor;
+        if (runes[cursor].codepoint == '\'' && cursor + 1U < count &&
+            runes[cursor + 1U].codepoint < 0x80U) {
+            std::string contraction;
+            for (std::size_t index = cursor + 1U; index < count && index < cursor + 3U; ++index) {
+                if (runes[index].codepoint >= 0x80U) break;
+                contraction.push_back(static_cast<char>(ascii_lower(
+                    static_cast<unsigned char>(runes[index].codepoint))));
+            }
+            const std::size_t length =
+                contraction.starts_with("re") || contraction.starts_with("ve") ||
+                        contraction.starts_with("ll")
+                    ? 3U
+                    : (!contraction.empty() &&
+                       std::string_view("stmd").find(contraction[0]) != std::string_view::npos ? 2U : 0U);
+            if (length != 0U && cursor + length <= count) {
+                cursor += length;
+                emit_pretoken(text, runes, begin, cursor, result.value);
+                continue;
+            }
+        }
+        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        {
+            std::size_t scan = cursor;
+            if (runes[scan].kind != RuneKind::Letter && runes[scan].kind != RuneKind::Number &&
+                !newline(runes[scan]) && scan + 1U < count && letterish(scan + 1U)) {
+                ++scan;
+            }
+            if (scan < count && letterish(scan)) {
+                while (scan < count && letterish(scan)) ++scan;
+                cursor = scan;
+                emit_pretoken(text, runes, begin, cursor, result.value);
+                continue;
+            }
+        }
+        if (runes[cursor].kind == RuneKind::Number) {
+            ++cursor;
+            emit_pretoken(text, runes, begin, cursor, result.value);
+            continue;
+        }
+        // ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+        {
+            auto scan = cursor;
+            if (runes[scan].codepoint == ' ') ++scan;
+            const auto body = scan;
+            while (scan < count && runes[scan].kind != RuneKind::Space &&
+                   runes[scan].kind != RuneKind::Letter && runes[scan].kind != RuneKind::Mark &&
+                   runes[scan].kind != RuneKind::Number) {
+                ++scan;
+            }
+            if (scan > body) {
+                while (scan < count && newline(runes[scan])) ++scan;
+                cursor = scan;
+                emit_pretoken(text, runes, begin, cursor, result.value);
+                continue;
+            }
+        }
+        if (runes[cursor].kind == RuneKind::Space) {
+            cursor = whitespace_token_end(runes, cursor);
+            emit_pretoken(text, runes, begin, cursor, result.value);
+            continue;
+        }
+        ++cursor;
+        emit_pretoken(text, runes, begin, cursor, result.value);
+    }
+    return result;
+}
+
 [[nodiscard]] ParseResult<std::vector<std::string>> pretokenize_glm(
     std::string_view text, const std::vector<Rune>& runes) {
     ParseResult<std::vector<std::string>> result;
@@ -647,6 +736,198 @@ void emit_pretoken(std::string_view text, const std::vector<Rune>& runes,
         }
         ++cursor;
         emit_pretoken(text, runes, begin, cursor, result.value);
+    }
+    return result;
+}
+
+// Flint's pre-tokenizer is a three-stage Sequence, and each stage only sees
+// the chunks the previous one produced. That matters at chunk boundaries: a
+// whitespace run ending a chunk satisfies `\s+(?!\S)` even when more text
+// follows, so it is emitted whole rather than leaving its last character for
+// the next piece. The stages are reproduced in order for that reason.
+//
+// Stage three's two letter alternatives name Lu|Lt|Lm|Lo|M and Ll|Lm|Lo|M,
+// exactly the classes Inkling already carries; the punctuation alternative is
+// `\p{P}|\p{S}`, which the shared heuristic classifier cannot express.
+void pretokenize_flint_chunk(std::string_view text,
+                             const std::vector<Rune>& runes,
+                             std::size_t chunk_begin, std::size_t chunk_end,
+                             std::vector<std::string>& output) {
+    const auto letter = [&](std::size_t index) {
+        return index < chunk_end &&
+               detail::flint_letter(runes[index].codepoint);
+    };
+    const auto number = [&](std::size_t index) {
+        return index < chunk_end &&
+               detail::flint_number(runes[index].codepoint);
+    };
+    const auto space = [&](std::size_t index) {
+        return index < chunk_end &&
+               detail::laguna_space(runes[index].codepoint);
+    };
+    const auto upper = [&](std::size_t index) {
+        return index < chunk_end &&
+               detail::flint_upper(runes[index].codepoint);
+    };
+    const auto lower = [&](std::size_t index) {
+        return index < chunk_end &&
+               detail::flint_lower(runes[index].codepoint);
+    };
+
+    const auto letter_run = [&](std::size_t at) -> std::size_t {
+        // Alternation is ordered: both optional-prefix variants of the first
+        // alternative are tried before the second alternative at all. Trying
+        // (prefix, second) before (no prefix, first) would join a combining
+        // mark to the following capital where the reference emits the mark
+        // alone, because `[lower]+` inside the first alternative accepts the
+        // mark itself.
+        const auto first_alternative = [&](std::size_t scan) -> std::size_t {
+            auto upper_end = scan;
+            while (upper(upper_end)) ++upper_end;
+            // Back off the upper run until a lower-class rune starts the
+            // mandatory [lower]+.
+            for (auto split = upper_end + 1U; split-- > scan;) {
+                if (!lower(split)) continue;
+                auto end = split;
+                while (lower(end)) ++end;
+                end += contraction_length(runes, end);
+                return std::min(end, chunk_end);
+            }
+            return scan;
+        };
+        const auto second_alternative = [&](std::size_t scan) -> std::size_t {
+            auto end = scan;
+            while (upper(end)) ++end;
+            if (end == scan) return scan;
+            while (lower(end)) ++end;
+            end += contraction_length(runes, end);
+            return std::min(end, chunk_end);
+        };
+        for (const bool prefixed : {true, false}) {
+            auto scan = at;
+            if (prefixed) {
+                if (scan >= chunk_end || newline(runes[scan]) ||
+                    letter(scan) || number(scan)) {
+                    continue;
+                }
+                ++scan;
+            }
+            if (const auto end = first_alternative(scan); end > scan) {
+                return end;
+            }
+        }
+        for (const bool prefixed : {true, false}) {
+            auto scan = at;
+            if (prefixed) {
+                if (scan >= chunk_end || newline(runes[scan]) ||
+                    letter(scan) || number(scan)) {
+                    continue;
+                }
+                ++scan;
+            }
+            if (const auto end = second_alternative(scan); end > scan) {
+                return end;
+            }
+        }
+        return at;
+    };
+
+    // A Split pre-tokenizer emits each regex match as one piece and each run
+    // of unmatched text between matches as one piece. The pattern matches
+    // every letter, digit, space and punctuation/symbol rune, so a gap is only
+    // a run of category-C codepoints (controls, formats, unassigned); grouping
+    // it is what makes two adjacent NULs one piece rather than two.
+    const auto match_end = [&](std::size_t at) -> std::size_t {
+        if (const auto end = letter_run(at); end > at) return end;
+        // ` ?[\p{P}\p{S}]+[\r\n]*`: a literal space, not `\s`, may prefix.
+        auto scan = at;
+        if (runes[scan].codepoint == ' ' && scan + 1U < chunk_end &&
+            detail::flint_punctuation_or_symbol(runes[scan + 1U].codepoint)) {
+            ++scan;
+        }
+        if (scan < chunk_end &&
+            detail::flint_punctuation_or_symbol(runes[scan].codepoint)) {
+            while (scan < chunk_end &&
+                   detail::flint_punctuation_or_symbol(runes[scan].codepoint)) {
+                ++scan;
+            }
+            while (scan < chunk_end && newline(runes[scan])) ++scan;
+            return scan;
+        }
+        if (!space(at)) return at;
+        auto run_end = at;
+        std::size_t last_newline = chunk_end;
+        while (space(run_end)) {
+            if (newline(runes[run_end])) last_newline = run_end;
+            ++run_end;
+        }
+        if (last_newline != chunk_end) return last_newline + 1U;
+        if (run_end == chunk_end) return run_end;
+        return run_end - at > 1U ? run_end - 1U : run_end;
+    };
+
+    std::size_t cursor = chunk_begin;
+    std::size_t gap_begin = chunk_end;
+    while (cursor < chunk_end) {
+        const auto end = match_end(cursor);
+        if (end == cursor) {
+            if (gap_begin == chunk_end) gap_begin = cursor;
+            ++cursor;
+            continue;
+        }
+        if (gap_begin != chunk_end) {
+            emit_pretoken(text, runes, gap_begin, cursor, output);
+            gap_begin = chunk_end;
+        }
+        emit_pretoken(text, runes, cursor, end, output);
+        cursor = end;
+    }
+    if (gap_begin != chunk_end) {
+        emit_pretoken(text, runes, gap_begin, chunk_end, output);
+    }
+}
+
+// Stage one isolates `\p{N}{1,3}` and stage two isolates the CJK ranges
+// `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`. Both only carve chunks out of
+// the stream; every span between them goes to stage three intact.
+[[nodiscard]] ParseResult<std::vector<std::string>> pretokenize_flint(
+    std::string_view text, const std::vector<Rune>& runes) {
+    ParseResult<std::vector<std::string>> result;
+    std::size_t chunk_begin = 0U;
+    std::size_t cursor = 0U;
+    while (cursor < runes.size()) {
+        if (detail::flint_number(runes[cursor].codepoint)) {
+            if (cursor > chunk_begin) {
+                pretokenize_flint_chunk(text, runes, chunk_begin, cursor,
+                                        result.value);
+            }
+            auto end = cursor;
+            while (end < runes.size() && end - cursor < 3U &&
+                   detail::flint_number(runes[end].codepoint)) {
+                ++end;
+            }
+            emit_pretoken(text, runes, cursor, end, result.value);
+            cursor = end;
+            chunk_begin = cursor;
+            continue;
+        }
+        if (cjk(runes[cursor])) {
+            if (cursor > chunk_begin) {
+                pretokenize_flint_chunk(text, runes, chunk_begin, cursor,
+                                        result.value);
+            }
+            auto end = cursor;
+            while (end < runes.size() && cjk(runes[end])) ++end;
+            emit_pretoken(text, runes, cursor, end, result.value);
+            cursor = end;
+            chunk_begin = cursor;
+            continue;
+        }
+        ++cursor;
+    }
+    if (chunk_begin < runes.size()) {
+        pretokenize_flint_chunk(text, runes, chunk_begin, runes.size(),
+                                result.value);
     }
     return result;
 }
@@ -970,6 +1251,12 @@ ParseResult<std::vector<std::string>> pretokenize(
     if (contract == TokenizerContract::KimiK3) {
         return pretokenize_kimi(text, runes.value);
     }
+    if (contract == TokenizerContract::Qwen4Exp) {
+        return pretokenize_qwen(text, runes.value);
+    }
+    if (contract == TokenizerContract::Flint) {
+        return pretokenize_flint(text, runes.value);
+    }
     ParseResult<std::vector<std::string>> result;
     result.value.emplace_back(text);
     return result;
@@ -1205,12 +1492,31 @@ ParseResult<ModelTokenizer> ModelTokenizer::load(const std::string& path) {
             result.value.vocabulary_.size() == 199998U &&
             result.value.merge_ranks_.size() == 446189U &&
             added_tokens.size() == 60U && result.value.ignore_merges_;
-        if (!glm52 && !deepseek_v4 && !gemma4 && !laguna && !inkling) {
+        // Qwen3.8-Flash-Next (Qwen4-Exp): byte-level BPE, 248,044 base
+        // pieces and 33 added tokens.
+        const bool qwen4exp = saw_added && saw_model &&
+            result.value.vocabulary_.size() == 248044U &&
+            result.value.merge_ranks_.size() >= 247000U &&
+            added_tokens.size() == 33U && !result.value.ignore_merges_;
+        // Flint: byte-level BPE with a GPT-4o-style pre-tokenizer, 150,000
+        // base pieces, 149,744 merges and 144 added tokens (ids
+        // 150000..150143).
+        const bool flint = saw_added && saw_model &&
+            result.value.vocabulary_.size() == 150000U &&
+            result.value.merge_ranks_.size() == 149744U &&
+            added_tokens.size() == 144U && !result.value.ignore_merges_;
+        if (!glm52 && !deepseek_v4 && !gemma4 && !laguna && !inkling &&
+            !qwen4exp && !flint) {
             throw std::runtime_error(
                 "tokenizer does not match a pinned GLM-5.2, DeepSeek-V4, Gemma-4, "
-                "Laguna, or Inkling contract");
+                "Laguna, Inkling, Qwen4-Exp, or Flint contract (vocabulary " +
+                std::to_string(result.value.vocabulary_.size()) + ", merges " +
+                std::to_string(result.value.merge_ranks_.size()) + ", added " +
+                std::to_string(added_tokens.size()) + ")");
         }
-        result.value.contract_ = gemma4 ? TokenizerContract::Gemma4
+        result.value.contract_ = flint      ? TokenizerContract::Flint
+            : qwen4exp ? TokenizerContract::Qwen4Exp
+            : gemma4 ? TokenizerContract::Gemma4
             : deepseek_v4 ? TokenizerContract::DeepSeekV4
             : laguna      ? TokenizerContract::Laguna
             : inkling     ? TokenizerContract::Inkling
@@ -1244,6 +1550,141 @@ ParseResult<ModelTokenizer> ModelTokenizer::load(const std::string& path) {
                   });
     } catch (const std::exception& exception) {
         result.errors.emplace_back(exception.what());
+    }
+    return result;
+}
+
+ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& metadata) {
+    ParseResult<ModelTokenizer> result;
+    try {
+        const auto require_string = [&](std::string_view key) -> std::string {
+            const auto* value = metadata.find(key);
+            if (value == nullptr) {
+                throw std::runtime_error("GGUF tokenizer is missing " + std::string(key));
+            }
+            const auto* text = value->as_string();
+            if (text == nullptr) {
+                throw std::runtime_error("GGUF tokenizer key " + std::string(key) +
+                                         " is not a string");
+            }
+            return *text;
+        };
+        if (require_string("tokenizer.ggml.model") != "gpt2") {
+            throw std::runtime_error(
+                "GGUF tokenizer model is not gpt2; the Flint contract needs a "
+                "byte-level BPE tokenizer");
+        }
+        if (require_string("tokenizer.ggml.pre") != "flint") {
+            throw std::runtime_error(
+                "GGUF tokenizer pre-tokenizer is not flint");
+        }
+        const auto* tokens_value = metadata.find("tokenizer.ggml.tokens");
+        const auto* types_value = metadata.find("tokenizer.ggml.token_type");
+        const auto* merges_value = metadata.find("tokenizer.ggml.merges");
+        if (tokens_value == nullptr || types_value == nullptr || merges_value == nullptr) {
+            throw std::runtime_error(
+                "GGUF tokenizer is missing tokens, token_type or merges");
+        }
+        const auto* tokens = tokens_value->as_array();
+        const auto* types = types_value->as_array();
+        const auto* merges = merges_value->as_array();
+        if (tokens == nullptr || types == nullptr || merges == nullptr) {
+            throw std::runtime_error(
+                "GGUF tokenizer tokens, token_type and merges must be arrays");
+        }
+        if (tokens->size() != 150144U || merges->size() != 149744U) {
+            throw std::runtime_error(
+                "GGUF tokenizer does not match the Flint contract (tokens " +
+                std::to_string(tokens->size()) + ", merges " +
+                std::to_string(merges->size()) + ")");
+        }
+        if (types->size() != tokens->size()) {
+            throw std::runtime_error("GGUF token token_type count does not match tokens");
+        }
+
+        // llama.cpp llama_token_type: NORMAL=1, UNKNOWN=2, CONTROL=3,
+        // USER_DEFINED=4, UNUSED=5, BYTE=6. CONTROL and USER_DEFINED pieces
+        // are the literal special tokens that tokenizer.json lists under
+        // added_tokens; everything else is a byte-level BPE base piece.
+        ModelTokenizer tokenizer;
+        tokenizer.contract_ = TokenizerContract::Flint;
+        tokenizer.vocabulary_.reserve(tokens->size());
+        tokenizer.merge_ranks_.reserve(merges->size());
+        tokenizer.id_to_piece_.resize(tokens->size());
+        std::vector<std::pair<std::string, std::uint32_t>> added_tokens;
+        for (std::size_t id = 0; id < tokens->size(); ++id) {
+            const auto* piece = (*tokens)[id].as_string();
+            const auto type = (*types)[id].as_int();
+            if (piece == nullptr || !type) {
+                throw std::runtime_error("GGUF tokenizer token " + std::to_string(id) +
+                                         " is malformed");
+            }
+            const auto token_id = static_cast<std::uint32_t>(id);
+            switch (*type) {
+                case 1:  // NORMAL
+                    if (!tokenizer.vocabulary_.emplace(*piece, token_id).second) {
+                        throw std::runtime_error("duplicate GGUF tokenizer piece " + *piece);
+                    }
+                    tokenizer.id_to_piece_[id] = *piece;
+                    break;
+                case 3:  // CONTROL
+                case 4:  // USER_DEFINED
+                    if (tokenizer.vocabulary_.contains(*piece)) {
+                        throw std::runtime_error("GGUF special token " + *piece +
+                                                 " duplicates a base vocabulary piece");
+                    }
+                    tokenizer.id_to_piece_[id] = *piece;
+                    added_tokens.emplace_back(*piece, token_id);
+                    break;
+                case 2:  // UNKNOWN
+                case 5:  // UNUSED
+                case 6:  // BYTE
+                    throw std::runtime_error(
+                        "GGUF tokenizer token " + std::to_string(id) + " (" + *piece +
+                        ") has token_type " + std::to_string(*type) +
+                        "; the Flint byte-level contract uses only NORMAL, CONTROL "
+                        "and USER_DEFINED");
+                default:
+                    throw std::runtime_error("GGUF tokenizer token " + std::to_string(id) +
+                                             " has unknown token_type " +
+                                             std::to_string(*type));
+            }
+        }
+        std::uint32_t rank = 0;
+        for (const auto& merge : *merges) {
+            const auto* pair = merge.as_string();
+            if (pair == nullptr) {
+                throw std::runtime_error("GGUF tokenizer merge is not a string");
+            }
+            const auto divider = pair->find(' ');
+            if (divider == std::string::npos || divider == 0U ||
+                divider + 1U >= pair->size()) {
+                throw std::runtime_error("GGUF tokenizer merge is not a token pair");
+            }
+            const auto left = pair->substr(0U, divider);
+            const auto right = pair->substr(divider + 1U);
+            if (!tokenizer.merge_ranks_.emplace(merge_key(left, right), rank).second) {
+                throw std::runtime_error("duplicate GGUF tokenizer merge");
+            }
+            ++rank;
+        }
+        tokenizer.added_id_.assign(tokenizer.id_to_piece_.size(), false);
+        for (const auto& token : added_tokens) tokenizer.added_id_[token.second] = true;
+        tokenizer.added_tokens_.reserve(added_tokens.size());
+        for (auto& token : added_tokens) {
+            tokenizer.added_tokens_.push_back({std::move(token.first), token.second});
+        }
+        std::sort(tokenizer.added_tokens_.begin(), tokenizer.added_tokens_.end(),
+                  [](const auto& left, const auto& right) {
+                      if (left.content.size() != right.content.size()) {
+                          return left.content.size() > right.content.size();
+                      }
+                      return left.content < right.content;
+                  });
+        result.value = std::move(tokenizer);
+    } catch (const std::exception& exception) {
+        result.errors.emplace_back(std::string("GGUF tokenizer: ") + exception.what());
+        result.value = ModelTokenizer{};
     }
     return result;
 }

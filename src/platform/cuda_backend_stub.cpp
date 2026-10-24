@@ -202,6 +202,33 @@ ValidationResult CudaBackend::glm53_mla_decode_finish(
     return cuda_unavailable();
 }
 
+ValidationResult CudaBackend::glm53_sparse_mla_decode_to_mhc(
+    const CudaGlm53MlaRequest&, std::span<float>,
+    const std::function<ValidationResult()>&) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::glm53_sparse_mla_decode_finish(
+    const CudaGlm53MlaRequest&, std::span<const float>) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::glm53_sparse_scores(
+    int, const CudaGlm53SparseScoresRequest&, std::span<float>) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::glm53_sparse_attend(
+    int, std::span<const float>, std::span<float>) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::glm53_index_select(
+    int, const CudaGlm53IndexSelectRequest&, std::span<std::uint32_t>,
+    std::span<std::uint32_t>) {
+    return cuda_unavailable();
+}
+
 ValidationResult CudaBackend::enqueue_glm53_expert_gate_up(
     int, std::span<const CudaGlm53Expert>, std::span<const float>) {
     return cuda_unavailable();
@@ -218,6 +245,41 @@ ValidationResult CudaBackend::enqueue_glm53_expert_down(
 }
 
 ValidationResult CudaBackend::collect_glm53_expert_down(
+    int, std::span<float>) {
+    return cuda_unavailable();
+}
+
+bool CudaBackend::glm53_regfed_expert_admissible(
+    const CudaGlm53Expert&) noexcept {
+    return false;
+}
+
+bool CudaBackend::glm53_regfed_expert_prepacked(
+    const CudaGlm53Expert&) noexcept {
+    return false;
+}
+
+ValidationResult CudaBackend::prepack_glm53_regfed_expert(
+    int, const CudaGlm53Expert&) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::enqueue_glm53_regfed_expert_gate_up(
+    int, std::span<const CudaGlm53Expert>, std::span<const float>, std::uint32_t) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::collect_glm53_regfed_expert_gate_up(
+    int, std::span<float>, std::span<float>) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::enqueue_glm53_regfed_expert_down(
+    int, std::span<const CudaGlm53Expert>, std::span<const float>, std::uint32_t) {
+    return cuda_unavailable();
+}
+
+ValidationResult CudaBackend::collect_glm53_regfed_expert_down(
     int, std::span<float>) {
     return cuda_unavailable();
 }

@@ -171,7 +171,7 @@ usage:
 
 required:
   --model DIR                 checkpoint directory
-  --model-type TYPE           gemma4 | deepseek | glm | glm53 | laguna | inkling | kimi-k3
+  --model-type TYPE           gemma4 | deepseek | glm | glm53 | laguna | inkling | kimi-k3 | flint
 
 session:
   --prompt TEXT               answer TEXT and exit instead of prompting
@@ -505,7 +505,9 @@ bool parse_options(int argc, char** argv, Options& options) {
             return false;
         }
     }
-    if (!options.devices_explicit) options.devices = {0, 1, 2};
+    // Unset means every visible device (RuntimeConfig's contract); the old
+    // {0, 1, 2} default named the development box's three GPUs.
+    if (!options.devices_explicit) options.devices.clear();
     std::string sampling_error;
     if (!strata::validate_sampling_options(options.sampling, sampling_error)) {
         std::cerr << "error: invalid sampler option: " << sampling_error << '\n';
@@ -803,7 +805,8 @@ void print_banner(const Options& options,
               << term::grey() << "  ·  " << term::reset() << registration.name
               << "\n\n";
     print_field("model", options.model);
-    print_field("devices", strata::cli::devices_text(options.devices) +
+    print_field("devices", (options.devices.empty() ? std::string("all visible")
+                                                    : strata::cli::devices_text(options.devices)) +
                                "   context " + std::to_string(options.context_size) +
                                " tokens   vram " +
                                [&] {

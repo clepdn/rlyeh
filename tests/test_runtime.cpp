@@ -4,6 +4,116 @@
 #include "strata/engine/runtime_support.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+namespace {
+
+// Restores the process environment even when REQUIRE throws out of a test.
+class ScopedEnvironmentVariable {
+public:
+    ScopedEnvironmentVariable(const char* name, const char* value)
+        : name_(name) {
+        if (const char* previous = std::getenv(name); previous != nullptr) {
+            previous_ = true;
+            previous_value_ = previous;
+        }
+        apply(value);
+    }
+    ~ScopedEnvironmentVariable() {
+        apply(previous_ ? previous_value_.c_str() : nullptr);
+    }
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) =
+        delete;
+
+private:
+    void apply(const char* value) {
+        if (value == nullptr) {
+            unsetenv(name_.c_str());
+        } else {
+            setenv(name_.c_str(), value, 1);
+        }
+    }
+
+    std::string name_;
+    bool previous_{};
+    std::string previous_value_;
+};
+
+}  // namespace
+
+TEST_CASE("Flint budget parser rejects the uint64 byte boundary") {
+    const auto* flint = strata::find_model_by_cli_name("flint");
+    REQUIRE(flint != nullptr);
+    REQUIRE(flint->make != nullptr);
+
+    // Exercise both environment knobs through the public executor entry point.
+    // A device is named explicitly so the budget is validated before any
+    // device-count or checkpoint access; an accepted budget would proceed to
+    // runtime initialization and fail there instead.
+    const auto rejection = [flint](const char* variable, const char* value) {
+        const bool host_cache =
+            std::string_view(variable) == "STRATA_FLINT_HOST_CACHE_GIB";
+        ScopedEnvironmentVariable host("STRATA_FLINT_HOST_CACHE_GIB",
+                                       host_cache ? value : nullptr);
+        ScopedEnvironmentVariable headroom("STRATA_FLINT_VRAM_HEADROOM_GIB",
+                                           host_cache ? nullptr : value);
+        strata::RuntimeConfig config;
+        config.model = strata::RuntimeModel::Flint;
+        config.devices = {0};
+        auto executor = flint->make();
+        return executor->initialize("not-present", config, nullptr);
+    };
+    const auto mentions = [](const strata::ValidationResult& result,
+                             std::string_view text) {
+        return std::any_of(result.errors.begin(), result.errors.end(),
+                           [text](const std::string& error) {
+                               return error.find(text) != std::string::npos;
+                           });
+    };
+
+    for (const char* variable : {"STRATA_FLINT_HOST_CACHE_GIB",
+                                 "STRATA_FLINT_VRAM_HEADROOM_GIB"}) {
+        // 2^34 GiB is exactly 2^64 bytes: the first count a uint64_t cannot
+        // represent. 2^34 + 1 GiB overflows, and a sub-byte positive budget
+        // must not truncate into the explicit zero or automatic-cache case.
+        const auto boundary = rejection(variable, "17179869184");
+        REQUIRE(!boundary.ok());
+        REQUIRE(mentions(boundary, "too large"));
+
+        const auto overflow = rejection(variable, "17179869185");
+        REQUIRE(!overflow.ok());
+        REQUIRE(mentions(overflow, "too large"));
+
+        const auto sub_byte = rejection(variable, "0.0000000001");
+        REQUIRE(!sub_byte.ok());
+        REQUIRE(mentions(sub_byte, "below one byte"));
+
+        // Existing strictness is unchanged: negatives are range errors, NaN is
+        // not finite, and trailing garbage cannot be silently truncated.
+        for (const char* invalid : {"-1", "nan", "2garbage"}) {
+            const auto rejected = rejection(variable, invalid);
+            REQUIRE(!rejected.ok());
+            REQUIRE(mentions(rejected, "not a non-negative decimal number"));
+        }
+
+        // One GiB less still fits: 2^64 - 2^30 bytes. It reaches runtime
+        // initialization, so the only assertion here is that the parser did
+        // not reject it as out of range.
+        const auto largest_valid = rejection(variable, "17179869183");
+        REQUIRE(!largest_valid.ok());
+        REQUIRE(!mentions(largest_valid, "too large"));
+        REQUIRE(!mentions(largest_valid, "below one byte"));
+    }
+
+    // Explicit zero remains a distinct, existing diagnostic for the cache
+    // knob rather than being folded into the sub-byte rejection.
+    const auto explicit_zero = rejection("STRATA_FLINT_HOST_CACHE_GIB", "0");
+    REQUIRE(!explicit_zero.ok());
+    REQUIRE(mentions(explicit_zero, "explicit empty expert cache"));
+}
 
 TEST_CASE("common runtime validation rejects duplicate devices") {
     const std::vector<int> devices{0, 0};
@@ -132,12 +242,13 @@ TEST_CASE("runtime session cannot generate before initialization") {
 // -- the facade falls through to std::monostate, so generation afterward
 // must report the same "not initialized" error every model gets from a
 // session that was never touched, not silently produce output or crash.
-TEST_CASE("initialization failure leaves generation disabled, all seven models") {
-    constexpr std::array<strata::RuntimeModel, 7> models{
+TEST_CASE("initialization failure leaves generation disabled, all models") {
+    constexpr std::array<strata::RuntimeModel, 9> models{
         strata::RuntimeModel::Glm52,     strata::RuntimeModel::Glm53,
         strata::RuntimeModel::DeepSeekV4,
         strata::RuntimeModel::Gemma4,    strata::RuntimeModel::Laguna,
         strata::RuntimeModel::Inkling,   strata::RuntimeModel::KimiK3,
+        strata::RuntimeModel::Qwen4Exp,  strata::RuntimeModel::Flint,
     };
     for (const auto model : models) {
         strata::RuntimeSession runtime;
@@ -198,15 +309,15 @@ TEST_CASE("generation metrics can express reuse fields as not applicable") {
 
 // Without -Wl,--whole-archive on strata_models, every ModelRegistrar is
 // dropped by the linker -- nothing references those objects by name -- and
-// find_model returns null for all seven models. Every binary then rejects every
-// --model-type. Nothing else in the suite catches that: the initialization
+// find_model returns null for all registered models. Every binary then rejects
+// every --model-type. Nothing else in the suite catches that: the initialization
 // and rejection tests below pass just as happily against an empty registry,
 // because "unhandled runtime model: 0" is still a failure and an
 // uninitialized session still says "not initialized".
 TEST_CASE("every model is registered, which is what --whole-archive buys") {
-    REQUIRE(strata::registered_models().size() == 7U);
+    REQUIRE(strata::registered_models().size() == 9U);
     for (const auto* cli_name : {"glm", "glm53", "deepseek", "gemma4", "kimi-k3",
-                                 "laguna", "inkling"}) {
+                                 "laguna", "inkling", "qwen4exp", "flint"}) {
         const auto* found = strata::find_model_by_cli_name(cli_name);
         REQUIRE(found != nullptr);
         REQUIRE(found->make != nullptr);
