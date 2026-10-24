@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -445,10 +446,17 @@ bool read_request(int socket, HttpRequest& request, std::string& error) {
     return true;
 }
 
+// A turn the budget cut is "length" even if a call completed inside it: the
+// client is told the answer is incomplete. Only a turn that ended on its own
+// reports the calls it finished.
 std::string finish_reason(const strata::GenerationResult& result,
-                          const strata::GenerationOptions& options) {
-    return result.generated_token_ids.size() >= options.maximum_new_tokens
-        && !result.stopped ? "length" : "stop";
+                          const strata::GenerationOptions& options,
+                          bool tool_calls) {
+    if (result.generated_token_ids.size() >= options.maximum_new_tokens &&
+        !result.stopped) {
+        return "length";
+    }
+    return tool_calls ? "tool_calls" : "stop";
 }
 
 std::string token_logprobs_json(
@@ -494,9 +502,9 @@ class ApiServer {
 public:
     ApiServer(const Options& options, strata::RuntimeSession& runtime,
               strata::ModelTokenizer tokenizer,
-              strata::ReasoningFormat reasoning)
+              strata::ReasoningFormat reasoning, bool accepts_tools)
         : options_(options), runtime_(runtime), tokenizer_(std::move(tokenizer)),
-          reasoning_(reasoning) {}
+          reasoning_(reasoning), accepts_tools_(accepts_tools) {}
 
     void handle(int socket, const HttpRequest& http) {
         const auto query = http.target.find('?');
@@ -590,7 +598,7 @@ private:
                        "invalid_request_error", "model_not_found");
             return;
         }
-        if (request.has_tools) {
+        if (!request.generation.tools.empty() && !accepts_tools_) {
             std::cerr << "[request] id=" << id
                       << " phase=rejected status=400 error=unsupported_tools\n";
             send_error(socket, 400, "Bad Request",
@@ -674,6 +682,7 @@ private:
         }
         strata::GenerationMetrics aggregated;
         std::uint64_t returned_tokens = 0U;
+        std::uint64_t returned_tool_calls = 0U;
         for (std::uint32_t index = 0U; index < request.n; ++index) {
             auto options = request.generation;
             options.sampling.seed = request.has_seed
@@ -701,27 +710,35 @@ private:
             bool first_token = true;
             std::string utf8_pending;
             strata::ReasoningSplitter splitter(chat_reasoning(chat));
+            // A model that takes tools can answer with calls in its text, and
+            // every answer byte then has to pass through the parser so that
+            // call markup is not published as content.
+            const bool parses_tools = chat && !request.generation.tools.empty();
+            std::optional<strata::ToolCallParser> calls;
+            if (parses_tools) {
+                calls.emplace(request.generation.tools,
+                              "call_" + id + '-' + std::to_string(index) + '-');
+            }
             // One delta object may carry both halves: the piece that completes
             // the closing tag ends the reasoning and opens the answer.
-            const auto delta_json =
-                [&](const strata::ReasoningSplitter::Delta& delta) {
-                    std::ostringstream fields;
-                    fields << "\"delta\":{";
-                    bool written = false;
-                    if (request.include_reasoning && !delta.reasoning.empty()) {
-                        fields << "\"reasoning_content\":\""
-                               << strata::cli::json_escape(delta.reasoning)
-                               << '"';
-                        written = true;
-                    }
-                    if (!delta.content.empty()) {
-                        if (written) fields << ',';
-                        fields << "\"content\":\""
-                               << strata::cli::json_escape(delta.content) << '"';
-                    }
-                    fields << '}';
-                    return fields.str();
-                };
+            const auto delta_json = [&](std::string_view reasoning,
+                                        std::string_view content) {
+                std::ostringstream fields;
+                fields << "\"delta\":{";
+                bool written = false;
+                if (request.include_reasoning && !reasoning.empty()) {
+                    fields << "\"reasoning_content\":\""
+                           << strata::cli::json_escape(reasoning) << '"';
+                    written = true;
+                }
+                if (!content.empty()) {
+                    if (written) fields << ',';
+                    fields << "\"content\":\""
+                           << strata::cli::json_escape(content) << '"';
+                }
+                fields << '}';
+                return fields.str();
+            };
             const auto send_chunk = [&](const std::string& body) {
                 std::ostringstream chunk;
                 chunk << "data: {\"id\":\"" << id << "\",\"object\":\""
@@ -732,6 +749,30 @@ private:
                       << body
                       << ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
                 return send_all(socket, chunk.str());
+            };
+            // OpenAI splits a streamed call into one chunk that names it and
+            // one chunk per argument fragment, all keyed by `index`.
+            const auto send_tools = [&](const strata::ToolCallParser::Delta& parsed) {
+                for (const auto& start : parsed.starts) {
+                    std::ostringstream fields;
+                    fields << "\"delta\":{\"tool_calls\":[{\"index\":"
+                           << start.index << ",\"id\":\""
+                           << strata::cli::json_escape(start.id)
+                           << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                           << strata::cli::json_escape(start.name)
+                           << "\",\"arguments\":\"\"}}]}";
+                    if (!send_chunk(fields.str())) return false;
+                }
+                for (const auto& argument : parsed.arguments) {
+                    std::ostringstream fields;
+                    fields << "\"delta\":{\"tool_calls\":[{\"index\":"
+                           << argument.index
+                           << ",\"function\":{\"arguments\":\""
+                           << strata::cli::json_escape(argument.text)
+                           << "\"}}]}";
+                    if (!send_chunk(fields.str())) return false;
+                }
+                return true;
             };
             std::cerr << "[request] id=" << id
                       << " phase=generation_start choice=" << index << '\n';
@@ -767,12 +808,34 @@ private:
                         return connected;
                     }
                     const auto delta = splitter.consume(ready);
+                    std::string content = delta.content;
+                    strata::ToolCallParser::Delta parsed;
+                    if (calls) {
+                        parsed = calls->consume(content);
+                        content = parsed.content;
+                    }
                     // A piece held back as a possible delimiter produces no
                     // delta yet; sending an empty one would be a chunk that
                     // says nothing.
-                    if (delta.empty()) return true;
-                    connected = send_chunk(delta_json(delta));
-                    return connected;
+                    if (!content.empty() ||
+                        (request.include_reasoning && !delta.reasoning.empty())) {
+                        connected = send_chunk(
+                            delta_json(delta.reasoning, content));
+                        if (!connected) return false;
+                    }
+                    if (calls) {
+                        connected = send_tools(parsed);
+                        if (!connected) return false;
+                        // `parallel_tool_calls: false` ends the turn once the
+                        // first call has closed, after its closing brace has
+                        // been delivered. The caller asked for one call, and
+                        // continuing could only add calls it would discard.
+                        if (!request.parallel_tool_calls &&
+                            parsed.completed_calls != 0U) {
+                            return false;
+                        }
+                    }
+                    return true;
                 };
             auto result = runtime_.generate_chat_stream(request.messages, options, callback);
             // Whatever the splitter still holds was real output: a generation
@@ -780,7 +843,23 @@ private:
             // when --max-new cannot reach it -- must not silently lose it.
             if (result.ok() && connected && chat) {
                 const auto tail = splitter.finish();
-                if (!tail.empty()) connected = send_chunk(delta_json(tail));
+                if (calls) {
+                    const auto parsed = calls->consume(tail.content);
+                    const auto ended = calls->finish();
+                    const std::string content = parsed.content + ended.content;
+                    if (!content.empty() ||
+                        (request.include_reasoning && !tail.reasoning.empty())) {
+                        connected = send_chunk(
+                            delta_json(tail.reasoning, content));
+                    }
+                    if (connected) connected = send_tools(parsed);
+                    if (connected) connected = send_tools(ended);
+                } else if (!tail.content.empty() ||
+                           (request.include_reasoning &&
+                            !tail.reasoning.empty())) {
+                    connected = send_chunk(
+                        delta_json(tail.reasoning, tail.content));
+                }
             }
             if (!result.ok()) {
                 std::cerr << "[request] id=" << id
@@ -799,6 +878,7 @@ private:
                 aggregated.reused_prompt_tokens.value_or(0U) +
                 result.metrics.reused_prompt_tokens.value_or(0U);
             returned_tokens += result.generated_token_ids.size();
+            if (calls) returned_tool_calls += calls->calls().size();
             if (!connected) {
                 std::cerr << "[request] id=" << id
                           << " phase=cancelled stage=generation completion_tokens="
@@ -841,7 +921,9 @@ private:
             if (chat) final << "\"delta\":{}";
             else final << "\"text\":\"\"";
             final << ",\"logprobs\":null,\"finish_reason\":\""
-                  << finish_reason(result, options) << "\"}]";
+                  << finish_reason(result, options,
+                                   calls.has_value() && !calls->calls().empty())
+                  << "\"}]";
             if (index + 1U == request.n) {
                 final << ",\"usage\":"
                       << strata::render_openai_usage(
@@ -861,7 +943,8 @@ private:
         std::cerr << "[request] id=" << id
                   << " phase=completed status=200 prompt_tokens="
                   << aggregated.prompt_tokens << " completion_tokens="
-                  << returned_tokens << " prefill_ms="
+                  << returned_tokens << " tool_calls=" << returned_tool_calls
+                  << " prefill_ms="
                   << aggregated.prefill_seconds * 1000.0 << " decode_ms="
                   << aggregated.decode_seconds * 1000.0 << " total_ms="
                   << elapsed_ms(request_started) << '\n';
@@ -872,8 +955,18 @@ private:
                   std::chrono::steady_clock::time_point request_started) {
         const auto created = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
+        // The answer half of each choice, with the calls its text carried.
+        // Text is parsed once, after generation, so both paths agree on what a
+        // call is; the callback below only watches for the first one to close.
+        struct ParsedChoice {
+            std::string reasoning;
+            std::string content;
+            std::vector<strata::ChatToolCall> calls;
+        };
         std::vector<strata::GenerationResult> results;
+        std::vector<ParsedChoice> parsed;
         results.reserve(request.n);
+        parsed.reserve(request.n);
         for (std::uint32_t index = 0U; index < request.n; ++index) {
             auto options = request.generation;
             options.sampling.seed = request.has_seed
@@ -882,7 +975,28 @@ private:
                     std::chrono::steady_clock::now().time_since_epoch().count()) + index;
             std::cerr << "[request] id=" << id
                       << " phase=generation_start choice=" << index << '\n';
-            auto result = runtime_.generate_chat_stream(request.messages, options);
+            strata::ReasoningSplitter early_splitter(chat_reasoning(true));
+            std::optional<strata::ToolCallParser> early_parser;
+            if (chat && !request.generation.tools.empty() &&
+                !request.parallel_tool_calls) {
+                early_parser.emplace(request.generation.tools,
+                                     "call_" + id + '-' +
+                                         std::to_string(index) + '-');
+            }
+            strata::TokenStreamCallback callback;
+            if (early_parser) {
+                // `parallel_tool_calls: false` asks for one call; stopping at
+                // its closing tag is the same early end the streaming path
+                // takes, and keeps the turn from decoding calls that would be
+                // thrown away.
+                callback = [&](std::uint32_t, std::string_view piece) {
+                    const auto split = early_splitter.consume(piece);
+                    const auto delta = early_parser->consume(split.content);
+                    return delta.completed_calls == 0U;
+                };
+            }
+            auto result = runtime_.generate_chat_stream(request.messages, options,
+                                                        callback);
             if (!result.ok()) {
                 std::cerr << "[request] id=" << id
                           << " phase=error stage=generation error="
@@ -902,9 +1016,30 @@ private:
                            "model did not produce a valid JSON object", "server_error");
                 return;
             }
+            ParsedChoice choice;
+            if (chat) {
+                const auto split = strata::split_reasoning(chat_reasoning(true),
+                                                           result.text);
+                choice.reasoning = split.reasoning;
+                choice.content = split.content;
+                // A call the answer never closed is incomplete, so its raw
+                // text stays content and it is not reported as a call.
+                if (!request.generation.tools.empty()) {
+                    strata::ToolCallParser parser(
+                        request.generation.tools,
+                        "call_" + id + '-' + std::to_string(index) + '-',
+                        true);
+                    const auto head = parser.consume(choice.content);
+                    const auto tail = parser.finish();
+                    choice.content = head.content + tail.content;
+                    choice.calls = parser.calls();
+                }
+            }
             results.push_back(std::move(result));
+            parsed.push_back(std::move(choice));
         }
         std::uint64_t completion_tokens = 0U;
+        std::uint64_t tool_calls = 0U;
         strata::GenerationMetrics aggregated;
         std::ostringstream response;
         response << "{\"id\":\"" << id << "\",\"object\":\""
@@ -927,17 +1062,49 @@ private:
                 result.metrics.reused_prompt_tokens.value_or(0U);
             response << "{\"index\":" << index << ',';
             if (chat) {
-                const auto split = strata::split_reasoning(chat_reasoning(true),
-                                                           result.text);
+                const auto& choice = parsed[index];
                 response << "\"message\":{\"role\":\"assistant\",";
-                if (request.include_reasoning && !split.reasoning.empty()) {
+                if (request.include_reasoning && !choice.reasoning.empty()) {
                     response << "\"reasoning_content\":\""
-                             << strata::cli::json_escape(split.reasoning)
+                             << strata::cli::json_escape(choice.reasoning)
                              << "\",";
                 }
-                response << "\"content\":\""
-                         << strata::cli::json_escape(split.content)
-                         << "\",\"refusal\":null,\"tool_calls\":null}";
+                // A turn that only called functions has no message text.
+                // OpenAI sends null rather than an empty string there, and a
+                // whitespace-only preamble is no more text than nothing.
+                const bool no_text =
+                    !choice.calls.empty() &&
+                    std::all_of(choice.content.begin(), choice.content.end(),
+                                [](char value) {
+                                    return std::isspace(
+                                               static_cast<unsigned char>(value)) != 0;
+                                });
+                if (no_text) {
+                    response << "\"content\":null,";
+                } else {
+                    response << "\"content\":\""
+                             << strata::cli::json_escape(choice.content)
+                             << "\",";
+                }
+                response << "\"refusal\":null,\"tool_calls\":";
+                if (choice.calls.empty()) {
+                    response << "null}";
+                } else {
+                    tool_calls += choice.calls.size();
+                    response << '[';
+                    for (std::size_t call = 0U; call < choice.calls.size(); ++call) {
+                        if (call != 0U) response << ',';
+                        const auto& entry = choice.calls[call];
+                        response << "{\"id\":\""
+                                 << strata::cli::json_escape(entry.id)
+                                 << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                                 << strata::cli::json_escape(entry.name)
+                                 << "\",\"arguments\":\""
+                                 << strata::cli::json_escape(entry.arguments)
+                                 << "\"}}";
+                    }
+                    response << "]}";
+                }
             } else {
                 response << "\"text\":\"" << strata::cli::json_escape(result.text) << '"';
             }
@@ -945,7 +1112,9 @@ private:
             if (request.logprobs) response << token_logprobs_json(result, tokenizer_);
             else response << "null";
             response << ",\"finish_reason\":\""
-                     << finish_reason(result, request.generation) << "\"}";
+                     << finish_reason(result, request.generation,
+                                      chat && !parsed[index].calls.empty())
+                     << "\"}";
         }
         const auto prompt_tokens = aggregated.prompt_tokens;
         response << "],\"usage\":"
@@ -969,6 +1138,7 @@ private:
         std::cerr << "[request] id=" << id
                   << " phase=completed status=200 prompt_tokens=" << prompt_tokens
                   << " completion_tokens=" << completion_tokens
+                  << " tool_calls=" << tool_calls
                   << " total_ms=" << request_seconds * 1000.0
                   << " serving_overhead_ms=" << overhead_ms
                   << " decode_step_ms=" << decode_step_ms
@@ -989,6 +1159,7 @@ private:
     strata::RuntimeSession& runtime_;
     strata::ModelTokenizer tokenizer_;
     strata::ReasoningFormat reasoning_{};
+    bool accepts_tools_{};
     std::atomic<std::uint64_t> request_id_{};
 };
 
@@ -1626,7 +1797,7 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
     std::cerr << "[ready] http://" << options.host << ':' << options.port << "\n";
     ApiServer server(options, runtime, std::move(tokenizer.value),
-                     registration->reasoning);
+                     registration->reasoning, registration->accepts_tools);
     const bool concurrent_requests =
         registration->model == strata::RuntimeModel::Glm53;
     // The GLM scheduler multiplexes generation iterations, so its HTTP front

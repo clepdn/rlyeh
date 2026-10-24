@@ -645,11 +645,11 @@ TEST_CASE("flint: chat prompt reproduces the template for text-only messages") {
     messages.emplace_back(strata::ChatRole::System, "You are Flint.");
     messages.emplace_back(strata::ChatRole::User, "Hi");
     messages.emplace_back(strata::ChatRole::Assistant, "Hello");
-    const auto prompt = strata::render_flint_chat_prompt(messages, "xhigh", true);
+    const auto prompt = strata::render_flint_chat_prompt(messages, {}, "xhigh", true);
     REQUIRE(prompt ==
             "<|system|>You are Flint.<|user|>Hi<|assistant|>Hello<|assistant|>");
     REQUIRE(prompt.find("<|begin_of_text|>") == std::string::npos);
-    REQUIRE(strata::render_flint_chat_prompt(messages, "low", false) == prompt);
+    REQUIRE(strata::render_flint_chat_prompt(messages, {}, "low", false) == prompt);
 }
 
 TEST_CASE("flint: chat prompt escapes special markers and keeps assistant text verbatim") {
@@ -659,7 +659,7 @@ TEST_CASE("flint: chat prompt escapes special markers and keeps assistant text v
                           std::string("\x3cthink\x3e") + "because" +
                               std::string("\x3c/think\x3e") + "answer");
     messages.emplace_back(strata::ChatRole::Tool, "tool output");
-    const auto prompt = strata::render_flint_chat_prompt(messages, "", true);
+    const auto prompt = strata::render_flint_chat_prompt(messages, {}, "", true);
     const std::string expected =
         "<|user|>&lt;|user|&gt;hello<|assistant|>" "\x3cthink\x3e" "because" "\x3c/think\x3e"
         "answer<|observation|><tool_response>tool output</tool_response><|assistant|>";
@@ -676,7 +676,7 @@ TEST_CASE("flint: assistant turns render identically on later prompts") {
     std::vector<strata::ChatMessage> messages;
     messages.emplace_back(strata::ChatRole::System, "You are Flint.");
     messages.emplace_back(strata::ChatRole::User, "think about it");
-    const auto first = strata::render_flint_chat_prompt(messages, "", true);
+    const auto first = strata::render_flint_chat_prompt(messages, {}, "", true);
     // What the runtime actually fed: the turn's prompt plus the generated
     // stream. The stream ends in the template's close marker with no opening
     // tag, exactly as this model emits reasoning.
@@ -684,7 +684,7 @@ TEST_CASE("flint: assistant turns render identically on later prompts") {
     const std::string cached = first + answer;
     messages.emplace_back(strata::ChatRole::Assistant, answer);
     messages.emplace_back(strata::ChatRole::User, "again");
-    const auto next = strata::render_flint_chat_prompt(messages, "", true);
+    const auto next = strata::render_flint_chat_prompt(messages, {}, "", true);
     // The cached sequence is a strict prefix of the next prompt, so the
     // runtime reuses it instead of re-prefilling the conversation.
     REQUIRE(next.size() > cached.size());
@@ -694,9 +694,94 @@ TEST_CASE("flint: assistant turns render identically on later prompts") {
                           "before " + std::string("\x3cthink\x3e") + "inner" +
                               std::string("\x3c/think\x3e") + " after");
     messages.emplace_back(strata::ChatRole::User, "and?");
-    const auto later = strata::render_flint_chat_prompt(messages, "", true);
+    const auto later = strata::render_flint_chat_prompt(messages, {}, "", true);
     REQUIRE(later.starts_with(next + "before " + std::string("\x3cthink\x3e") + "inner" +
                               std::string("\x3c/think\x3e") + " after"));
+}
+
+namespace {
+
+// The tools used by both golden renderer cases. The schema text is compact, as
+// a client sends it; the renderer reparses and re-emits it in Python layout.
+[[nodiscard]] std::vector<strata::ChatTool> golden_tools() {
+    std::vector<strata::ChatTool> tools;
+    strata::ChatTool weather;
+    weather.name = "get_weather";
+    weather.description = "Look up the weather — including 東京 forecasts 🌧️.";
+    weather.parameters =
+        R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"options":{"type":"object","properties":{"units":{"type":"string","enum":["metric","imperial"]}},"required":["units"]}},"required":["city","days"]})";
+    weather.strict = true;
+    tools.push_back(std::move(weather));
+    strata::ChatTool search;
+    search.name = "search";
+    tools.push_back(std::move(search));
+    return tools;
+}
+
+}  // namespace
+
+// Both expected prompts below were rendered by the real chat_template.jinja
+// under the environment transformers uses: ImmutableSandboxedEnvironment with
+// trim_blocks, lstrip_blocks and the loopcontrols extension, a tojson filter
+// that is json.dumps(ensure_ascii=False), add_generation_prompt=True, and tool
+// dicts shaped as SGLang hands them to the template. Jinja2 3.1.6.
+TEST_CASE("flint: chat prompt reproduces the template with tools and tool calls") {
+    auto tools = golden_tools();
+    std::vector<strata::ChatMessage> messages;
+    messages.emplace_back(strata::ChatRole::System,
+                          "You are Flint, a careful assistant.");
+    messages.emplace_back(strata::ChatRole::User, "Look up Paris.");
+    strata::ChatMessage assistant(strata::ChatRole::Assistant, "Checking.");
+    assistant.reasoning = "I need the weather.";
+    assistant.tool_calls.push_back(strata::ChatToolCall{
+        "call_1", "get_weather",
+        R"({"city": "Paris", "days": 3, "options": {"units": "metric", "alerts": false}, "urgent": true})"});
+    assistant.tool_calls.push_back(strata::ChatToolCall{
+        "call_2", "search", R"({"query": "Eiffel Tower hours", "limit": 5})"});
+    messages.push_back(std::move(assistant));
+    strata::ChatMessage first_result(strata::ChatRole::Tool, "18 C, clear");
+    first_result.tool_call_id = "call_1";
+    messages.push_back(std::move(first_result));
+    strata::ChatMessage second_result(strata::ChatRole::Tool, "Open 9-5");
+    second_result.tool_call_id = "call_2";
+    messages.push_back(std::move(second_result));
+    messages.emplace_back(strata::ChatRole::User, "Summarize.");
+
+    const std::string expected =
+        R"FLINT(<|system|>You are Flint, a careful assistant.<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>{"description": "Look up the weather — including 東京 forecasts 🌧️.", "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "options": {"type": "object", "properties": {"units": {"type": "string", "enum": ["metric", "imperial"]}}, "required": ["units"]}}, "required": ["city", "days"]}, "strict": true}{"description": null, "name": "search", "parameters": null, "strict": false}</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>
+<|user|>Look up Paris.<|assistant|><think>I need the weather.</think>Checking.<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>3</arg_value><arg_key>options</arg_key><arg_value>{"units": "metric", "alerts": false}</arg_value><arg_key>urgent</arg_key><arg_value>true</arg_value></tool_call><tool_call>search<arg_key>query</arg_key><arg_value>Eiffel Tower hours</arg_value><arg_key>limit</arg_key><arg_value>5</arg_value></tool_call><|observation|><tool_response>18 C, clear</tool_response><|observation|><tool_response>Open 9-5</tool_response><|user|>Summarize.<|assistant|>)FLINT";
+    REQUIRE(strata::render_flint_chat_prompt(messages, tools, "", true) ==
+            expected);
+}
+
+TEST_CASE("flint: tool preamble follows a system-only conversation") {
+    auto tools = golden_tools();
+    std::vector<strata::ChatMessage> messages;
+    messages.emplace_back(strata::ChatRole::System, "You are Flint.");
+
+    const std::string expected =
+        R"FLINT(<|system|>You are Flint.<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>{"description": "Look up the weather — including 東京 forecasts 🌧️.", "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "options": {"type": "object", "properties": {"units": {"type": "string", "enum": ["metric", "imperial"]}}, "required": ["units"]}}, "required": ["city", "days"]}, "strict": true}{"description": null, "name": "search", "parameters": null, "strict": false}</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>
+<|assistant|>)FLINT";
+    REQUIRE(strata::render_flint_chat_prompt(messages, tools, "", true) ==
+            expected);
 }
 
 TEST_CASE("flint: sliding KV capacity covers a whole prefill chunk") {

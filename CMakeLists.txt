@@ -66,6 +66,7 @@ add_library(strata_platform STATIC
     src/platform/gguf.cpp
     src/platform/hardware_profile.cpp
     src/platform/json_cursor.cpp
+    src/platform/json_value.cpp
     src/platform/numa_topology.cpp
     src/platform/numerics.cpp
     src/platform/process_stats.cpp
@@ -499,6 +500,7 @@ if(BUILD_TESTING)
         tests/test_model.cpp
         tests/test_model_catalog.cpp
         tests/test_openai_protocol.cpp
+        tests/test_json_value.cpp
         tests/test_placement.cpp
         tests/test_q4.cpp
         tests/test_trace.cpp

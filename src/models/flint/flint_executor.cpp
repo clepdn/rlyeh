@@ -141,8 +141,8 @@ public:
                                 ? default_reasoning_effort_
                                 : options.reasoning_effort;
         auto concrete = runtime_.generate_chat_stream(
-            messages, options.maximum_new_tokens, options.sampling, options.stop,
-            effort, on_token);
+            messages, options.tools, options.maximum_new_tokens, options.sampling,
+            options.stop, effort, on_token);
         result.metrics.reused_prompt_tokens = concrete.metrics.reused_prompt_tokens;
         result.metrics.incremental_kv_continuation =
             concrete.metrics.reused_prompt_tokens > 0U;
@@ -164,7 +164,7 @@ const ModelRegistrar registrar{{
     // The template emits <think> only when a message carries
     // reasoning_content; it has no budget switch and no opening tag.
     ReasoningFormat{"<think>", "</think>", false, ""},
-    [] { return std::unique_ptr<ModelExecutor>(new FlintExecutor()); }}};
+    [] { return std::unique_ptr<ModelExecutor>(new FlintExecutor()); }, true}};
 
 }  // namespace
 }  // namespace strata

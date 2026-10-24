@@ -29,7 +29,10 @@ bool validate_chat_messages(std::span<const ChatMessage> messages,
             error = "chat messages must alternate valid conversation roles";
             return false;
         }
-        if (message.role != ChatRole::Assistant && message.content.empty() &&
+        // A tool result can be empty: a command that printed nothing is still
+        // a result. An assistant turn with calls carries no text either.
+        if (message.role != ChatRole::Assistant &&
+            message.role != ChatRole::Tool && message.content.empty() &&
             message.parts.empty()) {
             error = "chat message content must not be empty";
             return false;

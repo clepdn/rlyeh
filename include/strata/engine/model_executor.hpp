@@ -145,6 +145,9 @@ struct GenerationOptions {
     // unconditionally -- GLM-5.3's does -- has no value here that turns
     // reasoning off, and the lowest budget still reasons.
     std::string reasoning_effort;
+    // Functions the request offers the model. Only a model whose registration
+    // sets `accepts_tools` renders them; the server rejects tools for the rest.
+    std::vector<ChatTool> tools;
 };
 
 // How a model's generated text delimits reasoning from the answer, so a caller
@@ -228,6 +231,9 @@ struct ModelRegistration {
     // Empty for a model that emits no reasoning; see ReasoningFormat.
     ReasoningFormat reasoning{};
     std::unique_ptr<ModelExecutor> (*make)(){};
+    // Whether the model's chat template renders `GenerationOptions::tools` and
+    // assistant tool calls, and its output carries calls the server can parse.
+    bool accepts_tools{};
 };
 
 // Registers a model. Call once per model, from that model's own translation

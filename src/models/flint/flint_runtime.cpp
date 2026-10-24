@@ -7,6 +7,7 @@
 #include "strata/models/flint/flint_device.hpp"
 #include "strata/models/flint/flint_routing.hpp"
 #include "strata/models/flint/flint_speculation.hpp"
+#include "strata/platform/json_value.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -640,6 +641,83 @@ void replace_all(std::string& text, std::string_view from, std::string_view to) 
     replace_all(text, "<|assistant|>", "&lt;|assistant|&gt;");
     replace_all(text, "<|observation|>", "&lt;|observation|&gt;");
     return text;
+}
+
+// The template's tool preamble. transformers renders with trim_blocks=True,
+// so the tool signatures run together between <tools> and </tools> and each
+// tool is one json.dumps object in the key order SGLang hands the template.
+[[nodiscard]] std::string flint_tool_preamble(std::span<const ChatTool> tools) {
+    if (tools.empty()) return {};
+    std::string output =
+        "<|system|>\n"
+        "# Tools\n"
+        "\n"
+        "You may call one or more functions to assist with the user query.\n"
+        "\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>";
+    for (const auto& tool : tools) {
+        JsonValue value;
+        value.kind = JsonValue::Kind::Object;
+        value.members.reserve(4U);
+        JsonValue description;
+        if (tool.description) {
+            description.kind = JsonValue::Kind::String;
+            description.text = *tool.description;
+        }
+        value.members.emplace_back("description", std::move(description));
+        JsonValue name;
+        name.kind = JsonValue::Kind::String;
+        name.text = tool.name;
+        value.members.emplace_back("name", std::move(name));
+        JsonValue parameters;
+        if (!tool.parameters.empty()) {
+            std::string error;
+            if (!parse_json(tool.parameters, parameters, error)) {
+                fail("Flint: tool '" + tool.name + "' has invalid parameters: " + error);
+            }
+        }
+        value.members.emplace_back("parameters", std::move(parameters));
+        JsonValue strict;
+        strict.kind = JsonValue::Kind::Bool;
+        strict.boolean = tool.strict;
+        value.members.emplace_back("strict", std::move(strict));
+        output += dump_json_python(value);
+    }
+    output +=
+        "</tools>\n"
+        "\n"
+        "For each function call, output the function name and arguments within the following XML format:\n"
+        "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>\n";
+    return output;
+}
+
+// One assistant tool call in the template's XML form. String arguments are the
+// raw text between the value tags -- the exact inverse of the renderer -- and
+// every other value is Python JSON.
+void append_flint_tool_call(std::string& output, const ChatToolCall& call) {
+    JsonValue arguments;
+    std::string error;
+    if (!parse_json(call.arguments, arguments, error)) {
+        fail("Flint: tool call '" + call.name + "' has invalid arguments: " + error);
+    }
+    if (arguments.kind != JsonValue::Kind::Object) {
+        fail("Flint: tool call '" + call.name + "' arguments must be a JSON object");
+    }
+    output += "<tool_call>";
+    output += call.name;
+    for (const auto& [key, value] : arguments.members) {
+        output += "<arg_key>";
+        output += key;
+        output += "</arg_key><arg_value>";
+        if (value.kind == JsonValue::Kind::String) {
+            output += value.text;
+        } else {
+            output += dump_json_python(value);
+        }
+        output += "</arg_value>";
+    }
+    output += "</tool_call>";
 }
 
 }  // namespace
@@ -3714,9 +3792,10 @@ ParseResult<std::vector<float>> FlintRuntime::forward_tokens(
 }
 
 FlintGenerationResult FlintRuntime::generate_chat_stream(
-    std::span<const ChatMessage> messages, std::uint32_t maximum_new_tokens,
-    const SamplingOptions& sampling, std::span<const std::string> stop,
-    const std::string& reasoning_effort, const TokenStreamCallback& on_token) {
+    std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
+    std::uint32_t maximum_new_tokens, const SamplingOptions& sampling,
+    std::span<const std::string> stop, const std::string& reasoning_effort,
+    const TokenStreamCallback& on_token) {
     FlintGenerationResult result;
     if (!impl_->initialized) {
         result.errors.emplace_back("Flint: runtime is not initialized");
@@ -3734,7 +3813,8 @@ FlintGenerationResult FlintRuntime::generate_chat_stream(
         std::string message;
         if (!validate_chat_messages(messages, message)) fail(message);
         if (!validate_sampling_options(sampling, message)) fail(message);
-        const auto prompt_text = render_flint_chat_prompt(messages, reasoning_effort, true);
+        const auto prompt_text =
+            render_flint_chat_prompt(messages, tools, reasoning_effort, true);
         auto encoded = runtime.tokenizer.encode(prompt_text);
         if (!encoded.ok()) fail("tokenizer: " + encoded.errors.front());
         result.prompt_token_ids = std::move(encoded.value);
@@ -4125,14 +4205,23 @@ FlintGenerationResult FlintRuntime::generate_chat_stream(
     return result;
 }
 
-// Reproduces chat_template.jinja for text-only conversations without tools.
+// Reproduces chat_template.jinja: the tool preamble is inserted before the
+// first non-system message, or before the final generation prompt when every
+// message is a system message.
 std::string render_flint_chat_prompt(std::span<const ChatMessage> messages,
+                                     std::span<const ChatTool> tools,
                                      const std::string& reasoning_effort,
                                      bool enable_thinking) {
     (void)reasoning_effort;
     (void)enable_thinking;
+    const std::string preamble = flint_tool_preamble(tools);
+    bool tools_pending = !tools.empty();
     std::string out;
     for (const auto& message : messages) {
+        if (tools_pending && message.role != ChatRole::System) {
+            out += preamble;
+            tools_pending = false;
+        }
         switch (message.role) {
             case ChatRole::System:
                 out += "<|system|>";
@@ -4143,14 +4232,20 @@ std::string render_flint_chat_prompt(std::span<const ChatMessage> messages,
                 out += flint_text(message.content);
                 break;
             case ChatRole::Assistant:
-                // Verbatim, exactly what the template renders for m.content
-                // when there is no separate reasoning field (Strata has none).
-                // Re-splitting inline reasoning would synthesize an opening
-                // tag the model never generated, so an assistant turn would
-                // tokenize differently on the next turn and the cached prefix
-                // would stop matching.
+                // Content, reasoning and tool JSON are verbatim: they are what
+                // the runtime generated (or re-rendered) for this turn, and
+                // escaping them would tokenize differently from the cached
+                // sequence and force a full re-prefill.
                 out += "<|assistant|>";
+                if (!message.reasoning.empty()) {
+                    out += kThinkOpen;
+                    out += message.reasoning;
+                    out += kThinkClose;
+                }
                 out += message.content;
+                for (const auto& call : message.tool_calls) {
+                    append_flint_tool_call(out, call);
+                }
                 break;
             case ChatRole::Tool:
                 out += "<|observation|><tool_response>";
@@ -4159,6 +4254,7 @@ std::string render_flint_chat_prompt(std::span<const ChatMessage> messages,
                 break;
         }
     }
+    if (tools_pending) out += preamble;
     out += "<|assistant|>";
     return out;
 }

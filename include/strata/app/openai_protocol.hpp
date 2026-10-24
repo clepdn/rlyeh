@@ -2,8 +2,12 @@
 
 #include "strata/app/runtime.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace strata {
 
@@ -15,7 +19,9 @@ struct OpenAiChatRequest {
     bool stream{};
     bool logprobs{};
     bool json_object{};
-    bool has_tools{};
+    // OpenAI's `parallel_tool_calls`: false ends the turn after the first
+    // complete call rather than accepting every call the model writes.
+    bool parallel_tool_calls{true};
     bool has_max_tokens{};
     bool has_temperature{};
     bool has_top_p{};
@@ -68,6 +74,109 @@ private:
 // `consume` followed by `finish`.
 [[nodiscard]] ReasoningSplitter::Delta split_reasoning(
     const ReasoningFormat& format, std::string_view text);
+
+// Splits a model's answer into text and tool calls while it arrives.
+//
+// Flint writes a call as `<tool_call>`, the function name, then one
+// `<arg_key>key</arg_key><arg_value>value</arg_value>` pair per argument.
+// Those tags are ordinary text and a token boundary falls wherever the
+// tokenizer put it, so the parser holds back any suffix that could still
+// become a tag -- the rule ReasoningSplitter already applies to its
+// delimiters. Argument fragments concatenate to a compact JSON object per
+// call, so a client can assemble the call as the deltas arrive.
+//
+// A string-typed argument (per the tool's JSON schema) is the raw text between
+// its tags and is streamed character by character; every other argument is
+// buffered, trimmed, and parsed as JSON, falling back to a JSON string when it
+// is not valid JSON. That is the exact inverse of how the chat template writes
+// a call back into a prompt.
+//
+// A value whose argument pair never closed is not a call. `whole_text` keeps
+// such a call's raw text so `finish` can return it as content, which is what a
+// non-streaming response does; the streaming path leaves it off because its
+// deltas -- including the partial one -- are already on the wire.
+class ToolCallParser {
+public:
+    struct CallStart {
+        std::uint32_t index{};
+        std::string id;
+        std::string name;
+    };
+
+    // One fragment of a call's arguments. Concatenated per `index` they form a
+    // compact JSON object.
+    struct ArgumentDelta {
+        std::uint32_t index{};
+        std::string text;
+    };
+
+    struct Delta {
+        std::string content;
+        std::vector<CallStart> starts;
+        std::vector<ArgumentDelta> arguments;
+        // Calls that closed while this piece was consumed. A turn with
+        // `parallel_tool_calls: false` ends here, after the closing brace has
+        // been delivered.
+        std::size_t completed_calls{};
+
+        [[nodiscard]] bool empty() const noexcept {
+            return content.empty() && starts.empty() && arguments.empty();
+        }
+    };
+
+    // `tools` decides which names count as calls and how each argument is
+    // typed. Every call id starts with `id_prefix`; the call index completes
+    // it, so ids are unique within the request.
+    ToolCallParser(std::span<const ChatTool> tools, std::string id_prefix,
+                   bool whole_text = false);
+
+    [[nodiscard]] Delta consume(std::string_view piece);
+    [[nodiscard]] Delta finish();
+
+    // Calls that closed, in the order the model wrote them. A call still open
+    // at `finish` is absent.
+    [[nodiscard]] const std::vector<ChatToolCall>& calls() const noexcept {
+        return calls_;
+    }
+
+private:
+    enum class State : std::uint8_t { Scan, Name, Key, Between, Value, Unparsed };
+
+    struct Tool {
+        std::string name;
+        std::string parameters;
+    };
+
+    void process(Delta& delta);
+    void start_value(Delta& delta);
+    void close_call(Delta& delta);
+    void emit(Delta& delta, std::string_view text);
+    void keep_raw(std::string_view text) {
+        if (whole_text_) raw_.append(text);
+    }
+    [[nodiscard]] bool known_tool(std::string_view name) const noexcept;
+    [[nodiscard]] bool string_argument(std::string_view tool,
+                                       std::string_view key) const;
+
+    std::vector<Tool> tools_;
+    std::string id_prefix_;
+    bool whole_text_{};
+
+    State state_{State::Scan};
+    std::string pending_;
+    std::string value_;
+    // Raw text of the open call, from `<tool_call>` on. Only kept whole-text.
+    std::string raw_;
+
+    std::string key_;
+    bool expecting_value_{};
+    bool string_value_{};
+    bool whitespace_after_call_{};
+    bool first_argument_{true};
+    ChatToolCall open_;
+
+    std::vector<ChatToolCall> calls_;
+};
 
 [[nodiscard]] bool parse_openai_chat_request(
     std::string_view json, OpenAiChatRequest& request, std::string& error);

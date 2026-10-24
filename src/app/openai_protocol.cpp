@@ -1,9 +1,13 @@
 #include "strata/app/openai_protocol.hpp"
 
+#include "strata/app/cli.hpp"
+#include "strata/platform/json_value.hpp"
+
 #include "../platform/json_cursor.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <exception>
@@ -113,12 +117,183 @@ bool parse_content_part(detail::JsonCursor& cursor, ChatMessage& message,
     return true;
 }
 
-bool parse_message(detail::JsonCursor& cursor, ChatMessage& message,
-                   std::string& error) {
+// The exact bytes of the next value, captured before `skip_value` moves past
+// it. Tool schemas travel to the model verbatim, so re-serializing them would
+// change the prompt.
+[[nodiscard]] std::string next_value_text(std::string_view json,
+                                          detail::JsonCursor& cursor) {
+    static_cast<void>(cursor.peek());
+    const auto begin = cursor.offset();
+    cursor.skip_value();
+    return std::string(json.substr(begin, cursor.offset() - begin));
+}
+
+[[nodiscard]] bool parse_tool_function(std::string_view json,
+                                       detail::JsonCursor& cursor,
+                                       ChatTool& tool, std::string& error) {
+    cursor.expect('{');
+    bool has_name = false;
+    while (!cursor.consume('}')) {
+        const auto key = cursor.parse_string();
+        cursor.expect(':');
+        if (key == "name") {
+            tool.name = cursor.parse_string();
+            has_name = true;
+        } else if (key == "description") {
+            // OpenAI allows null for a function without a description.
+            if (cursor.peek() == '"') tool.description = cursor.parse_string();
+            else cursor.skip_value();
+        } else if (key == "parameters") {
+            if (cursor.peek() == 'n') {
+                tool.parameters.clear();
+                cursor.skip_value();
+            } else {
+                tool.parameters = next_value_text(json, cursor);
+                JsonValue schema;
+                std::string parse_error;
+                if (!parse_json(tool.parameters, schema, parse_error)) {
+                    error = "tool parameters are not valid JSON: " + parse_error;
+                    return false;
+                }
+                if (schema.kind != JsonValue::Kind::Object) {
+                    error = "tool parameters must be a JSON object";
+                    return false;
+                }
+            }
+        } else if (key == "strict") {
+            if (cursor.peek() == 'n') cursor.skip_value();
+            else tool.strict = cursor.parse_bool();
+        } else {
+            cursor.skip_value();
+        }
+        if (cursor.consume('}')) break;
+        cursor.expect(',');
+    }
+    if (!has_name || tool.name.empty()) {
+        error = "a tool function requires a non-empty name";
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool parse_tool(std::string_view json, detail::JsonCursor& cursor,
+                              ChatTool& tool, std::string& error) {
+    cursor.expect('{');
+    std::string type;
+    bool has_function = false;
+    while (!cursor.consume('}')) {
+        const auto key = cursor.parse_string();
+        cursor.expect(':');
+        if (key == "type") {
+            type = cursor.parse_string();
+        } else if (key == "function") {
+            has_function = true;
+            if (!parse_tool_function(json, cursor, tool, error)) return false;
+        } else {
+            cursor.skip_value();
+        }
+        if (cursor.consume('}')) break;
+        cursor.expect(',');
+    }
+    if (!type.empty() && type != "function") {
+        error = "tools[].type must be \"function\"";
+        return false;
+    }
+    if (!has_function) {
+        error = "a tool requires a function object";
+        return false;
+    }
+    return true;
+}
+
+// Assistant calls echo back the arguments the model produced, which the chat
+// template re-renders argument by argument. Accept both shapes an OpenAI
+// client sends -- the JSON string the API returns, or an already-decoded
+// object -- and keep the compact object text the model actually meant.
+[[nodiscard]] bool parse_tool_call_function(std::string_view json,
+                                            detail::JsonCursor& cursor,
+                                            ChatToolCall& call,
+                                            std::string& error) {
+    cursor.expect('{');
+    bool has_name = false;
+    bool has_arguments = false;
+    while (!cursor.consume('}')) {
+        const auto key = cursor.parse_string();
+        cursor.expect(':');
+        if (key == "name") {
+            call.name = cursor.parse_string();
+            has_name = true;
+        } else if (key == "arguments") {
+            has_arguments = true;
+            std::string text;
+            if (cursor.peek() == '"') text = cursor.parse_string();
+            else text = next_value_text(json, cursor);
+            JsonValue parsed;
+            std::string parse_error;
+            if (!parse_json(text, parsed, parse_error) ||
+                parsed.kind != JsonValue::Kind::Object) {
+                error = "tool call arguments must be a JSON object";
+                return false;
+            }
+            call.arguments = dump_json(parsed);
+        } else {
+            cursor.skip_value();
+        }
+        if (cursor.consume('}')) break;
+        cursor.expect(',');
+    }
+    if (!has_name || call.name.empty()) {
+        error = "a tool call requires a non-empty function name";
+        return false;
+    }
+    if (!has_arguments) {
+        error = "a tool call requires arguments";
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool parse_tool_call(std::string_view json,
+                                   detail::JsonCursor& cursor,
+                                   ChatToolCall& call, std::string& error) {
+    cursor.expect('{');
+    std::string type;
+    bool has_function = false;
+    while (!cursor.consume('}')) {
+        const auto key = cursor.parse_string();
+        cursor.expect(':');
+        if (key == "id") {
+            if (cursor.peek() == '"') call.id = cursor.parse_string();
+            else cursor.skip_value();
+        } else if (key == "type") {
+            type = cursor.parse_string();
+        } else if (key == "function") {
+            has_function = true;
+            if (!parse_tool_call_function(json, cursor, call, error)) return false;
+        } else {
+            cursor.skip_value();
+        }
+        if (cursor.consume('}')) break;
+        cursor.expect(',');
+    }
+    if (!type.empty() && type != "function") {
+        error = "tool_calls[].type must be \"function\"";
+        return false;
+    }
+    if (!has_function) {
+        error = "a tool call requires a function object";
+        return false;
+    }
+    return true;
+}
+
+bool parse_message(std::string_view json, detail::JsonCursor& cursor,
+                   ChatMessage& message, std::string& error) {
     cursor.expect('{');
     std::string role;
     bool has_role = false;
     bool has_content = false;
+    bool has_tool_calls = false;
     while (!cursor.consume('}')) {
         const auto key = cursor.parse_string();
         cursor.expect(':');
@@ -141,14 +316,34 @@ bool parse_message(detail::JsonCursor& cursor, ChatMessage& message,
             } else {
                 cursor.skip_value();
             }
+        } else if (key == "reasoning_content") {
+            if (cursor.peek() == '"') message.reasoning = cursor.parse_string();
+            else cursor.skip_value();
+        } else if (key == "tool_calls") {
+            if (cursor.peek() == 'n') {
+                cursor.skip_value();
+            } else {
+                cursor.expect('[');
+                while (!cursor.consume(']')) {
+                    ChatToolCall call;
+                    if (!parse_tool_call(json, cursor, call, error)) return false;
+                    message.tool_calls.push_back(std::move(call));
+                    if (cursor.consume(']')) break;
+                    cursor.expect(',');
+                }
+                has_tool_calls = !message.tool_calls.empty();
+            }
+        } else if (key == "tool_call_id") {
+            if (cursor.peek() == '"') message.tool_call_id = cursor.parse_string();
+            else cursor.skip_value();
         } else {
             cursor.skip_value();
         }
         if (cursor.consume('}')) break;
         cursor.expect(',');
     }
-    if (!has_role || !has_content) {
-        error = "messages require role and content";
+    if (!has_role) {
+        error = "messages require a role";
         return false;
     }
     if (role == "system" || role == "developer") message.role = ChatRole::System;
@@ -157,6 +352,14 @@ bool parse_message(detail::JsonCursor& cursor, ChatMessage& message,
     else if (role == "tool") message.role = ChatRole::Tool;
     else {
         error = "unsupported message role";
+        return false;
+    }
+    // An assistant turn that called a function has no text of its own; every
+    // other role must say something, even if (for a tool result with no
+    // output) that something is the empty string.
+    if (!has_content &&
+        !(message.role == ChatRole::Assistant && has_tool_calls)) {
+        error = "messages require role and content";
         return false;
     }
     return true;
@@ -363,7 +566,7 @@ bool parse_openai_chat_request(
                 cursor.expect('[');
                 while (!cursor.consume(']')) {
                     ChatMessage message;
-                    if (!parse_message(cursor, message, error)) return false;
+                    if (!parse_message(json, cursor, message, error)) return false;
                     request.messages.push_back(std::move(message));
                     if (cursor.consume(']')) break;
                     cursor.expect(',');
@@ -435,16 +638,51 @@ bool parse_openai_chat_request(
                 request.generation.sampling.top_logprobs =
                     static_cast<std::uint32_t>(value);
             } else if (key == "tools") {
-                request.has_tools = cursor.peek() != 'n';
-                cursor.skip_value();
-            } else if (key == "tool_choice") {
-                if (cursor.peek() == '"') {
-                    tool_choice_none = cursor.parse_string() == "none";
-                    request.has_tools = request.has_tools || !tool_choice_none;
-                } else {
-                    request.has_tools = true;
+                if (cursor.peek() == 'n') {
                     cursor.skip_value();
+                } else {
+                    cursor.expect('[');
+                    while (!cursor.consume(']')) {
+                        ChatTool tool;
+                        if (!parse_tool(json, cursor, tool, error)) return false;
+                        const auto duplicate = std::any_of(
+                            request.generation.tools.begin(),
+                            request.generation.tools.end(),
+                            [&](const ChatTool& existing) {
+                                return existing.name == tool.name;
+                            });
+                        if (duplicate) {
+                            error = "duplicate tool name: " + tool.name;
+                            return false;
+                        }
+                        request.generation.tools.push_back(std::move(tool));
+                        if (cursor.consume(']')) break;
+                        cursor.expect(',');
+                    }
                 }
+            } else if (key == "tool_choice") {
+                // Strata has no constrained decoding, so it cannot force a
+                // call into existence. It can still honour "auto" and "none".
+                if (cursor.peek() == 'n') {
+                    cursor.skip_value();
+                } else if (cursor.peek() == '"') {
+                    const auto choice = cursor.parse_string();
+                    if (choice == "none") {
+                        tool_choice_none = true;
+                    } else if (choice != "auto") {
+                        error = "tool_choice \"" + choice +
+                                "\" needs constrained decoding, which this "
+                                "server does not implement";
+                        return false;
+                    }
+                } else {
+                    error = "tool_choice by function needs constrained "
+                            "decoding, which this server does not implement";
+                    return false;
+                }
+            } else if (key == "parallel_tool_calls") {
+                if (cursor.peek() == 'n') cursor.skip_value();
+                else request.parallel_tool_calls = cursor.parse_bool();
             } else {
                 bool handled = false;
                 if (!parse_sampler_extension(key, cursor,
@@ -469,7 +707,14 @@ bool parse_openai_chat_request(
         error = "model and messages are required";
         return false;
     }
-    if (tool_choice_none) request.has_tools = false;
+    if (tool_choice_none) request.generation.tools.clear();
+    if (request.json_object && !request.generation.tools.empty()) {
+        // One turn cannot both answer with a JSON object and call a function:
+        // the constrained answer and the call markup would compete for the
+        // same bytes.
+        error = "response_format json_object cannot be combined with tools";
+        return false;
+    }
     if (request.n == 0U || request.generation.maximum_new_tokens == 0U) {
         error = "invalid generation parameter range";
         return false;
@@ -787,6 +1032,433 @@ ReasoningSplitter::Delta split_reasoning(const ReasoningFormat& format,
     auto tail = splitter.finish();
     delta.reasoning += tail.reasoning;
     delta.content += tail.content;
+    return delta;
+}
+
+namespace {
+
+constexpr std::string_view kToolOpen = "<tool_call>";
+constexpr std::string_view kToolClose = "</tool_call>";
+constexpr std::string_view kKeyOpen = "<arg_key>";
+constexpr std::string_view kKeyClose = "</arg_key>";
+constexpr std::string_view kValueOpen = "<arg_value>";
+constexpr std::string_view kValueClose = "</arg_value>";
+
+[[nodiscard]] bool is_space(char value) noexcept {
+    return std::isspace(static_cast<unsigned char>(value)) != 0;
+}
+
+[[nodiscard]] std::string_view trim_space(std::string_view text) noexcept {
+    while (!text.empty() && is_space(text.front())) text.remove_prefix(1U);
+    while (!text.empty() && is_space(text.back())) text.remove_suffix(1U);
+    return text;
+}
+
+// True when `text` could still grow into `tag`, which is why those bytes are
+// held back instead of emitted.
+[[nodiscard]] bool proper_prefix(std::string_view text,
+                                 std::string_view tag) noexcept {
+    return text.size() < tag.size() && tag.starts_with(text);
+}
+
+// The type SGLang's reference parser infers for an argument schema, which is
+// what decides whether a value is the raw text between its tags or JSON.
+// Mirrors `infer_type_from_json_schema` case for case.
+[[nodiscard]] std::string infer_schema_type(const JsonValue& schema) {
+    if (schema.kind != JsonValue::Kind::Object) return {};
+    if (const auto* type = schema.find("type"); type != nullptr) {
+        if (type->kind == JsonValue::Kind::String) return type->text;
+        if (type->kind == JsonValue::Kind::Array && !type->items.empty()) {
+            // A type array means the value may be any of them; string wins
+            // because it is the only one the template writes unquoted.
+            for (const auto& item : type->items) {
+                if (item.kind == JsonValue::Kind::String && item.text != "null") {
+                    return item.text;
+                }
+            }
+            return "string";
+        }
+    }
+    const auto usable_choices = [](const JsonValue* choices) {
+        return choices != nullptr && choices->kind == JsonValue::Kind::Array &&
+               !choices->items.empty();
+    };
+    const JsonValue* choices = schema.find("anyOf");
+    if (!usable_choices(choices)) {
+        const auto* single = schema.find("oneOf");
+        if (single != nullptr && single->kind == JsonValue::Kind::Array) {
+            choices = single;
+        } else {
+            choices = nullptr;
+        }
+    }
+    if (usable_choices(choices)) {
+        std::vector<std::string> types;
+        for (const auto& choice : choices->items) {
+            auto inferred = infer_schema_type(choice);
+            if (!inferred.empty()) types.push_back(std::move(inferred));
+        }
+        if (!types.empty()) {
+            const auto uniform = std::all_of(
+                types.begin(), types.end(),
+                [&](const std::string& candidate) { return candidate == types.front(); });
+            if (uniform) return types.front();
+            if (std::find(types.begin(), types.end(), "string") != types.end()) {
+                return "string";
+            }
+            return types.front();
+        }
+    }
+    if (const auto* values = schema.find("enum");
+        values != nullptr && values->kind == JsonValue::Kind::Array) {
+        if (values->items.empty()) return "string";
+        const auto type_of = [](const JsonValue& value) -> std::string {
+            switch (value.kind) {
+                case JsonValue::Kind::Null: return "null";
+                case JsonValue::Kind::Bool: return "boolean";
+                case JsonValue::Kind::Number:
+                    // json.loads makes 1 an int and 1.0 or 1e2 a float.
+                    return value.text.find_first_of(".eE") == std::string::npos
+                               ? "integer" : "number";
+                case JsonValue::Kind::String: return "string";
+                case JsonValue::Kind::Array: return "array";
+                case JsonValue::Kind::Object: return "object";
+            }
+            return "string";
+        };
+        std::string uniform;
+        bool mixed = false;
+        for (const auto& item : values->items) {
+            const auto current = type_of(item);
+            if (uniform.empty()) uniform = current;
+            else if (uniform != current) mixed = true;
+        }
+        return mixed ? "string" : uniform;
+    }
+    if (const auto* all = schema.find("allOf");
+        all != nullptr && all->kind == JsonValue::Kind::Array) {
+        for (const auto& sub : all->items) {
+            const auto inferred = infer_schema_type(sub);
+            if (!inferred.empty() && inferred != "string") return inferred;
+        }
+        return "string";
+    }
+    if (schema.find("properties") != nullptr) return "object";
+    if (schema.find("items") != nullptr) return "array";
+    return {};
+}
+
+}  // namespace
+
+ToolCallParser::ToolCallParser(std::span<const ChatTool> tools,
+                               std::string id_prefix, bool whole_text)
+    : id_prefix_(std::move(id_prefix)), whole_text_(whole_text) {
+    tools_.reserve(tools.size());
+    for (const auto& tool : tools) {
+        tools_.push_back({tool.name, tool.parameters});
+    }
+}
+
+bool ToolCallParser::known_tool(std::string_view name) const noexcept {
+    return std::any_of(tools_.begin(), tools_.end(), [&](const Tool& tool) {
+        return tool.name == name;
+    });
+}
+
+bool ToolCallParser::string_argument(std::string_view tool,
+                                     std::string_view key) const {
+    const auto found = std::find_if(
+        tools_.begin(), tools_.end(),
+        [&](const Tool& candidate) { return candidate.name == tool; });
+    if (found == tools_.end() || found->parameters.empty()) return false;
+    JsonValue parameters;
+    std::string error;
+    if (!parse_json(found->parameters, parameters, error)) return false;
+    const auto* properties = parameters.find("properties");
+    if (properties == nullptr ||
+        properties->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    const auto* argument = properties->find(key);
+    if (argument == nullptr || argument->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    return infer_schema_type(*argument) == "string";
+}
+
+ToolCallParser::Delta ToolCallParser::consume(std::string_view piece) {
+    Delta delta;
+    pending_.append(piece);
+    process(delta);
+    return delta;
+}
+
+void ToolCallParser::emit(Delta& delta, std::string_view text) {
+    if (text.empty()) return;
+    delta.arguments.push_back(
+        {static_cast<std::uint32_t>(calls_.size()), std::string(text)});
+    open_.arguments.append(text);
+}
+
+void ToolCallParser::start_value(Delta& delta) {
+    value_.clear();
+    // Fixed when the value opens, so every fragment of one value agrees on
+    // whether it is a string.
+    string_value_ = string_argument(open_.name, key_);
+    if (string_value_) {
+        std::string fragment;
+        fragment += first_argument_ ? '{' : ',';
+        first_argument_ = false;
+        fragment += '"';
+        fragment += cli::json_escape(key_);
+        fragment += "\":\"";
+        emit(delta, fragment);
+    }
+    state_ = State::Value;
+}
+
+void ToolCallParser::close_call(Delta& delta) {
+    // The closing brace is the last argument fragment, so a streamed call is
+    // complete the moment the client receives it.
+    emit(delta, first_argument_ ? "{}" : "}");
+    calls_.push_back(std::move(open_));
+    open_ = ChatToolCall{};
+    ++delta.completed_calls;
+    first_argument_ = true;
+    expecting_value_ = false;
+    string_value_ = false;
+    key_.clear();
+    state_ = State::Scan;
+    whitespace_after_call_ = true;
+    if (whole_text_) raw_.clear();
+}
+
+void ToolCallParser::process(Delta& delta) {
+    for (;;) {
+        switch (state_) {
+            case State::Scan: {
+                if (whitespace_after_call_) {
+                    // Text between or after calls is dropped when it is only
+                    // whitespace; the first real character is content.
+                    std::size_t skip = 0U;
+                    while (skip < pending_.size() && is_space(pending_[skip])) {
+                        ++skip;
+                    }
+                    pending_.erase(0U, skip);
+                    if (pending_.empty()) return;
+                    whitespace_after_call_ = false;
+                }
+                const auto found = pending_.find(kToolOpen);
+                if (found != std::string::npos) {
+                    if (found != 0U) delta.content.append(pending_, 0U, found);
+                    pending_.erase(0U, found + kToolOpen.size());
+                    if (whole_text_) raw_.assign(kToolOpen);
+                    state_ = State::Name;
+                    continue;
+                }
+                const auto held = held_prefix(pending_, kToolOpen);
+                if (pending_.size() > held) {
+                    delta.content.append(pending_, 0U, pending_.size() - held);
+                }
+                pending_.erase(0U, pending_.size() - held);
+                return;
+            }
+            case State::Unparsed: {
+                const auto found = pending_.find(kToolClose);
+                if (found != std::string::npos) {
+                    delta.content.append(pending_, 0U,
+                                         found + kToolClose.size());
+                    pending_.erase(0U, found + kToolClose.size());
+                    state_ = State::Scan;
+                    continue;
+                }
+                const auto held = held_prefix(pending_, kToolClose);
+                if (pending_.size() > held) {
+                    delta.content.append(pending_, 0U, pending_.size() - held);
+                }
+                pending_.erase(0U, pending_.size() - held);
+                return;
+            }
+            case State::Name: {
+                const auto key_at = pending_.find(kKeyOpen);
+                const auto close_at = pending_.find(kToolClose);
+                if (key_at == std::string::npos &&
+                    close_at == std::string::npos) {
+                    // The name is not complete yet, and an unknown name must be
+                    // replayed verbatim, so nothing can be emitted.
+                    return;
+                }
+                const auto key_first =
+                    key_at != std::string::npos &&
+                    (close_at == std::string::npos || key_at < close_at);
+                const auto at = key_first ? key_at : close_at;
+                const auto tag = key_first ? kKeyOpen : kToolClose;
+                const auto name =
+                    trim_space(std::string_view(pending_).substr(0U, at));
+                if (!known_tool(name)) {
+                    // Markup for a function this request did not offer is not
+                    // a call. SGLang drops it; keeping it visible loses
+                    // nothing and shows what the model actually wrote.
+                    delta.content.append(kToolOpen);
+                    delta.content.append(pending_, 0U, at + tag.size());
+                    pending_.erase(0U, at + tag.size());
+                    if (whole_text_) raw_.clear();
+                    state_ = key_first ? State::Unparsed : State::Scan;
+                    continue;
+                }
+                open_ = ChatToolCall{};
+                open_.id = id_prefix_ + std::to_string(calls_.size());
+                open_.name.assign(name);
+                first_argument_ = true;
+                delta.starts.push_back(
+                    {static_cast<std::uint32_t>(calls_.size()),
+                     open_.id, open_.name});
+                keep_raw(std::string_view(pending_).substr(0U, at + tag.size()));
+                pending_.erase(0U, at + tag.size());
+                key_.clear();
+                if (key_first) {
+                    state_ = State::Key;
+                } else {
+                    close_call(delta);
+                }
+                continue;
+            }
+            case State::Key: {
+                const auto found = pending_.find(kKeyClose);
+                if (found == std::string::npos) return;
+                key_.assign(
+                    trim_space(std::string_view(pending_).substr(0U, found)));
+                keep_raw(std::string_view(pending_).substr(
+                    0U, found + kKeyClose.size()));
+                pending_.erase(0U, found + kKeyClose.size());
+                expecting_value_ = true;
+                state_ = State::Between;
+                continue;
+            }
+            case State::Between: {
+                const auto open_tag = expecting_value_ ? kValueOpen : kKeyOpen;
+                if (pending_.starts_with(open_tag)) {
+                    pending_.erase(0U, open_tag.size());
+                    keep_raw(open_tag);
+                    if (expecting_value_) start_value(delta);
+                    else state_ = State::Key;
+                    continue;
+                }
+                if (pending_.starts_with(kToolClose)) {
+                    pending_.erase(0U, kToolClose.size());
+                    keep_raw(kToolClose);
+                    close_call(delta);
+                    continue;
+                }
+                if (proper_prefix(pending_, open_tag) ||
+                    proper_prefix(pending_, kToolClose)) {
+                    return;
+                }
+                // Anything else inside a call is markup the format does not
+                // define; skip it rather than turn it into an argument.
+                keep_raw(pending_.substr(0U, 1U));
+                pending_.erase(0U, 1U);
+                continue;
+            }
+            case State::Value: {
+                if (!string_value_) {
+                    value_.append(pending_);
+                    pending_.clear();
+                    const auto found = value_.find(kValueClose);
+                    if (found == std::string::npos) return;
+                    const auto text = trim_space(
+                        std::string_view(value_).substr(0U, found));
+                    const auto remainder = std::string_view(value_).substr(
+                        found + kValueClose.size());
+                    JsonValue parsed;
+                    std::string error;
+                    std::string rendered;
+                    if (!text.empty() && parse_json(text, parsed, error)) {
+                        rendered = dump_json(parsed);
+                    } else {
+                        // Not JSON, so the value is the text the model wrote.
+                        rendered = '"' + cli::json_escape(text) + '"';
+                    }
+                    std::string fragment;
+                    fragment += first_argument_ ? '{' : ',';
+                    first_argument_ = false;
+                    fragment += '"';
+                    fragment += cli::json_escape(key_);
+                    fragment += "\":";
+                    fragment += rendered;
+                    emit(delta, fragment);
+                    keep_raw(std::string_view(value_).substr(0U, found));
+                    keep_raw(kValueClose);
+                    pending_.assign(remainder);
+                    value_.clear();
+                    expecting_value_ = false;
+                    state_ = State::Between;
+                    continue;
+                }
+                const auto found = pending_.find(kValueClose);
+                if (found != std::string::npos) {
+                    if (found != 0U) {
+                        const auto chunk =
+                            std::string_view(pending_).substr(0U, found);
+                        emit(delta, cli::json_escape(chunk));
+                        keep_raw(chunk);
+                    }
+                    keep_raw(kValueClose);
+                    pending_.erase(0U, found + kValueClose.size());
+                    emit(delta, "\"");
+                    expecting_value_ = false;
+                    state_ = State::Between;
+                    continue;
+                }
+                const auto held = held_prefix(pending_, kValueClose);
+                if (pending_.size() > held) {
+                    const auto chunk = std::string_view(pending_).substr(
+                        0U, pending_.size() - held);
+                    emit(delta, cli::json_escape(chunk));
+                    keep_raw(chunk);
+                    pending_.erase(0U, chunk.size());
+                }
+                return;
+            }
+        }
+    }
+}
+
+ToolCallParser::Delta ToolCallParser::finish() {
+    Delta delta;
+    switch (state_) {
+        case State::Scan:
+        case State::Unparsed:
+            delta.content.append(pending_);
+            break;
+        case State::Name:
+            // The opening tag was consumed at the transition, and the call
+            // never started: the answer wrote this text, so it stays text.
+            delta.content.append(kToolOpen);
+            delta.content.append(pending_);
+            break;
+        case State::Key:
+        case State::Between:
+        case State::Value:
+            if (whole_text_) {
+                raw_.append(pending_);
+                raw_.append(value_);
+                delta.content.append(raw_);
+            }
+            // Streaming: the call's deltas are already on the wire. Its held
+            // bytes belong to an incomplete call, not to the answer text.
+            break;
+    }
+    pending_.clear();
+    value_.clear();
+    raw_.clear();
+    key_.clear();
+    open_ = ChatToolCall{};
+    state_ = State::Scan;
+    expecting_value_ = false;
+    string_value_ = false;
+    first_argument_ = true;
+    whitespace_after_call_ = false;
     return delta;
 }
 

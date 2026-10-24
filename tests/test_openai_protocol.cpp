@@ -2,7 +2,9 @@
 
 #include "strata/app/openai_protocol.hpp"
 
+#include <span>
 #include <string>
+#include <vector>
 
 TEST_CASE("OpenAI chat requests preserve messages and generation controls") {
     strata::OpenAiChatRequest request;
@@ -296,4 +298,377 @@ TEST_CASE("a request naming no budget leaves the model's own default") {
         request, error));
     REQUIRE(request.generation.reasoning_effort.empty());
     REQUIRE(request.include_reasoning);
+}
+
+namespace {
+
+[[nodiscard]] strata::ChatTool tool(std::string name, std::string parameters) {
+    strata::ChatTool tool;
+    tool.name = std::move(name);
+    tool.parameters = std::move(parameters);
+    return tool;
+}
+
+// What a client sees from the streaming path: the content it was sent, the
+// call starts it was told about, and the per-call argument fragments
+// concatenated the way OpenAI's API leaves them.
+struct StreamedCalls {
+    std::string content;
+    std::vector<std::string> ids;
+    std::vector<std::string> names;
+    std::vector<std::string> arguments;
+    std::size_t completed{};
+};
+
+[[nodiscard]] StreamedCalls stream_calls(
+    std::span<const strata::ChatTool> tools,
+    const std::vector<std::string>& pieces) {
+    strata::ToolCallParser parser(tools, "call_test-");
+    StreamedCalls result;
+    const auto take = [&](const strata::ToolCallParser::Delta& delta) {
+        result.content += delta.content;
+        for (const auto& start : delta.starts) {
+            result.ids.push_back(start.id);
+            result.names.push_back(start.name);
+            if (result.arguments.size() <= start.index) {
+                result.arguments.resize(start.index + 1U);
+            }
+        }
+        for (const auto& argument : delta.arguments) {
+            if (result.arguments.size() <= argument.index) {
+                result.arguments.resize(argument.index + 1U);
+            }
+            result.arguments[argument.index] += argument.text;
+        }
+        result.completed += delta.completed_calls;
+    };
+    for (const auto& piece : pieces) take(parser.consume(piece));
+    take(parser.finish());
+    return result;
+}
+
+struct WholeCalls {
+    std::string content;
+    std::vector<strata::ChatToolCall> calls;
+};
+
+[[nodiscard]] WholeCalls whole_calls(std::span<const strata::ChatTool> tools,
+                                     std::string_view text) {
+    strata::ToolCallParser parser(tools, "call_test-", true);
+    const auto head = parser.consume(text);
+    const auto tail = parser.finish();
+    return {head.content + tail.content, parser.calls()};
+}
+
+}  // namespace
+
+TEST_CASE("OpenAI chat requests carry tools, schemas and tool controls") {
+    strata::OpenAiChatRequest request;
+    std::string error;
+    REQUIRE(strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[{"role":"user","content":"weather?"}],)"
+        R"("tools":[)"
+        R"({"type":"function","function":{"name":"get_weather","description":"Look up",)"
+        R"("parameters":{"type":"object","properties":{"city":{"type":"string"}}},"strict":true}},)"
+        R"({"type":"function","function":{"name":"now"}}],)"
+        R"("tool_choice":"auto","parallel_tool_calls":false})",
+        request, error));
+    REQUIRE(error.empty());
+    REQUIRE(request.generation.tools.size() == 2U);
+    REQUIRE(request.generation.tools[0].name == "get_weather");
+    REQUIRE(request.generation.tools[0].description == std::string("Look up"));
+    REQUIRE(request.generation.tools[0].strict);
+    // The schema travels to the template exactly as sent, not re-serialized.
+    REQUIRE(request.generation.tools[0].parameters.front() == '{');
+    REQUIRE(request.generation.tools[0].parameters.find("\"city\"") !=
+            std::string::npos);
+    REQUIRE(!request.generation.tools[1].description.has_value());
+    REQUIRE(request.generation.tools[1].parameters.empty());
+    REQUIRE(!request.generation.tools[1].strict);
+    REQUIRE(!request.parallel_tool_calls);
+}
+
+TEST_CASE("tool_choice none removes tools and an empty tools list means none") {
+    strata::OpenAiChatRequest request;
+    std::string error;
+    REQUIRE(strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[{"role":"user","content":"x"}],)"
+        R"("tool_choice":"none","tools":[)"
+        R"({"type":"function","function":{"name":"a"}}]})",
+        request, error));
+    REQUIRE(request.generation.tools.empty());
+    // `tool_choice` may precede `tools`; the decision is still a whole-request
+    // one, not an ordering accident.
+    REQUIRE(strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[{"role":"user","content":"x"}],)"
+        R"("tools":[],"tool_choice":"auto"})",
+        request, error));
+    REQUIRE(request.generation.tools.empty());
+    REQUIRE(request.parallel_tool_calls);
+}
+
+TEST_CASE("tool requests reject what this server cannot honour") {
+    const auto rejected = [](std::string_view body, std::string_view needle) {
+        strata::OpenAiChatRequest request;
+        std::string error;
+        REQUIRE(!strata::parse_openai_chat_request(body, request, error));
+        REQUIRE(error.find(needle) != std::string::npos);
+    };
+    constexpr std::string_view head =
+        R"({"model":"local","messages":[{"role":"user","content":"x"}],)";
+    rejected(std::string(head) +
+                 R"("tools":[{"type":"web_search","function":{"name":"a"}}]})",
+             "function");
+    rejected(std::string(head) +
+                 R"("tools":[{"type":"function","function":{"name":""}}]})",
+             "name");
+    rejected(std::string(head) +
+                 R"("tools":[{"type":"function","function":{"name":"a"}},)"
+                 R"({"type":"function","function":{"name":"a"}}]})",
+             "duplicate");
+    rejected(std::string(head) +
+                 R"("tools":[{"type":"function","function":{"name":"a","parameters":7}}]})",
+             "object");
+    rejected(std::string(head) + R"("tool_choice":"required"})",
+             "constrained");
+    rejected(std::string(head) +
+                 R"("tool_choice":{"type":"function","function":{"name":"a"}}})",
+             "constrained");
+    rejected(std::string(head) +
+                 R"("response_format":{"type":"json_object"},)"
+                 R"("tools":[{"type":"function","function":{"name":"a"}}]})",
+             "json_object");
+}
+
+TEST_CASE("assistant tool calls and tool results round-trip") {
+    strata::OpenAiChatRequest request;
+    std::string error;
+    REQUIRE(strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[)"
+        R"({"role":"user","content":"weather?"},)"
+        R"({"role":"assistant","content":null,"reasoning_content":"need the API",)"
+        R"("tool_calls":[)"
+        R"({"id":"call_1","type":"function",)"
+        R"("function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"}},)"
+        R"({"id":"call_2","type":"function",)"
+        R"("function":{"name":"now","arguments":{"tz":"UTC"}}}]},)"
+        R"({"role":"tool","tool_call_id":"call_1","content":""},)"
+        R"({"role":"tool","tool_call_id":"call_2","content":"12:00"}]})",
+        request, error));
+    REQUIRE(error.empty());
+    REQUIRE(request.messages.size() == 4U);
+    const auto& assistant = request.messages[1];
+    REQUIRE(assistant.content.empty());
+    REQUIRE(assistant.reasoning == "need the API");
+    REQUIRE(assistant.tool_calls.size() == 2U);
+    // A JSON-string argument and a raw object both become the compact object
+    // text the template needs.
+    REQUIRE(assistant.tool_calls[0].arguments == R"({"city":"Paris"})");
+    REQUIRE(assistant.tool_calls[1].arguments == R"({"tz":"UTC"})");
+    REQUIRE(assistant.tool_calls[1].id == "call_2");
+    REQUIRE(request.messages[2].content.empty());
+    REQUIRE(request.messages[2].tool_call_id == "call_1");
+}
+
+TEST_CASE("an assistant turn with calls may omit content entirely") {
+    strata::OpenAiChatRequest request;
+    std::string error;
+    REQUIRE(strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[)"
+        R"({"role":"user","content":"weather?"},)"
+        R"({"role":"assistant","tool_calls":[)"
+        R"({"id":"call_1","type":"function",)"
+        R"("function":{"name":"get_weather","arguments":{}}}]},)"
+        R"({"role":"tool","tool_call_id":"call_1","content":""}]})",
+        request, error));
+    REQUIRE(error.empty());
+    REQUIRE(request.messages[1].tool_calls[0].arguments == "{}");
+}
+
+TEST_CASE("tool call arguments must be JSON objects") {
+    strata::OpenAiChatRequest request;
+    std::string error;
+    REQUIRE(!strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[)"
+        R"({"role":"user","content":"x"},)"
+        R"({"role":"assistant","tool_calls":[)"
+        R"({"id":"call_1","type":"function",)"
+        R"("function":{"name":"a","arguments":"[1,2]"}}]}]})",
+        request, error));
+    REQUIRE(error.find("object") != std::string::npos);
+    REQUIRE(!strata::parse_openai_chat_request(
+        R"({"model":"local","messages":[)"
+        R"({"role":"user","content":"x"},)"
+        R"({"role":"assistant","tool_calls":[)"
+        R"({"id":"call_1","type":"function",)"
+        R"("function":{"name":"a","arguments":42}}]}]})",
+        request, error));
+}
+
+TEST_CASE("an empty tool result is a valid message") {
+    std::vector<strata::ChatMessage> messages{
+        {strata::ChatRole::User, "run the tests"},
+        {strata::ChatRole::Assistant, ""},
+        {strata::ChatRole::Tool, ""}};
+    std::string error;
+    REQUIRE(strata::validate_chat_messages(messages, error));
+}
+
+TEST_CASE("tool arguments follow the reference parser's schema typing") {
+    strata::ChatTool typed;
+    typed.name = "typed";
+    typed.parameters =
+        R"({"type":"object","properties":{)"
+        R"("plain":{"type":"string"},)"
+        R"("nullable":{"type":["null","string"]},)"
+        R"("either":{"anyOf":[{"type":"integer"},{"type":"string"}]},)"
+        R"("enumerated":{"enum":["a","b"]},)"
+        R"("count":{"type":"integer"},)"
+        R"("flag":{"type":"boolean"},)"
+        R"("nothing":{},)"
+        R"("raw":{"type":"object"}}})";
+    const std::vector<strata::ChatTool> tools{typed};
+    const std::string text =
+        "<tool_call>typed"
+        "<arg_key>plain</arg_key><arg_value> 42 </arg_value>"
+        "<arg_key>nullable</arg_key><arg_value> x </arg_value>"
+        "<arg_key>either</arg_key><arg_value>7</arg_value>"
+        "<arg_key>enumerated</arg_key><arg_value>a</arg_value>"
+        "<arg_key>count</arg_key><arg_value> 12 </arg_value>"
+        "<arg_key>flag</arg_key><arg_value>true</arg_value>"
+        "<arg_key>nothing</arg_key><arg_value>{bad</arg_value>"
+        "<arg_key>raw</arg_key><arg_value>{\"k\":1}</arg_value>"
+        "</tool_call>";
+    const auto whole = whole_calls(tools, text);
+    REQUIRE(whole.content.empty());
+    REQUIRE(whole.calls.size() == 1U);
+    REQUIRE(whole.calls[0].id == "call_test-0");
+    // String-typed values keep their bytes -- including surrounding spaces --
+    // because that is exactly what the template wrote into the prompt. Every
+    // other value is trimmed and parsed, with non-JSON falling back to a JSON
+    // string of the text.
+    REQUIRE(whole.calls[0].arguments ==
+            R"({"plain":" 42 ","nullable":" x ","either":"7",)"
+            R"("enumerated":"a","count":12,"flag":true,)"
+            R"("nothing":"{bad","raw":{"k":1}})");
+}
+
+TEST_CASE("a call with no arguments is an empty object") {
+    const std::vector<strata::ChatTool> tools{tool("ping", "")};
+    const auto whole = whole_calls(tools, "<tool_call>ping</tool_call>");
+    REQUIRE(whole.content.empty());
+    REQUIRE(whole.calls.size() == 1U);
+    REQUIRE(whole.calls[0].arguments == "{}");
+}
+
+TEST_CASE("streamed content and arguments match the whole-text result at every split") {
+    const std::vector<strata::ChatTool> tools{tool("get_weather",
+        R"({"type":"object","properties":{)"
+        R"("city":{"type":"string"},"days":{"type":"integer"},)"
+        R"("options":{"type":"object"},"loose":{},)"
+        R"("note":{"type":"string"}}})")};
+    // Think-free output with a preamble, two calls, every argument shape that
+    // has its own parsing rule, and a call to a function the request did not
+    // offer. Bytes that could be tag prefixes are spread across every possible
+    // boundary by the split loop below.
+    const std::string output =
+        "Checking the weather.\n"
+        "<tool_call>get_weather"
+        "<arg_key>city</arg_key><arg_value>Zürich</arg_value>"
+        "<arg_key>days</arg_key><arg_value>3</arg_value>"
+        "<arg_key>options</arg_key><arg_value>{\"unit\":\"c\"}</arg_value>"
+        "<arg_key>loose</arg_key><arg_value>{not json</arg_value>"
+        "</tool_call>\n"
+        "<tool_call>get_weather"
+        "<arg_key>note</arg_key>"
+        "<arg_value>a < b </arg and \"quoted\"\nline ünïcode</arg_value>"
+        "</tool_call>"
+        "<tool_call>not_a_tool<arg_key>x</arg_key><arg_value>1</arg_value>"
+        "</tool_call>";
+
+    const auto whole = whole_calls(tools, output);
+    REQUIRE(whole.calls.size() == 2U);
+    REQUIRE(whole.calls[0].name == "get_weather");
+    REQUIRE(whole.calls[0].arguments ==
+            R"({"city":"Zürich","days":3,"options":{"unit":"c"},)"
+            R"("loose":"{not json"})");
+    REQUIRE(whole.calls[1].arguments ==
+            "{\"note\":\"a < b </arg and \\\"quoted\\\"\\nline ünïcode\"}");
+    // The unknown call is not a call; it stays visible, the newline after each
+    // real call is dropped as whitespace-only text, and the preamble is kept.
+    REQUIRE(whole.content ==
+            "Checking the weather.\n"
+            "<tool_call>not_a_tool<arg_key>x</arg_key><arg_value>1</arg_value>"
+            "</tool_call>");
+
+    const auto check = [&](const std::vector<std::string>& pieces) {
+        const auto streamed = stream_calls(tools, pieces);
+        REQUIRE(streamed.content == whole.content);
+        REQUIRE(streamed.completed == whole.calls.size());
+        REQUIRE(streamed.names.size() == whole.calls.size());
+        REQUIRE(streamed.arguments.size() == whole.calls.size());
+        for (std::size_t call = 0U; call < whole.calls.size(); ++call) {
+            REQUIRE(streamed.names[call] == whole.calls[call].name);
+            REQUIRE(streamed.ids[call] == whole.calls[call].id);
+            REQUIRE(streamed.arguments[call] == whole.calls[call].arguments);
+        }
+    };
+    for (std::size_t split = 0U; split <= output.size(); ++split) {
+        check({output.substr(0U, split), output.substr(split)});
+    }
+    std::vector<std::string> bytes;
+    bytes.reserve(output.size());
+    for (const char value : output) bytes.emplace_back(1U, value);
+    check(bytes);
+}
+
+TEST_CASE("markup for a function the request did not offer stays visible") {
+    const std::vector<strata::ChatTool> tools{tool("known", "")};
+    const std::string output =
+        "before<tool_call>unknown<arg_key>k</arg_key><arg_value>v</arg_value>"
+        "</tool_call>after";
+    const auto whole = whole_calls(tools, output);
+    REQUIRE(whole.calls.empty());
+    REQUIRE(whole.content == output);
+    const auto streamed = stream_calls(tools, {output});
+    REQUIRE(streamed.content == output);
+    REQUIRE(streamed.completed == 0U);
+}
+
+TEST_CASE("an unclosed call is not reported as a call") {
+    const std::vector<strata::ChatTool> tools{tool("get_weather",
+        R"({"type":"object","properties":{"city":{"type":"string"}}})")};
+    const std::string truncated =
+        "Working<tool_call>get_weather<arg_key>city</arg_key>"
+        "<arg_value>Z";
+    // Whole text: the interrupted call is the text the model wrote, so a
+    // non-streaming response returns it as content rather than a broken call.
+    const auto whole = whole_calls(tools, truncated);
+    REQUIRE(whole.content == truncated);
+    REQUIRE(whole.calls.empty());
+    // Streaming: its deltas were already sent, so `finish` must not replay
+    // them as content.
+    const auto streamed = stream_calls(tools, {truncated});
+    REQUIRE(streamed.content == "Working");
+    REQUIRE(streamed.completed == 0U);
+    REQUIRE(streamed.names == std::vector<std::string>{"get_weather"});
+    REQUIRE(streamed.arguments ==
+            std::vector<std::string>{R"({"city":"Z)"});
+}
+
+TEST_CASE("a truncated call keeps an incomplete string argument escaped") {
+    const std::vector<strata::ChatTool> tools{tool("echo",
+        R"({"type":"object","properties":{"text":{"type":"string"}}})")};
+    const std::string truncated =
+        "<tool_call>echo<arg_key>text</arg_key><arg_value>quote \" and </arg";
+    const auto whole = whole_calls(tools, truncated);
+    REQUIRE(whole.calls.empty());
+    REQUIRE(whole.content == truncated);
+    const auto streamed = stream_calls(tools, {truncated});
+    REQUIRE(streamed.completed == 0U);
+    // The held suffix was a possible closing tag; nothing was lost or leaked
+    // into content.
+    REQUIRE(streamed.content.empty());
+    REQUIRE(streamed.arguments ==
+            std::vector<std::string>{R"({"text":"quote \" and )"});
 }

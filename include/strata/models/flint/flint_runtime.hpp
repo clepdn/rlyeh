@@ -122,9 +122,10 @@ public:
                                               const FlintRuntimeConfig& config);
 
     [[nodiscard]] FlintGenerationResult generate_chat_stream(
-        std::span<const ChatMessage> messages, std::uint32_t maximum_new_tokens,
-        const SamplingOptions& sampling, std::span<const std::string> stop,
-        const std::string& reasoning_effort, const TokenStreamCallback& on_token);
+        std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
+        std::uint32_t maximum_new_tokens, const SamplingOptions& sampling,
+        std::span<const std::string> stop, const std::string& reasoning_effort,
+        const TokenStreamCallback& on_token);
 
     // Feeds `tokens` after a reusable cached prefix (when
     // incremental_continuation is on and the cached sequence is a strict
@@ -151,15 +152,16 @@ private:
     return window + chunk_tokens - 1;
 }
 
-// Reproduces the checkpoint's chat_template.jinja for text-only conversations
-// without tools. Flint's template has no thinking switch and no reasoning
+// Reproduces the checkpoint's chat_template.jinja byte for byte. `tools` is the
+// request's function list: each is rendered into the template's tool preamble,
+// and assistant turns render their reasoning, content and calls exactly as the
+// template does. Flint's template has no thinking switch and no reasoning
 // budget, so both arguments are ignored (they exist for the shared executor
-// surface). Assistant content is rendered verbatim, which is what the template
-// does for a message that has no separate reasoning field; it also keeps a
-// prior assistant turn's tokens identical to the ones the runtime generated,
+// surface). Assistant content and reasoning are rendered verbatim, which keeps
+// a prior assistant turn's tokens identical to the ones the runtime generated,
 // so the next prompt can reuse the cached prefix.
 [[nodiscard]] std::string render_flint_chat_prompt(
-    std::span<const ChatMessage> messages, const std::string& reasoning_effort,
-    bool enable_thinking);
+    std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
+    const std::string& reasoning_effort, bool enable_thinking);
 
 }  // namespace strata
