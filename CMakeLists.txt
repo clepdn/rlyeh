@@ -298,11 +298,14 @@ endif()
 
 if(STRATA_HAS_INKLING2_CUDA)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
+    set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention.cu)
 else()
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe_stub.cpp)
+    set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention_stub.cpp)
 endif()
 add_library(strata_inkling2_device STATIC
     ${STRATA_INKLING2_MOE_SOURCE}
+    ${STRATA_INKLING2_ATTENTION_SOURCE}
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)
@@ -316,6 +319,8 @@ if(STRATA_HAS_INKLING2_CUDA)
     target_link_libraries(strata_inkling2_device PUBLIC
         "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
     target_link_directories(strata_inkling2_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
+    target_link_libraries(strata_inkling2_device PUBLIC strata_kernels)
+    target_compile_definitions(strata_inkling2_device INTERFACE STRATA_HAS_INKLING2_ATTENTION_CUDA=1)
 endif()
 target_link_libraries(strata_models PUBLIC strata_inkling2_device)
 
@@ -547,6 +552,7 @@ if(BUILD_TESTING)
         tests/test_inkling_ops.cpp
         tests/test_inkling_checkpoint.cpp
         tests/test_inkling2_checkpoint.cpp
+        tests/test_inkling2_attention.cpp
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
         tests/test_qwen4exp.cpp
