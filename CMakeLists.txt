@@ -210,6 +210,7 @@ add_library(strata_models STATIC
     src/models/inkling2/inkling2_tokenizer.cpp
     src/models/inkling2/inkling2_chat.cpp
     src/models/inkling2/inkling2_reference.cpp
+    src/models/inkling2/inkling2_cpu_experts.cpp
     src/models/deepseek/deepseek_manifest.cpp
     src/models/deepseek/deepseek_kv_cache.cpp
     src/models/deepseek/deepseek_attention_kv.cpp
@@ -230,6 +231,8 @@ add_library(strata_models STATIC
     src/models/glm52/checkpoint.cpp
     kernels/cpu/deepseek_fp4_expert.cpp
 )
+set_source_files_properties(src/models/inkling2/inkling2_cpu_experts.cpp
+    PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 target_include_directories(strata_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_models PUBLIC strata_engine)
 
@@ -565,6 +568,7 @@ if(BUILD_TESTING)
         tests/test_inkling_checkpoint.cpp
         tests/test_inkling2_checkpoint.cpp
         tests/test_inkling2_moe.cpp
+        tests/test_inkling2_cpu_experts.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling_runtime.cpp
