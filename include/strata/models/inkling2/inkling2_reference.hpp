@@ -47,6 +47,9 @@ struct Inkling2ReferenceOptions {
     // Host threads for the matrix-vector products; 0 picks min(hardware, 8).
     std::size_t threads = 0;
     Inkling2Numerics numerics = Inkling2Numerics::Fp32;
+    // Round cached K/V to binary16 (an F16 KV cache) in Fp32 mode too.
+    // LlamaCppCpu always does.
+    bool round_kv_to_f16 = false;
 };
 
 // Named intermediates, one flat F32 vector per processed token (in order).

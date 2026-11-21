@@ -502,7 +502,7 @@ TEST_CASE("Inkling2 reference matches the llama.cpp oracle dumps") {
     if (!root) SKIP("golden activations not found; set STRATA_INKLING2_GOLDENS (rlyeh-ref/activations)");
     for (const auto numerics : {Inkling2Numerics::LlamaCppCpu, Inkling2Numerics::Fp32}) {
         const bool oracle = numerics == Inkling2Numerics::LlamaCppCpu;
-        auto opened = Inkling2Reference::open(model->string(), {.threads = 0, .numerics = numerics});
+        auto opened = Inkling2Reference::open(model->string(), {.threads = 0, .numerics = numerics, .round_kv_to_f16 = false});
         if (!opened.ok()) throw std::runtime_error(opened.errors.front());
         auto& reference = *opened.value;
         for (const char* prompt : {"one-token", "short-fact", "code-prefix"}) {

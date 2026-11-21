@@ -639,7 +639,7 @@ std::vector<float> Inkling2Reference::Impl::attention(std::uint32_t visit, std::
 
     // This visit's KV cache: post-conv/clip K, post-rms V.
     KvEntry entry{position, k, v};
-    if (llamacpp()) {
+    if (llamacpp() || options.round_kv_to_f16) {
         for (float& value : entry.k) value = f16_round(value);
         for (float& value : entry.v) value = f16_round(value);
     }
