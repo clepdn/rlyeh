@@ -20,8 +20,6 @@ using ggml_quant_detail::warp_sum;
 
 constexpr int kWarp = 32;
 constexpr int kRows = 4;
-constexpr int kRouteWarps = 2;
-constexpr int kThreads = kRows * kRouteWarps * kWarp;
 static_assert(kMoeIntermediate % kRows == 0 && kMoeHidden % kRows == 0);
 
 constexpr int kNvBlockValues = 64;
@@ -41,20 +39,20 @@ __device__ constexpr int row_bytes() {
 // Every quantized byte belongs to exactly one CTA. A coalesced striped load
 // stages the entire row slice so even groups larger than a register tile do
 // not revisit the original weights. Use the widest aligned load available.
-template <int Bytes, bool RequireFour>
+template <int Bytes, bool RequireFour, int Threads>
 __device__ void stage(unsigned char* dst, const unsigned char* src) {
     static_assert(Bytes % 16 == 0);
     const auto addr = reinterpret_cast<std::uintptr_t>(src);
     if (addr % 16 == 0) {
-        for (int i = threadIdx.x; i < Bytes / 16; i += kThreads) {
+        for (int i = threadIdx.x; i < Bytes / 16; i += Threads) {
             reinterpret_cast<uint4*>(dst)[i] = __ldcs(reinterpret_cast<const uint4*>(src) + i);
         }
     } else if (RequireFour || addr % 4 == 0) {
-        for (int i = threadIdx.x; i < Bytes / 4; i += kThreads) {
+        for (int i = threadIdx.x; i < Bytes / 4; i += Threads) {
             reinterpret_cast<unsigned*>(dst)[i] = __ldcs(reinterpret_cast<const unsigned*>(src) + i);
         }
     } else {
-        for (int i = threadIdx.x; i < Bytes / 2; i += kThreads) {
+        for (int i = threadIdx.x; i < Bytes / 2; i += Threads) {
             reinterpret_cast<unsigned short*>(dst)[i] = __ldcs(reinterpret_cast<const unsigned short*>(src) + i);
         }
     }
@@ -63,28 +61,19 @@ __device__ void stage(unsigned char* dst, const unsigned char* src) {
 // Mirrors nvfp4_apply in inkling2_moe_project.inc.cuh. Decode into registers
 // once for several routes, but keep its four partial dots and rounded adds.
 struct NvSub {
-    float w[kNvSub];
+    unsigned q0, q1;
     float scale;
 };
 
-__device__ __forceinline__ NvSub nv_load(const unsigned char* row, int g, const float* values) {
+__device__ __forceinline__ NvSub nv_load(const unsigned char* row, int g) {
     const auto* block = row + (g / 4) * kNvBlockBytes;
     const auto* q = reinterpret_cast<const unsigned*>(block + 4 + (g % 4) * 8);
-    const unsigned q0 = q[0], q1 = q[1];
-    const unsigned codes[4] = {q0, q1, q0 >> 4, q1 >> 4};
-    NvSub r;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) r.w[c * 4 + j] = values[(codes[c] >> (8 * j)) & 15u];
-    }
     const unsigned d = block[g % 4];
     const unsigned e = (d >> 3) & 15u;
     // The reference normal-scale product is exact; assemble those bits directly.
-    if (d == 0x7fu) r.scale = 0.0F;
-    else if (e == 0) r.scale = static_cast<float>(d & 7u) * 0.0009765625F;
-    else r.scale = __uint_as_float(((e + 119u) << 23) | ((d & 7u) << 20));
-    return r;
+    const float scale = d == 0x7fu ? 0.0f : e == 0 ? static_cast<float>(d & 7u) * 0.0009765625F
+                          : __uint_as_float(((e + 119u) << 23) | ((d & 7u) << 20));
+    return {q[0], q[1], scale};
 }
 
 __device__ __forceinline__ float4 load4(const float* x) {
@@ -98,18 +87,17 @@ __device__ __forceinline__ float fma4(const float* v, const float4 x, float acc)
     return fmaf(v[3], x.w, acc);
 }
 
-__device__ __forceinline__ float nv_dot(const NvSub& q, const float4 (&x)[4], float acc) {
-    float p[4];
+__device__ __forceinline__ float dot4(const float* v, const float4 x) {
+    float acc = v[0] * x.x;
+    acc = fmaf(v[1], x.y, acc);
+    acc = fmaf(v[2], x.z, acc);
+    return fmaf(v[3], x.w, acc);
+}
+
+__device__ __forceinline__ void nv_weights(const NvSub& w, int c, const float* values, float (&v)[4]) {
+    const unsigned word = (c & 1 ? w.q1 : w.q0) >> (c >= 2 ? 4 : 0);
 #pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float* v = q.w + c * 4;
-        const float4 a = x[c];
-        float z = v[0] * a.x;
-        z = fmaf(v[1], a.y, z);
-        z = fmaf(v[2], a.z, z);
-        p[c] = fmaf(v[3], a.w, z);
-    }
-    return fmaf((p[0] + p[1]) + (p[2] + p[3]), q.scale, acc);
+    for (int j = 0; j < 4; ++j) v[j] = values[(word >> (8 * j)) & 15u];
 }
 
 // Preserve q5_row_partial's block/half order and four consecutive FMAs.
@@ -124,24 +112,54 @@ __device__ __forceinline__ void q5_load(const GgmlBlockQ5_K& blk, int g, int off
     for (int j = 0; j < 4; ++j) v[j] = q5_weight(d, min, (codes >> (8 * j)) & 31u);
 }
 
-template <bool Nv, bool Gate, int Tile>
+// Dense NVFP4 warps hold several independent output rows and routes. Load
+// each activation quad once, reuse across gate/up and the row tile, and keep
+// the reference lane, sub-block order, and two pairs of partial sums.
+template <bool Nv, bool Gate, int Tile, int RowsPerWarp>
 __device__ __forceinline__ void project_tile(const unsigned char* weight, const unsigned char* up,
                                             const float* const (&xs)[Tile], int active, int lane,
-                                            const float* values, float (&a)[Tile], float (&b)[Tile]) {
+                                            const float* values, float (&a)[RowsPerWarp][Tile],
+                                            float (&b)[RowsPerWarp][Tile]) {
+    constexpr bool padded = RowsPerWarp > 1 || Tile >= 4;
     if constexpr (Nv) {
         constexpr int k = Gate ? kMoeHidden : kMoeIntermediate;
+        constexpr int stride = row_bytes<Nv, Gate>();
         for (int g = lane; g < k / kNvSub; g += kWarp) {
-            const auto w0 = nv_load(weight, g, values);
-            NvSub w1;
-            if constexpr (Gate) w1 = nv_load(up, g, values);
+            NvSub wg[RowsPerWarp], wu[RowsPerWarp];
 #pragma unroll
-            for (int t = 0; t < Tile; ++t) {
-                if (t < active) {
-                    float4 x4[4];
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                wg[r] = nv_load(weight + r * stride, g);
+                if constexpr (Gate) wu[r] = nv_load(up + r * stride, g);
+            }
+            float p01[RowsPerWarp][Tile], p23[RowsPerWarp][Tile];
+            float u01[RowsPerWarp][Tile], u23[RowsPerWarp][Tile];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) x4[j] = load4(xs[t] + g * kNvSub + j * 4);
-                    a[t] = nv_dot(w0, x4, a[t]);
-                    if constexpr (Gate) b[t] = nv_dot(w1, x4, b[t]);
+            for (int c = 0; c < 4; ++c) {
+                float v[RowsPerWarp][4], u[RowsPerWarp][4];
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    nv_weights(wg[r], c, values, v[r]);
+                    if constexpr (Gate) nv_weights(wu[r], c, values, u[r]);
+                }
+#pragma unroll
+                for (int t = 0; t < Tile; ++t) {
+                    if (!padded && t >= active) continue;
+                    const auto x4 = load4(xs[t] + g * kNvSub + c * 4);
+#pragma unroll
+                    for (int r = 0; r < RowsPerWarp; ++r) {
+                        const float p = dot4(v[r], x4);
+                        if (c == 0) p01[r][t] = p;
+                        if (c == 1) p01[r][t] += p;
+                        if (c == 2) p23[r][t] = p;
+                        if (c == 3) a[r][t] = fmaf(p01[r][t] + (p23[r][t] + p), wg[r].scale, a[r][t]);
+                        if constexpr (Gate) {
+                            const float q = dot4(u[r], x4);
+                            if (c == 0) u01[r][t] = q;
+                            if (c == 1) u01[r][t] += q;
+                            if (c == 2) u23[r][t] = q;
+                            if (c == 3) b[r][t] = fmaf(u01[r][t] + (u23[r][t] + q), wu[r].scale, b[r][t]);
+                        }
+                    }
                 }
             }
         }
@@ -160,10 +178,10 @@ __device__ __forceinline__ void project_tile(const unsigned char* weight, const 
                 q5_load(wu[k], g, off, hu, u);
 #pragma unroll
                 for (int t = 0; t < Tile; ++t) {
-                    if (t < active) {
+                    if (padded || t < active) {
                         const auto x4 = load4(xs[t] + k * kQK_K + g * 32 + off);
-                        a[t] = fma4(v, x4, a[t]);
-                        b[t] = fma4(u, x4, b[t]);
+                        a[0][t] = fma4(v, x4, a[0][t]);
+                        b[0][t] = fma4(u, x4, b[0][t]);
                     }
                 }
             }
@@ -179,13 +197,13 @@ __device__ __forceinline__ void project_tile(const unsigned char* weight, const 
             for (int j = 0; j < 4; ++j) v[j] = static_cast<float>(blk.qs[off + j]) * d;
 #pragma unroll
             for (int t = 0; t < Tile; ++t) {
-                if (t < active) a[t] = fma4(v, load4(xs[t] + k * kGgmlQ8_0BlockValues + off), a[t]);
+                if (padded || t < active) a[0][t] = fma4(v, load4(xs[t] + k * kGgmlQ8_0BlockValues + off), a[0][t]);
             }
         }
     }
 }
 
-template <bool Nv, bool Gate, int Tile>
+template <bool Nv, bool Gate, int Tile, int RowsPerWarp, int Threads>
 __global__ void project_grouped(const MoeGroup* groups, const int* route_list, const float* x,
                                 float beta, float linear_beta, MoeWorkspace w) {
     constexpr int stride = row_bytes<Nv, Gate>();
@@ -202,44 +220,51 @@ __global__ void project_grouped(const MoeGroup* groups, const int* route_list, c
     if (!expert.gate_up || !expert.down) return;
     if constexpr (Gate) {
         const auto* gate = static_cast<const unsigned char*>(expert.gate_up) + first * stride;
-        stage<bytes, true>(packed, gate);
-        stage<bytes, true>(packed + bytes, gate + kMoeIntermediate * stride);
+        stage<bytes, true, Threads>(packed, gate);
+        stage<bytes, true, Threads>(packed + bytes, gate + kMoeIntermediate * stride);
     } else {
-        stage<bytes, Nv>(packed, static_cast<const unsigned char*>(expert.down) + first * stride);
+        stage<bytes, Nv, Threads>(packed, static_cast<const unsigned char*>(expert.down) + first * stride);
     }
     __syncthreads();
 
     const int warp = threadIdx.x / kWarp;
     const int lane = threadIdx.x % kWarp;
-    const int row = warp % kRows;
+    constexpr int row_warps = kRows / RowsPerWarp;
+    constexpr int route_warps = Threads / (kWarp * row_warps);
+    const int row = warp % row_warps * RowsPerWarp;
     const auto* weight = packed + row * stride;
     const auto* up = Gate ? weight + bytes : nullptr;
     const float scale = Nv ? (Gate ? expert.gate_up_scale : expert.down_scale) : 1.0F;
     const int* routes = route_list + group.begin;
-    for (int i = (warp / kRows) * Tile; i < group.count; i += Tile * kRouteWarps) {
+    for (int i = (warp / row_warps) * Tile; i < group.count; i += Tile * route_warps) {
         const int active = min(Tile, group.count - i);
         int route[Tile];
         const float* xs[Tile];
-        float a[Tile]{}, b[Tile]{};
+        float a[RowsPerWarp][Tile]{}, b[RowsPerWarp][Tile]{};
 #pragma unroll
         for (int t = 0; t < Tile; ++t) {
-            route[t] = t < active ? routes[i + t] : 0;
+            // A padded dense tail uses a valid activation for inactive slots,
+            // avoiding per-route conditionals inside the dot. Only live slots store.
+            route[t] = routes[i + (t < active ? t : 0)];
             if constexpr (Gate) xs[t] = x + (route[t] / kMoeTop) * kMoeHidden;
             else xs[t] = w.situ + route[t] * kMoeIntermediate;
         }
-        project_tile<Nv, Gate>(weight, up, xs, active, lane, values, a, b);
+        project_tile<Nv, Gate, Tile, RowsPerWarp>(weight, up, xs, active, lane, values, a, b);
 #pragma unroll
         for (int t = 0; t < Tile; ++t) {
             if (t < active) {
-                const float dot = warp_sum(a[t]) * scale;
-                if constexpr (Gate) {
-                    const float up_dot = warp_sum(b[t]) * scale;
-                    if (lane == 0) {
-                        w.situ[route[t] * kMoeIntermediate + first + row] =
-                            portable::situ(dot, up_dot, beta, linear_beta);
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const float dot = warp_sum(a[r][t]) * scale;
+                    if constexpr (Gate) {
+                        const float up_dot = warp_sum(b[r][t]) * scale;
+                        if (lane == 0) {
+                            w.situ[route[t] * kMoeIntermediate + first + row + r] =
+                                portable::situ(dot, up_dot, beta, linear_beta);
+                        }
+                    } else if (lane == 0) {
+                        w.down[static_cast<std::size_t>(route[t]) * kMoeHidden + first + row + r] = dot;
                     }
-                } else if (lane == 0) {
-                    w.down[static_cast<std::size_t>(route[t]) * kMoeHidden + first + row] = dot;
                 }
             }
         }
@@ -336,14 +361,16 @@ bool launch_status(std::string& error, const char* name) {
     return false;
 }
 
-template <bool Nv, int Tile>
+template <bool Nv, int Tile, int RowsPerWarp, int Threads>
 bool project(const MoeGroup* groups, int group_count, const int* routes, const float* x,
              float beta, float linear_beta, const MoeWorkspace& w, cudaStream_t stream,
              std::string& error) {
-    project_grouped<Nv, true, Tile><<<dim3(kMoeIntermediate / kRows, group_count), kThreads, 0, stream>>>(
+    project_grouped<Nv, true, Tile, RowsPerWarp, Threads>
+        <<<dim3(kMoeIntermediate / kRows, group_count), Threads, 0, stream>>>(
         groups, routes, x, beta, linear_beta, w);
     if (!launch_status(error, "Inkling 2 grouped gate/up")) return false;
-    project_grouped<Nv, false, Tile><<<dim3(kMoeHidden / kRows, group_count), kThreads, 0, stream>>>(
+    project_grouped<Nv, false, Tile, RowsPerWarp, Threads>
+        <<<dim3(kMoeHidden / kRows, group_count), Threads, 0, stream>>>(
         groups, routes, nullptr, 0.0F, 0.0F, w);
     return launch_status(error, "Inkling 2 grouped down");
 }
@@ -369,12 +396,20 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
         return false;
     }
     auto s = static_cast<cudaStream_t>(stream);
-    if (max_count <= kRouteWarps) {
-        if (nv) return project<true, 1>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
-        return project<false, 1>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+    constexpr int small = 2 * kRows * kWarp;
+    constexpr int dense = kRows * kWarp;
+    // Small chunks have many singleton groups: use more threads for the
+    // one-time PCIe read instead of spending registers on padded routes.
+    if (max_count <= 2) {
+        if (nv) return project<true, 1, 1, small>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+        return project<false, 1, 1, small>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
     }
-    if (nv) return project<true, 2>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
-    return project<false, 2>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+    if (tokens <= 32) {
+        if (nv) return project<true, 2, 1, small>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+        return project<false, 2, 1, small>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+    }
+    if (nv) return project<true, 2, 4, dense>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+    return project<false, 4, 1, dense>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
 }
 
 bool moe_build_groups(const MoeExpert* table, const int* ids, int tokens, MoeGroup* groups,
