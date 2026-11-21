@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -125,6 +126,8 @@ struct RuntimeDevice::State {
         if (resident_host) (void)cudaFreeHost(resident_host);
         if (box) (void)cudaFreeHost(box);
         if (failed_host) (void)cudaFreeHost(failed_host);
+        if (logits_host) (void)cudaFreeHost(logits_host);
+        if (routes_host) (void)cudaFreeHost(routes_host);
         if (copy_stream) (void)cudaStreamDestroy(copy_stream);
         if (stream) (void)cudaStreamDestroy(stream);
     }
@@ -169,6 +172,8 @@ struct RuntimeDevice::State {
     int* cpu{};
     int* failed{};
     int* failed_host{};
+    float* logits_host{};   // pinned staging for the forward's outputs
+    int* routes_host{};
     bool hybrid{};
     MoeExpert* selected{};
     std::vector<MoeExpert> mapped;
@@ -306,6 +311,10 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
             "allocate residency table", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
             "allocate status word", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->logits_host), 200058 * sizeof(float), cudaHostAllocDefault),
+            "allocate logits staging", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->routes_host), kAttentionVisits * routes * sizeof(int),
+                          cudaHostAllocDefault), "allocate route staging", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->box), sizeof(CpuMailbox), cudaHostAllocMapped),
             "allocate CPU mailbox", error) ||
         !ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->box_device), s->box, 0), "map CPU mailbox", error) ||
@@ -507,6 +516,7 @@ bool RuntimeDevice::reset(std::string& error) {
 bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<const std::uint32_t> ids,
                             std::span<float> logits, const ResidualTrace& trace, std::string& error) {
     auto& s = *state_;
+    const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
     const int size = tokens * kHidden;
     bool idle{};
@@ -648,20 +658,22 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         const float* last = s.attn_inputs + (trace ? (tokens - 1) * kHidden : 0);
         if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, last, 1, s.logits, s.stream, error)) return false;
         softcap_logits<<<(w.vocab + 255) / 256, 256, 0, s.stream>>>(s.logits, w.vocab, w.softcap);
-        if (!ok(cudaMemcpyAsync(logits.data(), s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
+        if (!ok(cudaMemcpyAsync(s.logits_host, s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
                                s.stream), "read logits", error)) return false;
     }
     {
-        s.routes.resize(static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
         s.route_tokens = tokens;
-        if (!ok(cudaMemcpy2DAsync(s.routes.data(), tokens * kMoeTop * sizeof(int), s.route_log,
+        if (!ok(cudaMemcpy2DAsync(s.routes_host, tokens * kMoeTop * sizeof(int), s.route_log,
                                   s.chunk * kMoeTop * sizeof(int), tokens * kMoeTop * sizeof(int),
                                   kAttentionVisits, cudaMemcpyDeviceToHost, s.stream), "read routes", error)) return false;
     }
     if (s.hybrid && (!ok(cudaMemcpyAsync(s.failed_host, s.failed, sizeof(int), cudaMemcpyDeviceToHost, s.stream),
                          "read CPU handshake status", error))) return false;
-    if (!ok(cudaPeekAtLastError(), "launch forward", error) || !s.mark(s.end, error) ||
-        !ok(cudaStreamSynchronize(s.stream), "wait for forward", error)) return false;
+    if (!ok(cudaPeekAtLastError(), "launch forward", error) || !s.mark(s.end, error)) return false;
+    s.totals.launch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - launch_start).count();
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for forward", error)) return false;
+    if (!logits.empty()) std::memcpy(logits.data(), s.logits_host, logits.size_bytes());
+    s.routes.assign(s.routes_host, s.routes_host + static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
     if (s.hybrid && *s.failed_host != 0) {
         error = "Inkling 2: CPU expert workers did not answer";
         return false;
@@ -687,7 +699,7 @@ std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noex
 }
 void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
-    t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = t.pre_attention_ms = t.pre_moe_ms = 0.0;
+    t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = t.pre_attention_ms = t.pre_moe_ms = t.launch_ms = 0.0;
     t.promotions = t.promoted_bytes = 0;
 }
 
