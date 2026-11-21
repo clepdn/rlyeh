@@ -1,11 +1,16 @@
-# Strata
+# R'lyeh
 
 **A C++20/CUDA inference engine for models that don't fit in your VRAM — or your RAM.**
 
-Strata splits one checkpoint across GPU VRAM, host RAM, and read-only NVMe, and
+> R'lyeh is a fork of [ro99/strata](https://github.com/ro99/strata) by Rodrigo (ro99),
+> who wrote the engine. This fork adds the Flint and Qwen4-exp runtimes, GGUF checkpoint
+> loading, and OpenAI tool calling for Flint. Binaries, the `strata` namespace, and
+> `include/strata/` keep their upstream names.
+
+R'lyeh splits one checkpoint across GPU VRAM, host RAM, and read-only NVMe, and
 runs it at the precision, router semantics, expert count and top-k the
 checkpoint actually declares. No Python and no ML framework in the runtime:
-Strata is a C++ application with command-line and HTTP entry points.
+R'lyeh is a C++ application with command-line and HTTP entry points.
 
 ## The problem it solves
 
@@ -13,7 +18,7 @@ Most people who want to run a frontier model don't have a rack of data-center
 GPUs. They have one or a few consumer cards and a reasonable amount of system
 RAM. Fitting a large model into that is easy if you're willing to degrade it —
 drop below four bits, cut experts, reduce top-k, or silently fall back to a
-cheaper path. Strata is built against doing that:
+cheaper path. R'lyeh is built against doing that:
 
 - **Never below four bits.** Not in weights, caches, KV storage, drafts, or
   predictors.
@@ -66,7 +71,7 @@ figures. A number from one context length does not transfer to another.
 
 ## Precision, as declared
 
-Strata reads a quantized checkpoint in the representation it ships in. There is
+R'lyeh reads a quantized checkpoint in the representation it ships in. There is
 no requantization pass, and no second copy of the weights in a wider format.
 
 - **MXFP4 is read as MXFP4.** `mxfp4-pack-quantized` — two E2M1 codes per byte,
@@ -86,7 +91,7 @@ no requantization pass, and no second copy of the weights in a wider format.
 Ada and Blackwell get FP4 in silicon. Ampere does not: SM86 has no FP4 tensor
 op, and its `mma.sync` takes BF16 operands.
 
-Strata has an SM86 kernel that decodes E2M1 codes and E8M0 group-32 scales
+R'lyeh has an SM86 kernel that decodes E2M1 codes and E8M0 group-32 scales
 directly into MMA operand registers with `PRMT` and a lookup table. The codes
 stay four bits in HBM; the prepack into `m16n8k16` fragment order is a pure
 permutation of the same byte count, so no widened copy is ever held and the
@@ -156,4 +161,5 @@ a stable C++ ABI.
 
 ## License
 
-Apache-2.0.
+Apache-2.0. Original work © ro99 and the Strata contributors; fork changes © Callie Peden.
+See [`LICENSE`](LICENSE).
