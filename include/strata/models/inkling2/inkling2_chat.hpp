@@ -8,7 +8,7 @@
 // tool calls as `<|content_invoke_tool_json|>` lines, and marks the end of an
 // assistant turn with <|content_model_end_sampling|>.
 //
-//Supported template features, by construction of this file:
+// Supported template features, by construction of this file:
 // - the effort map names none/minimal/low/medium/high/xhigh/max onto
 //   0.0/0.1/0.2/0.7/0.9/0.99/0.99, plus any number in [0.0, 0.99];
 // - `<|content_thinking|>` blocks for assistant reasoning_content;
@@ -21,8 +21,9 @@
 // The `{% generation %}` wrapper of the template is a decode-boundary marker
 // with no text of its own and is not reproduced.
 // Errors that the template raises (unknown effort name, out-of-range effort
-// number, audio or unknown content parts, mismatched tool call names) come
-// back as ParseResult errors rather than aborting.
+// number, unknown content parts, mismatched tool call names) come back as
+// ParseResult errors rather than aborting. Audio is not representable by the
+// shared ChatContentPart interface; image placeholders are text only.
 
 #include "strata/engine/chat_protocol.hpp"
 #include "strata/platform/result.hpp"
@@ -55,9 +56,9 @@ enum class Inkling2Effort : std::uint8_t {
 struct Inkling2ChatOptions {
     // The template's `reasoning_effort` variable: a named level or a raw
     // number in [0.0, 0.99]. Empty picks the template's own default, 0.9.
-    std::variant<std::monostate, Inkling2Effort, double> reasoning_effort;
+    std::variant<std::monostate, Inkling2Effort, double> reasoning_effort{};
     // OpenAI-style tool declarations rendered into the tool_declare block.
-    std::span<const ChatTool> tools;
+    std::span<const ChatTool> tools{};
 };
 
 [[nodiscard]] ParseResult<std::string> render_inkling2_chat_prompt(

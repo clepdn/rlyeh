@@ -69,6 +69,8 @@ private:
     struct AddedToken {
         std::string content;
         std::uint32_t id{};
+        // GGUF USER_DEFINED tokens remain active even with parse_special=false.
+        bool always_match{};
     };
 
     [[nodiscard]] ParseResult<std::vector<std::uint32_t>> encode_plain_chunk(

@@ -11,7 +11,6 @@
 
 #include "strata/models/common/tokenizer.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -40,7 +39,8 @@ public:
 
     // `parse_special` mirrors llama.cpp's flag of the same name: when false,
     // CONTROL tokens in the input are drawn through the BPE as ordinary text
-    // instead of being recognized.
+    // instead of being recognized. Neither mode automatically inserts BOS
+    // or EOS (the conversion disables both).
     [[nodiscard]] ParseResult<std::vector<std::uint32_t>> encode(
         std::string_view text, bool parse_special = true) const;
     // Decodes pieces back to UTF-8; a special token decodes to its literal
@@ -59,7 +59,7 @@ public:
 
     // `tokenizer.ggml.{eos,eot,padding}_token_id`. The training end-of-turn
     // marker <|content_model_end_sampling|> is both eos and eot; the padding
-    // id is the <|unused|> control token. Absent keys stay unset.
+    // id is the <|unused|> control token. The three keys are required.
     [[nodiscard]] std::optional<std::uint32_t> eos_token_id() const noexcept {
         return eos_;
     }

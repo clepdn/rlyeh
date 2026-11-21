@@ -6,8 +6,8 @@
 #include <array>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,237 +32,61 @@ constexpr EffortEntry kEffortMap[] = {
         case ChatRole::System: return "<|message_system|>";
         case ChatRole::Tool: return "<|message_tool|>";
     }
-    return "<|message_user|>";
+    return {};
 }
 
-// Python's repr() for a double: the shortest round-trip digits from
-// std::to_chars, in fixed notation while the decimal exponent is in [-4, 16)
-// and scientific notation otherwise. The same algorithm json_value.cpp uses
-// for Jinja's tojson, restated here because it lives in that file's private
-// surface.
-[[nodiscard]] std::string python_float(const double value) {
-    if (std::isnan(value)) return "nan";
-    if (std::isinf(value)) return std::signbit(value) ? "-inf" : "inf";
-    if (value == 0.0) return std::signbit(value) ? "-0.0" : "0.0";
-
-    std::array<char, 64> buffer{};
-    const auto converted = std::to_chars(buffer.data(),
-                                         buffer.data() + buffer.size(), value,
-                                         std::chars_format::general);
-    std::string_view shortest(buffer.data(),
-                              static_cast<std::size_t>(converted.ptr - buffer.data()));
-
-    std::string formatted;
-    bool negative = false;
-    if (!shortest.empty() && shortest.front() == '-') {
-        negative = true;
-        shortest.remove_prefix(1U);
-    }
-    const auto exponent_at = shortest.find_first_of("eE");
-    const std::string_view mantissa = shortest.substr(0U, exponent_at);
-    int exponent = 0;
-    if (exponent_at != std::string_view::npos) {
-        std::string_view exponent_text = shortest.substr(exponent_at + 1U);
-        if (!exponent_text.empty() &&
-            (exponent_text.front() == '-' || exponent_text.front() == '+')) {
-            exponent_text.remove_prefix(1U);
-        }
-        int magnitude = 0;
-        std::from_chars(exponent_text.data(), exponent_text.data() + exponent_text.size(),
-                        magnitude);
-        if (!exponent_text.empty() && shortest[exponent_at + 1U] == '-') {
-            exponent = -magnitude;
-        } else {
-            exponent = magnitude;
-        }
-    }
-    const auto point_at = mantissa.find('.');
-    const std::size_t digits_before_point =
-        point_at == std::string_view::npos ? mantissa.size() : point_at;
-    std::string digits;
-    digits.reserve(mantissa.size());
-    for (const char digit : mantissa) {
-        if (digit != '.') digits.push_back(digit);
-    }
-    exponent += static_cast<int>(digits_before_point) - 1;
-
-    std::size_t first = 0U;
-    while (first < digits.size() && digits[first] == '0') {
-        ++first;
-        --exponent;
-    }
-    while (digits.size() > first && digits.back() == '0') digits.pop_back();
-    digits.erase(0U, first);
-
-    if (negative) formatted.push_back('-');
-    if (exponent >= -4 && exponent < 16) {
-        if (exponent >= 0) {
-            const auto integer_digits = static_cast<std::size_t>(exponent) + 1U;
-            if (digits.size() <= integer_digits) {
-                formatted += digits;
-                formatted.append(integer_digits - digits.size(), '0');
-                formatted += ".0";
-            } else {
-                formatted.append(digits, 0U, integer_digits);
-                formatted.push_back('.');
-                formatted.append(digits, integer_digits, std::string::npos);
-            }
-        } else {
-            formatted += "0.";
-            formatted.append(static_cast<std::size_t>(-exponent) - 1U, '0');
-            formatted += digits;
-        }
-    } else {
-        formatted.push_back(digits.front());
-        if (digits.size() > 1U) {
-            formatted.push_back('.');
-            formatted.append(digits, 1U, std::string::npos);
-        }
-        formatted.push_back('e');
-        const int magnitude = exponent < 0 ? -exponent : exponent;
-        formatted.push_back(exponent < 0 ? '-' : '+');
-        if (magnitude < 10) formatted.push_back('0');
-        formatted += std::to_string(magnitude);
-    }
-    return formatted;
+void append_json_string(std::string& output, std::string_view text) {
+    JsonValue value;
+    value.kind = JsonValue::Kind::String;
+    value.text = text;
+    output += dump_json(value);
 }
 
-// `value | tojson` with no `ensure_ascii` argument: transformers and
-// llama.cpp's Jinja both keep strings as raw UTF-8.
-void append_json_string(std::string& output, const std::string_view text) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    output.push_back('"');
-    for (const char raw : text) {
-        const auto value = static_cast<unsigned char>(raw);
-        switch (value) {
-            case '"': output += "\\\""; break;
-            case '\\': output += "\\\\"; break;
-            case '\b': output += "\\b"; break;
-            case '\f': output += "\\f"; break;
-            case '\n': output += "\\n"; break;
-            case '\r': output += "\\r"; break;
-            case '\t': output += "\\t"; break;
-            default:
-                if (value < 0x20U) {
-                    output += "\\u00";
-                    output.push_back(kHex[value >> 4U]);
-                    output.push_back(kHex[value & 0x0FU]);
-                } else {
-                    output.push_back(raw);
-                }
-        }
-    }
-    output.push_back('"');
-}
+enum class KeyOrder { Original, SortTop, SortRecursive };
 
-int compare_string_view(const std::string_view left,
-                        const std::string_view right) noexcept {
-    const auto common = std::min(left.size(), right.size());
-    const auto order = left.compare(0U, common, right, 0U, common);
-    if (order != 0) return order < 0 ? -1 : 1;
-    if (left.size() == right.size()) return 0;
-    return left.size() < right.size() ? -1 : 1;
-}
-
-// Canonical JSON of a parsed tree: keys sorted by code point (which UTF-8
-// byte order preserves), compact separators, `sort_keys` applying at every
-// level the way Python's json.dumps does. Numbers spell exactly how Python's
-// json.dumps renders the value json.loads would produce, because the sorted
-// spec text is compared by the model against its training conversations;
-// json.dumps spells non-finite floats NaN/Infinity, unlike str().
-void append_canonical_json(const JsonValue& value, const bool sort_keys,
-                           std::string& output) {
+// The template uses compact separators; tool declarations sort all object
+// keys, while dictsort for call arguments sorts only the outer object.
+void append_template_json(const JsonValue& value, KeyOrder order,
+                          std::string& output) {
     switch (value.kind) {
-        case JsonValue::Kind::Null:
-            output += "null";
-            break;
-        case JsonValue::Kind::Bool:
-            output += value.boolean ? "true" : "false";
-            break;
-        case JsonValue::Kind::Number: {
-            const auto& literal = value.text;
-            if (literal.find_first_of(".eE") == std::string::npos) {
-                output += value.text == "-0" ? "0" : value.text;
-            } else {
-                double number = 0.0;
-                const auto parsed = std::from_chars(
-                    literal.data(), literal.data() + literal.size(), number,
-                    std::chars_format::general);
-                if (parsed.ec == std::errc::result_out_of_range) {
-                    // json.loads turns an out-of-range literal into an
-                    // infinity; strtod distinguishes the signs.
-                    number = std::strtod(std::string(literal).c_str(), nullptr);
-                }
-                if (std::isnan(number)) {
-                    output += "NaN";
-                } else if (std::isinf(number)) {
-                    output += std::signbit(number) ? "-Infinity" : "Infinity";
-                } else {
-                    output += python_float(number);
-                }
-            }
-            break;
-        }
-        case JsonValue::Kind::String:
-            append_json_string(output, value.text);
-            break;
         case JsonValue::Kind::Array:
             output.push_back('[');
-            for (std::size_t index = 0; index < value.items.size(); ++index) {
-                if (index != 0U) output.push_back(',');
-                append_canonical_json(value.items[index], sort_keys, output);
+            for (std::size_t i = 0; i < value.items.size(); ++i) {
+                if (i != 0U) output.push_back(',');
+                append_template_json(value.items[i], order, output);
             }
             output.push_back(']');
             break;
-        case JsonValue::Kind::Object:
+        case JsonValue::Kind::Object: {
+            const auto child_order = order == KeyOrder::SortRecursive ? order : KeyOrder::Original;
             output.push_back('{');
-            {
-                std::vector<const std::pair<std::string, JsonValue>*> members;
-                members.reserve(value.members.size());
-                for (const auto& member : value.members) {
-                    members.push_back(&member);
-                }
-                if (sort_keys) {
-                    std::sort(members.begin(), members.end(),
-                              [](const auto* left, const auto* right) {
-                                  return compare_string_view(left->first,
-                                                             right->first) < 0;
-                              });
-                }
-                for (std::size_t index = 0; index < members.size(); ++index) {
-                    if (index != 0U) output.push_back(',');
-                    append_json_string(output, members[index]->first);
-                    output.push_back(':');
-                    append_canonical_json(members[index]->second, sort_keys,
-                                          output);
-                }
+            bool first = true;
+            const auto append_member = [&](const auto& member) {
+                if (!first) output.push_back(',');
+                first = false;
+                append_json_string(output, member.first);
+                output.push_back(':');
+                append_template_json(member.second, child_order, output);
+            };
+            if (order == KeyOrder::Original) {
+                for (const auto& member : value.members) append_member(member);
+            } else {
+                using Member = std::pair<std::string, JsonValue>;
+                std::vector<const Member*> sorted;
+                sorted.reserve(value.members.size());
+                for (const auto& member : value.members) sorted.push_back(&member);
+                std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) {
+                    return a->first < b->first;
+                });
+                for (const auto* member : sorted) append_member(*member);
             }
             output.push_back('}');
             break;
+        }
+        default:
+            output += dump_json_python(value);
+            break;
     }
-}
-
-// `dictsort(case_sensitive=true)` over an object's own members, deepest
-// values untouched (Python sorts only the level the filter sees).
-void append_sorted_object(const JsonValue& value, std::string& output) {
-    std::vector<const std::pair<std::string, JsonValue>*> members;
-    members.reserve(value.members.size());
-    for (const auto& member : value.members) {
-        members.push_back(&member);
-    }
-    std::sort(members.begin(), members.end(),
-              [](const auto* left, const auto* right) {
-                  return compare_string_view(left->first, right->first) < 0;
-              });
-    output.push_back('{');
-    for (std::size_t index = 0; index < members.size(); ++index) {
-        if (index != 0U) output.push_back(',');
-        append_json_string(output, members[index]->first);
-        output.push_back(':');
-        append_canonical_json(members[index]->second, /*sort_keys=*/false,
-                              output);
-    }
-    output.push_back('}');
 }
 
 // The template's tool-spec list, already in its `tojson(sort_keys=true,
@@ -290,7 +114,7 @@ void append_sorted_object(const JsonValue& value, std::string& output) {
                 return {};
             }
         }
-        append_canonical_json(parameters, /*sort_keys=*/true, output);
+        append_template_json(parameters, KeyOrder::SortRecursive, output);
         output += ",\"type\":";
         append_json_string(output, "function");
         output += "}";
@@ -306,7 +130,14 @@ void append_sorted_object(const JsonValue& value, std::string& output) {
     if (number == 0.0) {
         output += "0";
     } else {
-        output += python_float(number);
+        // Use the same Python-style float formatting as the other templates.
+        std::array<char, 64> buffer{};
+        const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(),
+                                             number, std::chars_format::general);
+        JsonValue effort;
+        effort.kind = JsonValue::Kind::Number;
+        effort.text.assign(buffer.data(), converted.ptr);
+        output += dump_json_python(effort);
     }
     output += "<|end_message|>";
     return output;
@@ -323,15 +154,21 @@ void append_text_block(std::string& output, const std::string_view header,
 }  // namespace
 
 std::string_view inkling2_effort_name(const Inkling2Effort effort) noexcept {
-    return kEffortMap[static_cast<std::size_t>(effort)].name;
+    const auto index = static_cast<std::size_t>(effort);
+    return index < std::size(kEffortMap) ? kEffortMap[index].name : std::string_view{};
 }
 
 double inkling2_effort_value(const Inkling2Effort effort) noexcept {
-    return kEffortMap[static_cast<std::size_t>(effort)].value;
+    const auto index = static_cast<std::size_t>(effort);
+    return index < std::size(kEffortMap) ? kEffortMap[index].value : -1.0;
 }
 
 ParseResult<Inkling2Effort> inkling2_effort_from_name(
-    const std::string_view name) {
+    std::string_view name) {
+    constexpr std::string_view whitespace = " \t\r\n\f\v";
+    const auto first = name.find_first_not_of(whitespace);
+    name = first == std::string_view::npos ? std::string_view{} :
+        name.substr(first, name.find_last_not_of(whitespace) - first + 1);
     ParseResult<Inkling2Effort> result;
     for (std::size_t index = 0; index < std::size(kEffortMap); ++index) {
         if (kEffortMap[index].name == name) {
@@ -356,12 +193,11 @@ ParseResult<std::string> render_inkling2_chat_prompt(
         effort = inkling2_effort_value(*named);
     } else if (const auto* number =
                    std::get_if<double>(&options.reasoning_effort)) {
-        if (*number < 0.0 || *number > 0.99) {
-            result.errors.emplace_back(
-                "reasoning_effort must be in [0.0, 0.99]");
-            return result;
-        }
         effort = *number;
+    }
+    if (!(effort >= 0.0 && effort <= 0.99)) {
+        result.errors.emplace_back("reasoning_effort must be in [0.0, 0.99]");
+        return result;
     }
 
     std::string output;
@@ -376,6 +212,16 @@ ParseResult<std::string> render_inkling2_chat_prompt(
         output += "<|end_message|>";
     }
 
+    // The template searches the entire conversation, including later turns.
+    // Keep names in message order; duplicate call IDs concatenate as in Jinja.
+    std::unordered_map<std::string_view, std::string> names_by_call_id;
+    for (const auto& message : messages) {
+        if (message.role != ChatRole::Assistant) continue;
+        for (const auto& call : message.tool_calls) {
+            if (!call.id.empty()) names_by_call_id[call.id] += call.name;
+        }
+    }
+
     bool effort_emitted = false;
     for (const auto& message : messages) {
         if (!effort_emitted && message.role != ChatRole::System) {
@@ -384,22 +230,16 @@ ParseResult<std::string> render_inkling2_chat_prompt(
         }
 
         std::string header(role_token(message.role));
+        if (header.empty()) {
+            result.errors.emplace_back("Unknown Inkling 2 message role");
+            return result;
+        }
         if (message.role == ChatRole::Tool) {
             if (!message.name.empty()) {
                 header += message.name;
             } else if (!message.tool_call_id.empty()) {
-                // The template scans every prior assistant turn for the call
-                // this result answers, appending each matching name; a
-                // repeated id appends twice, exactly as written.
-                for (const auto& previous : messages) {
-                    if (previous.role != ChatRole::Assistant) continue;
-                    for (const auto& call : previous.tool_calls) {
-                        if (call.id == message.tool_call_id &&
-                            !call.name.empty()) {
-                            header += call.name;
-                        }
-                    }
-                }
+                const auto found = names_by_call_id.find(message.tool_call_id);
+                if (found != names_by_call_id.end()) header += found->second;
             }
         } else if (message.role == ChatRole::Assistant &&
                    !message.name.empty()) {
@@ -440,6 +280,9 @@ ParseResult<std::string> render_inkling2_chat_prompt(
                         output += header;
                         output += "<|content_image|><|unused_200054|><|end_message|>";
                         break;
+                    default:
+                        result.errors.emplace_back("Unsupported Inkling 2 content part type");
+                        return result;
                 }
             }
         }
@@ -471,7 +314,7 @@ ParseResult<std::string> render_inkling2_chat_prompt(
                         "tool call arguments must be a JSON object");
                     return result;
                 }
-                append_sorted_object(arguments, output);
+                append_template_json(arguments, KeyOrder::SortTop, output);
             } else {
                 output += "{}";
             }
