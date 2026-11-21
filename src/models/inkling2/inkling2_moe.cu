@@ -70,7 +70,9 @@ bool fail(std::string& error, const char* message) {
 bool launch_status(std::string& error, const char* name) {
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) {
-        error = std::string(name) + ": " + cudaGetErrorString(status);
+        error.assign(name);
+        error.append(": ");
+        error.append(cudaGetErrorString(status));
         return false;
     }
     error.clear();
