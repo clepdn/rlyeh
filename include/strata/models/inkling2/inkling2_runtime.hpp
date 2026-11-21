@@ -55,6 +55,7 @@ struct RuntimeProfile {
     std::uint64_t promoted_bytes{};
     std::uint64_t cpu_routes{};           // routes computed by the CPU workers
     double cpu_ms{};                      // their request-to-reply time
+    double residency_ms{};                // host time planning residency between forwards
 };
 
 // Optional, synchronous host checkpoint of [chunk_tokens, hidden]. Visit is

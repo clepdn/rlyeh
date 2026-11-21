@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
@@ -249,6 +250,7 @@ struct Inkling2Runtime::State {
     std::uint64_t expert_uses{};
     std::uint64_t expert_vram_uses{};
     std::vector<double> token_weight;
+    double residency_ms{};
     // Count the chunk's routed uses, then plan the next promotions if the
     // previous batch has landed. Residency only changes between forwards.
     bool update_residency(std::string& error) {
@@ -387,10 +389,12 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         const auto n = std::min(tokens.size(), static_cast<std::size_t>(s.options.chunk));
         const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
         std::string error;
-        if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error) ||
-            !s.update_residency(error)) {
+        if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
             return failure(std::move(error));
         }
+        const auto residency_start = std::chrono::steady_clock::now();
+        if (!s.update_residency(error)) return failure(std::move(error));
+        s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         s.position += static_cast<std::uint32_t>(n);
         tokens = tokens.subspan(n);
     }
@@ -412,6 +416,7 @@ RuntimeProfile Inkling2Runtime::profile() const noexcept {
     const auto cpu = state_->workers.stats();
     p.cpu_routes = cpu.routes;
     p.cpu_ms = cpu.busy_ms;
+    p.residency_ms = state_->residency_ms;
     return p;
 }
 void Inkling2Runtime::clear_timings() noexcept {
@@ -419,6 +424,7 @@ void Inkling2Runtime::clear_timings() noexcept {
     state_->device.clear_timings();
     state_->expert_uses = state_->expert_vram_uses = 0;
     state_->workers.clear_stats();
+    state_->residency_ms = 0.0;
 }
 std::span<const std::int32_t> Inkling2Runtime::last_routes(int& tokens) const noexcept {
     tokens = 0;
