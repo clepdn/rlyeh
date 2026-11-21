@@ -1,37 +1,16 @@
 #pragma once
 
-// GGML Q8_0 (GGML type 8) dequantization and f32-activation matvec for rows
-// stored in llama.cpp's block format:
-//
-//   34 bytes per 32 values: binary16 scale d, then 32 int8 quants qs[i].
-//   dequant: y[i] = qs[i] * fp16_to_f32(d)
-//
-// The block definition and the dequantization are ggml's block_q8_0 /
-// dequantize_row_q8_0 (llama.cpp @ 29b52d398, ggml/src/ggml-common.h and
-// ggml/src/ggml-quants.c). The CPU functions below are exact: the dequantize
-// result is bit-identical to a straight transcription of the upstream loop,
-// which is what the quant-kernel tests compare against (the translation unit
-// is compiled with -ffp-contract=off for the same reason; Q8_0 dequant is one
-// multiply per element and has nothing to contract, but the property is set
-// for the whole ggml kernel family).
-//
-// matvec computes y[r][n] = sum_k W[n][k] * x[r][k] for f32 activations
-// x[m][k] and y[m][rows]. The two block-format kernels of a row should
-// reproduce the same dequantized weights; the matvec is tolerance-checked
-// against an f32 reference rather than bit-exact, because the device kernel
-// reorders the accumulation (fixed order per launch, but not this order).
-//
-// Row accumulation order is fixed by this file, so results do not depend on
-// how many rows a caller spreads over how many worker threads -- the property
-// the Flint host expert path relies on when its worker pool partitions rows.
-// No allocation, no locking: the row loop is the parallel seam, and no
-// existing kernels/cpu kernel is threaded by itself yet.
+// GGML block layouts and dequantization follow llama.cpp at 29b52d398
+// (ggml/src/ggml-common.h and ggml/src/ggml-quants.c). The scale fields
+// are binary16, and the checkpoint encoding is little-endian.
 
 #include <cstdint>
 
 #include "strata/platform/result.hpp"
 
 namespace strata {
+
+class HostWorkerPool;
 
 inline constexpr std::uint32_t kGgmlTypeQ8_0 = 8U;  // GGML_TYPE_Q8_0
 inline constexpr int kGgmlQ8_0BlockValues = 32;     // QK8_0
@@ -52,10 +31,13 @@ static_assert(sizeof(GgmlBlockQ8_0) == 34, "ggml block_q8_0 is 34 bytes");
 [[nodiscard]] ValidationResult ggml_q8_0_dequantize_rows(const void* weights, int rows, int k,
                                                         float* out);
 
-// y[r * rows + n] = sum_k W[n * k + k_index] * x[r * k + k_index]. weights is
-// `rows` block rows; x is [m, k]; y is [m, rows] (m >= 1, so the one-token
-// call is the common y[n] case).
+// y[r * rows + n] = dot(W[n, :], x[r, :]); W is stored in block rows,
+// x is [m, k], and y is [m, rows]. All buffers are nonoverlapping; weights
+// may be unaligned. FP32 accumulation order per output is independent of
+// thread count. Pass a caller-owned pool for parallel row ranges; pass
+// nullptr for a synchronous serial call (e.g. from an existing worker).
 [[nodiscard]] ValidationResult ggml_q8_0_matvec(const void* weights, int rows, int k,
-                                                const float* x, int m, float* y);
+                                                const float* x, int m, float* y,
+                                               HostWorkerPool* workers = nullptr);
 
 }  // namespace strata

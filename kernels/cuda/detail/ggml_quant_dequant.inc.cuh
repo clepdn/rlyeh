@@ -1,30 +1,40 @@
-// Q8_0 / Q5_K dequantize kernels (SM75): rows -> fp32 (bit-identical to the
-// CPU reference; see ggml_q8_0.hpp / ggml_q5_k.hpp) or rows -> fp16
-// (round-to-nearest-even of the f32 dequantized value), the staging step of
-// the prefill path -- feed the fp16 rows [rows, k] to the GEMM the runtime
-// already owns.
-//
-// One thread per 32-value piece: a whole block_q8_0 for Q8_0, one 32-value
-// sub-block of a super-block for Q5_K. Q5_K's value = d1 * q - m1 reproduces
-// ggml's exact rounding: the multiply and the subtract stay separate
-// roundings (see ggml_q5_k.hpp).
-
-#ifndef STRATA_GGML_QUANT_DEQUANT_INC_CUH
-#define STRATA_GGML_QUANT_DEQUANT_INC_CUH
-
+// One warp per block, one lane per value in each 32-value group, so writes
+// are contiguous. Narrow only the final value on the FP16 prefill path.
 namespace {
 
-// One thread per block_q8_0 (32 values). `total` = rows * k / 32; `nb` is the
-// blocks per row so the row index divides out.
-__global__ void k_ggml_q8_0_dequant_f32(const GgmlBlockQ8_0* __restrict__ w, float* __restrict__ y,
-                                        int total, int nb, int k) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const GgmlBlockQ8_0 blk = w[i];
-    const float d = __half2float(__half(__half_raw{}));
-    (void)d;
+__device__ __forceinline__ void write_dequant(float* out, float v) { *out = v; }
+__device__ __forceinline__ void write_dequant(std::uint16_t* out, float v) {
+    *out = __half_as_ushort(__float2half_rn(v));
+}
+
+template <typename Output>
+__global__ void q8_dequant(const GgmlBlockQ8_0* __restrict__ w, std::size_t blocks,
+                           Output* __restrict__ y) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    if (i >= blocks) return;
+    const int lane = threadIdx.x & 31;
+    const auto& b = w[i];
+    write_dequant(y + i * 32 + lane, scale_f32(b.d) * static_cast<float>(b.qs[lane]));
+}
+
+template <typename Output>
+__global__ void q5_dequant(const GgmlBlockQ5_K* __restrict__ w, std::size_t blocks,
+                           Output* __restrict__ y) {
+    const auto i = static_cast<std::size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    if (i >= blocks) return;
+    const int lane = threadIdx.x & 31;
+    const auto& b = w[i];
+    const float d = scale_f32(b.d);
+    const float dmin = scale_f32(b.dmin);
+    const int h = b.qh[lane];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        float scale, min;
+        q5_scale_min(b, g, d, dmin, scale, min);
+        const int ql = b.qs[(g / 2) * 32 + lane];
+        const int q = ((ql >> ((g & 1) * 4)) & 15) | (((h >> g) & 1) << 4);
+        write_dequant(y + i * 256 + g * 32 + lane, q5_weight(scale, min, q));
+    }
 }
 
 }  // namespace
-
-#endif  // STRATA_GGML_QUANT_DEQUANT_INC_CUH

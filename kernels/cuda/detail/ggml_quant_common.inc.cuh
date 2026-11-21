@@ -1,66 +1,31 @@
-// Shared helpers of the ggml quant kernels: the device-side binary16
-// conversion, a warp reduction, and ggml's 6-bit scale unpacking. Included
-// from ggml_quant_device.cu ahead of the dequantize and matvec fragments;
-// compiled as C++17 (the flint device target's standard).
-
-#ifndef STRATA_GGML_QUANT_COMMON_INC_CUH
-#define STRATA_GGML_QUANT_COMMON_INC_CUH
-
-#include <cstdint>
-
-#include "strata/kernels/ggml_q5_k.hpp"
-#include "strata/kernels/ggml_q8_0.hpp"
-
+// Shared device helpers; included only by ggml_quant_device.cu.
 namespace {
 
-// Exact binary16 -> fp32, the same value ggml's scale decode produces (the
-// host kernels use ggml_fp16_to_f32 from kernels/cpu/ggml_half.cpp; this is
-// the same conversion expressed with CUDA's half type).
-__device__ __forceinline__ float ggml_fp16_to_f32_device(unsigned short encoded) {
-    return __half2float(__half(__half_raw{encoded}));
+__device__ __forceinline__ float scale_f32(std::uint16_t bits) {
+    return __half2float(__ushort_as_half(bits));
 }
 
-// Launch-stable warp reduction for one lane partial per activation row:
-// five shuffle rounds in a fixed order, so results do not depend on
-// scheduling or on the batch size m.
-__device__ __forceinline__ float ggml_q5_k_warp_sum(float v) {
+__device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
+        v += __shfl_down_sync(0xffffffffU, v, offset);
     }
     return v;
 }
 
-// ggml's 6-bit scale unpacking for sub-block j (0..7) of a Q5_K super-block,
-// in its exact branch order (see ggml_q5_k.hpp for the host twin). The
-// device copy is __host__ __device__ so both sides move through the same
-// branches.
-__host__ __device__ __forceinline__ void ggml_get_scale_min_k4_device(int j,
-                                                                      const unsigned char* q,
-                                                                      unsigned char* scale,
-                                                                      unsigned char* min) {
-    if (j < 4) {
-        *scale = static_cast<unsigned char>(q[j] & 63);
-        *min = static_cast<unsigned char>(q[j + 4] & 63);
-    } else {
-        *scale = static_cast<unsigned char>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
-        *min = static_cast<unsigned char>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-    }
+// GGML get_scale_min_k4: first four pairs occupy the low six bits of
+// bytes 0..7; the other pairs borrow the high two bits of those bytes.
+__device__ __forceinline__ void q5_scale_min(const GgmlBlockQ5_K& b, int g,
+                                             float d, float dmin, float& scale, float& min) {
+    const auto* p = b.scales;
+    const int sc = g < 4 ? p[g] & 63 : (p[g + 4] & 15) | ((p[g - 4] >> 6) << 4);
+    const int mn = g < 4 ? p[g + 4] & 63 : (p[g + 4] >> 4) | ((p[g] >> 6) << 4);
+    scale = d * static_cast<float>(sc);
+    min = dmin * static_cast<float>(mn);
 }
 
-// Sub-block g's scale and min as fp32, from a Q5_K super-block's 12 byte
-// scales. d = d * sc[g], min = dmin * m[g] -- the products the dequant writes
-// as d1/m1 in ggml's loop.
-__host__ __device__ __forceinline__ void ggml_q5_k_sub_scale(const GgmlBlockQ5_K& block, int g,
-                                                             float d, float min, float& d1,
-                                                             float& m1) {
-    unsigned char sc = 0;
-    unsigned char mc = 0;
-    ggml_get_scale_min_k4_device(g, block.scales, &sc, &mc);
-    d1 = d * static_cast<float>(sc);
-    m1 = min * static_cast<float>(mc);
+__device__ __forceinline__ float q5_weight(float scale, float min, int q) {
+    return __fsub_rn(__fmul_rn(scale, static_cast<float>(q)), min);
 }
 
 }  // namespace
-
-#endif  // STRATA_GGML_QUANT_COMMON_INC_CUH

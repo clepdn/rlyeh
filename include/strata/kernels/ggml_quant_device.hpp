@@ -13,14 +13,14 @@
 //     rows, the decode path; weights are streamed once and decoded in
 //     registers, FP32 accumulation.
 //
-// Every entry point validates its arguments, never allocates, never computes
-// on a rejected call, and reports exactly one error. Streams are opaque
-// void* (cudaStream_t) so this header is CUDA-free;
-//
-// Implemented in kernels/cuda/ggml_quant_device.cu, which the build compiles
-// for the Turing-class device set (SM75) -- the same set as the Flint device
-// kernels, not the shared backend's SM86+ set. See the comment at
-// strata_flint_device in CMakeLists.txt.
+// Launches enqueue into the caller's cudaStream_t (opaque void*, nullptr
+// for the default stream), allocate no intermediate storage, and return
+// launch status, not completion status. Synchronize the stream to observe
+// asynchronous execution errors. Buffers must not alias and must remain
+// live through stream completion. Weight addresses must be 2-byte aligned
+// (4 for Q5_K matvec); matvec x must be 16-byte aligned, as cudaMalloc gives.
+// No resident widened weights are created. FP32 bit-exactness is for finite
+// GGML scales; NaN payload propagation is not portable across host and CUDA.
 
 #ifndef STRATA_KERNELS_GGML_QUANT_DEVICE_HPP
 #define STRATA_KERNELS_GGML_QUANT_DEVICE_HPP
