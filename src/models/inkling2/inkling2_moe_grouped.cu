@@ -58,7 +58,7 @@ __device__ void stage(unsigned char* dst, const unsigned char* src) {
     }
 }
 
-// Mirrors nvfp4_apply in inkling2_moe_project.inc.cuh. Decode into registers
+// Mirrors nvfp4_apply_words in inkling2_moe_project.inc.cuh. Decode into registers
 // once for several routes, but keep its four partial dots and rounded adds.
 struct NvSub {
     unsigned q0, q1;

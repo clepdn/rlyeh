@@ -9,11 +9,13 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <string_view>
 #include <utility>
 #include <sys/mman.h>
@@ -191,27 +193,29 @@ bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
 
 // Operator overrides of the expert-cache options (docs/models/inkling2.md).
 bool apply_environment(RuntimeOptions& o, std::string& error) {
-    auto number = [&](const char* name, double& value, double lo, double hi) {
+    auto number = [&](const char* name, double& value, double lo, double hi, bool integral = false) {
         const char* text = std::getenv(name);
-        if (!text || !*text) return true;
-        char* end{};
-        const double parsed = std::strtod(text, &end);
-        if (end == text || *end != '\0' || !(parsed >= lo && parsed <= hi)) {
-            error = std::string(name) + " must be a number in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
+        if (text && *text) {
+            char* end{};
+            value = std::strtod(text, &end);
+            if (end == text || *end != '\0') value = -std::numeric_limits<double>::infinity();
+        }
+        if (!(value >= lo && value <= hi) || (integral && std::trunc(value) != value)) {
+            error = std::string(name) + (integral ? " must be an integer in [" : " must be a number in [") +
+                    std::to_string(lo) + ", " + std::to_string(hi) + "]";
             return false;
         }
-        value = parsed;
         return true;
     };
     auto flag = [&](const char* name, bool& value) {
         double v = value ? 1.0 : 0.0;
-        if (!number(name, v, 0.0, 1.0)) return false;
+        if (!number(name, v, 0.0, 1.0, true)) return false;
         value = v != 0.0;
         return true;
     };
     auto count = [&](const char* name, std::uint32_t& value, double hi) {
         double v = value;
-        if (!number(name, v, 0.0, hi)) return false;
+        if (!number(name, v, 0.0, hi, true)) return false;
         value = static_cast<std::uint32_t>(v);
         return true;
     };
@@ -384,12 +388,17 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         CpuExpertWorkers& w;
         explicit Resume(CpuExpertWorkers& workers) : w(workers) { if (w.running()) w.resume(); }
         ~Resume() { if (w.running()) w.pause(); }
-    } resume(s.workers);
+    };
     while (!tokens.empty()) {
         const auto n = std::min(tokens.size(), static_cast<std::size_t>(s.options.chunk));
         const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
         std::string error;
-        if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+        if (n == 1 && s.workers.running()) {
+            Resume resume(s.workers);
+            if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+                return failure(std::move(error));
+            }
+        } else if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
             return failure(std::move(error));
         }
         const auto residency_start = std::chrono::steady_clock::now();
@@ -428,7 +437,8 @@ void Inkling2Runtime::clear_timings() noexcept {
 }
 std::span<const std::int32_t> Inkling2Runtime::last_routes(int& tokens) const noexcept {
     tokens = 0;
-    return state_ ? state_->device.last_routes(tokens) : std::span<const std::int32_t>{};
+    return state_ && state_->options.record_routes && !state_->failed
+               ? state_->device.last_routes(tokens) : std::span<const std::int32_t>{};
 }
 
 }  // namespace strata::inkling2

@@ -13,7 +13,7 @@ namespace strata::inkling2 {
 struct RuntimeOptions {
     int device{0};
     std::uint32_t context{2048};
-    std::uint32_t chunk{32};
+    std::uint32_t chunk{1024};  // prefill tokens per forward (grouped experts amortize over the chunk)
     bool profile{};
     // Keep the routed expert ids of the last forward chunk (last_routes()).
     bool record_routes{};

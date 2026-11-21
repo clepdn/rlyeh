@@ -2,6 +2,7 @@
 
 #include "inkling2_cpu_experts.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <pthread.h>
 #include <sched.h>
@@ -105,19 +106,24 @@ void CpuExpertWorkers::barrier() {
 void CpuExpertWorkers::loop(int index) {
     std::uint32_t mine = done_.load();
     while (true) {
-        {
-            std::unique_lock lock(mutex_);
-            wake_.wait(lock, [&] { return active_.load() || stop_.load(); });
-            if (stop_) return;
-        }
-        while (active_.load(std::memory_order_relaxed)) {
-            const auto request = load_acquire(box_->request);
-            if (request == mine || request == done_.load(std::memory_order_acquire)) {
-                INKLING2_PAUSE();
-                continue;
-            }
+        const auto request = load_acquire(box_->request);
+        if (request != mine && request != done_.load(std::memory_order_acquire)) {
+            // Finish a published request even if pause/stop was called after
+            // a GPU timeout. Otherwise other workers could stick at a barrier.
             mine = request;
             serve(index, request);
+        } else if (active_.load(std::memory_order_relaxed)) {
+            INKLING2_PAUSE();
+        } else {
+            std::unique_lock lock(mutex_);
+            wake_.wait(lock, [&] {
+                const auto next = load_acquire(box_->request);
+                return active_.load() || stop_.load() || (next != mine && next != done_.load());
+            });
+            if (stop_) {
+                const auto next = load_acquire(box_->request);
+                if (next == mine || next == done_.load()) return;
+            }
         }
     }
 }
@@ -149,11 +155,11 @@ void CpuExpertWorkers::serve(int index, std::uint32_t request) {
     barrier();
     if (index == 0) {
         done_.store(request, std::memory_order_release);
-        std::atomic_ref<std::uint32_t>(box_->reply).store(request, std::memory_order_release);
         requests_.fetch_add(1, std::memory_order_relaxed);
         routes_.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
         busy_ns_.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+        std::atomic_ref<std::uint32_t>(box_->reply).store(request, std::memory_order_release);
     }
 }
 
