@@ -42,7 +42,7 @@ constexpr bool is_full(int visit) { return (visit + 1) % 6 == 0; }
 #include "../../../kernels/cuda/detail/inkling2_attn_prepare.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_projection.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_score.inc.cuh"
-#include "../../../kernels/cuda/detail/inkling2_attn_prefill.inc.cuh"
+#include "../../../kernels/cuda/detail/inkling2_attn_prefill_mma.inc.cuh"
 
 static_assert(kMaxSplits == kThreads);
 
@@ -276,10 +276,12 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, position, full);
         if (!ok(cudaGetLastError(), "prepare Q/relative bias", error)) return false;
         const auto shape = split_shape(position, tokens, full);
-        if (full && tokens >= kPrefillQueries) {
-            full_prefill_splits<<<dim3(shape.splits, ceil_div(tokens, kPrefillQueries), kKvHeads),
-                                  kThreads * kPrefillQueries, 0, stream>>>(
-                q, bias, keys, values, partials, position, tokens, shape.splits, shape.keys_per_split);
+        // Multi-token chunks use tensor cores (split-FP16, FP32 accumulate);
+        // one-token forwards and short sliding chunks with several splits
+        // use the FP32 CUDA-core kernel.
+        if (tokens >= kMinMmaTokens && (full || shape.splits == 1)) {
+            prefill_mma<<<dim3(full ? shape.splits : 1, ceil_div(tokens, kMmaTokens), kKvHeads), kMmaThreads, 0, stream>>>(
+                q, bias, keys, values, partials, position, tokens, slots, shape.splits, shape.keys_per_split, full);
         } else {
             attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
                 q, bias, keys, values, partials, position, slots, shape.splits, shape.keys_per_split, full);

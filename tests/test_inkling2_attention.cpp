@@ -432,7 +432,10 @@ void check_wrap_and_split() {
                     const auto got = download(trace.value_mix + t * q_width, q_width, stream.handle);
                     const auto reference = score_cpu(q.data(), b.data(), keys, values, full, pos + t);
                     const auto diff = measure(got, reference);
-                    REQUIRE(diff.nrms < 2.0e-5 && diff.max_abs < 4.0e-6);
+                    if (!(diff.nrms < 2.0e-5 && diff.max_abs < 4.0e-6)) {
+                        throw std::runtime_error("visit " + std::to_string(visit) + " position " + std::to_string(pos + t) +
+                                                 ": nrms " + std::to_string(diff.nrms) + " max abs " + std::to_string(diff.max_abs));
+                    }
                 }
             }
             pos += n;
