@@ -34,6 +34,7 @@ enum class PlacementModel : std::uint8_t {
     Inkling,
     Qwen4Exp,
     Flint,
+    Inkling2,
 };
 
 enum class PlacementTier : std::uint8_t {

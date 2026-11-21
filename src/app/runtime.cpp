@@ -171,6 +171,10 @@ ValidationResult RuntimeSession::initialize(
     return result;
 }
 
+const ModelTokenizer* RuntimeSession::transport_tokenizer() const noexcept {
+    return impl_->executor ? impl_->executor->transport_tokenizer() : nullptr;
+}
+
 GenerationResult RuntimeSession::generate_stream(
     std::string_view prompt, std::uint32_t maximum_new_tokens,
     const TokenStreamCallback& on_token) {

@@ -136,19 +136,24 @@ ModelCatalogEntry build_entry(
         errors.push_back("catalog section [" + id + "]: model is required");
     } else {
         entry.model_directory = resolve_path(catalog_directory, *model).string();
-        std::error_code code;
-        if (!std::filesystem::is_directory(entry.model_directory, code)) {
-            errors.push_back("catalog section [" + id + "]: model directory does not exist: " +
-                             entry.model_directory);
-        }
     }
     if (!model_type.has_value() || model_type->empty()) {
         errors.push_back("catalog section [" + id + "]: model-type is required");
     } else {
         entry.model_type = *model_type;
-        if (find_model_by_cli_name(entry.model_type) == nullptr) {
-            errors.push_back("catalog section [" + id + "]: unknown model-type '" +
-                             entry.model_type + "'");
+    }
+    const auto* registration = find_model_by_cli_name(entry.model_type);
+    if (!entry.model_type.empty() && registration == nullptr) {
+        errors.push_back("catalog section [" + id + "]: unknown model-type '" + entry.model_type + "'");
+    }
+    if (!entry.model_directory.empty()) {
+        std::error_code code;
+        const bool gguf = registration != nullptr && registration->model_path_is_gguf;
+        const bool exists = gguf ? std::filesystem::is_regular_file(entry.model_directory, code)
+                                 : std::filesystem::is_directory(entry.model_directory, code);
+        if (!exists) {
+            errors.push_back("catalog section [" + id + "]: model " + (gguf ? "file" : "directory") +
+                             " does not exist: " + entry.model_directory);
         }
     }
 
@@ -260,7 +265,6 @@ ModelCatalogEntry build_entry(
         }
     }
 
-    const auto* registration = find_model_by_cli_name(entry.model_type);
     const bool deepseek_controls = get(options, "block-kv-cache").has_value() ||
         get(options, "device-resident-runtime").has_value() ||
         get(options, "decode-topology").has_value() ||

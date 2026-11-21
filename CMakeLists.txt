@@ -205,6 +205,7 @@ add_library(strata_models STATIC
     src/models/inkling/inkling_runtime.cpp
     src/models/inkling2/inkling2_checkpoint.cpp
     src/models/inkling2/inkling2_runtime.cpp
+    src/models/inkling2/inkling2_executor.cpp
     src/models/inkling2/inkling2_tokenizer.cpp
     src/models/inkling2/inkling2_chat.cpp
     src/models/deepseek/deepseek_manifest.cpp
