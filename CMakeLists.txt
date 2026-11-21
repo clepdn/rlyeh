@@ -309,6 +309,7 @@ endif()
 if(STRATA_HAS_INKLING2_CUDA)
     set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device.cu)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
+    set(STRATA_INKLING2_MOE_GROUPED_SOURCE src/models/inkling2/inkling2_moe_grouped.cu)
     set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention.cu)
 else()
     set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device_stub.cpp)
@@ -318,6 +319,7 @@ endif()
 add_library(strata_inkling2_device STATIC
     ${STRATA_INKLING2_RUNTIME_SOURCE}
     ${STRATA_INKLING2_MOE_SOURCE}
+    ${STRATA_INKLING2_MOE_GROUPED_SOURCE}
     ${STRATA_INKLING2_ATTENTION_SOURCE}
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -569,6 +571,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_checkpoint.cpp
         tests/test_inkling2_moe.cpp
         tests/test_inkling2_cpu_experts.cpp
+        tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling_runtime.cpp

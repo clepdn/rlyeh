@@ -96,4 +96,24 @@ struct MoeTrace {
                                const MoeWorkspace& workspace, const MoeTrace& trace,
                                void* stream, std::string& error);
 
+struct MoeGroup {
+    MoeExpert expert;
+    int begin;  // first entry in route_list
+    int count;
+};
+
+// Project only the listed routes into workspace.situ and workspace.down. Each
+// expert may appear in at most one group per call. Device groups describe
+// disjoint, nonempty ranges of route_list, and each listed flat route index
+// (token * kMoeTop + rank) must be unique and in bounds. max_count is the
+// largest group count, or 0 for an empty call. Groups with either matrix
+// pointer null are skipped; the other records follow the alignment/lifetime
+// requirements of moe_project.
+// Unlisted routes are left untouched. No allocation or synchronization.
+[[nodiscard]] bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups,
+                                       int group_count, int max_count, const int* route_list,
+                                       const float* x, int tokens, float beta, float linear_beta,
+                                       const MoeWorkspace& workspace, void* stream,
+                                       std::string& error);
+
 }  // namespace strata::inkling2
