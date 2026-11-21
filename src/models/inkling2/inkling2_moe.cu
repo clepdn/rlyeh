@@ -1,6 +1,7 @@
 #include "strata/models/inkling2/inkling2_moe.hpp"
 
 #include "../../../kernels/cuda/detail/ggml_quant_row.cuh"
+#include "inkling2_situ.hpp"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>

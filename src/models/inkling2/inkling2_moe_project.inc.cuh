@@ -98,10 +98,9 @@ __device__ MoeExpert expert_at(MoeExpertAccess access, const int* ids, int route
     return result;
 }
 
+// Portable (host-reproducible) SiTU: CPU expert workers produce the same bits.
 __device__ float situ(float gate, float up, float beta, float linear_beta) {
-    const float gate_cap = beta * tanhf(gate / beta);
-    const float up_cap = linear_beta * tanhf(up / linear_beta);
-    return (gate_cap * sigmoid(gate)) * up_cap;
+    return portable::situ(gate, up, beta, linear_beta);
 }
 
 template <bool Nvfp4>
