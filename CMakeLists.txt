@@ -132,7 +132,6 @@ add_library(strata_models STATIC
     src/models/flint/flint_executor.cpp
     src/models/flint/flint_runtime.cpp
     src/models/flint/flint_checkpoint.cpp
-    src/models/inkling2/inkling2_checkpoint.cpp
     src/models/flint/flint_routing.cpp
     src/models/flint/flint_speculation.cpp
     src/models/flint/flint_cpu_experts.cpp
@@ -162,6 +161,7 @@ add_library(strata_models STATIC
     src/models/inkling/inkling_checkpoint.cpp
     src/models/inkling/inkling_device.cpp
     src/models/inkling/inkling_runtime.cpp
+    src/models/inkling2/inkling2_checkpoint.cpp
     src/models/deepseek/deepseek_manifest.cpp
     src/models/deepseek/deepseek_kv_cache.cpp
     src/models/deepseek/deepseek_attention_kv.cpp
@@ -481,7 +481,7 @@ if(BUILD_TESTING)
         tests/test_laguna_checkpoint.cpp
         tests/test_inkling_ops.cpp
         tests/test_inkling_checkpoint.cpp
-    tests/test_inkling2_checkpoint.cpp
+        tests/test_inkling2_checkpoint.cpp
         tests/test_inkling_runtime.cpp
         tests/test_qwen4exp.cpp
         tests/test_flint_device.cpp

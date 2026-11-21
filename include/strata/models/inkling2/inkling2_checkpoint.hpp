@@ -1,80 +1,123 @@
 #pragma once
 
-// Inkling-2-Mini GGUF checkpoint contract.
-//
-// open_inkling2_checkpoint parses the "inkling2.*" metadata keys, checks
-// every tensor of the file against the pinned inventory (name, GGML type
-// id, shape), and returns the parsed configuration plus one view per
-// tensor (absolute file offset, bytes). It never maps tensor payloads.
-
 #include "strata/platform/gguf.hpp"
 #include "strata/platform/result.hpp"
 
-#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::inkling2 {
 
-// One expected tensor: exact GGUF name, GGML type id, ggml-ordered shape.
+// An expected tensor and a validated file slice, both in ggml dimension order
+// (shape[0] is the innermost dimension). Types are GGML storage type IDs.
 struct Inkling2TensorSpec {
     std::string name;
     std::uint32_t ggml_type{};
     std::vector<std::uint64_t> shape;
 };
 
-// Architecture facts, parsed verbatim from the "inkling2.*" GGUF keys.
-struct Inkling2Config {
-    std::uint32_t block_count{};         // 24 physical blocks (blk.0 .. blk.23)
-    std::uint32_t logical_block_count{}; // inkling2.block_count (48)
-    std::uint32_t context_length{};      // 1048576
-    std::uint32_t embedding_length{};    // 2304
-    std::uint32_t feed_forward_length{}; // 1152
-    std::uint32_t expert_count{};        // 128
-    std::uint32_t expert_used_count{};   // 8
-    std::uint32_t head_count{};          // 24
-    std::uint32_t head_count_kv{};       // 8
-    std::uint32_t key_length{};          // 128
-    std::uint32_t value_length{};        // 128
-    std::uint32_t num_loops{};           // 3
-    std::uint32_t loop_core_start{};     // 6
-    std::uint32_t loop_core_end{};       // 18 (exclusive)
-    std::uint32_t shortconv_l_cache{};   // 4
-    double rms_norm_eps{};               // 1e-6
-    double situ_beta{};                  // 4.0
-    double situ_linear_beta{};           // 25.0
-    double attn_res_block_size{};        // 6
-    double final_logit_softcapping{};    // 30.0
-    double attention_relative_length{};  // 16
-    double attention_relative_extent{};  // 1024
-    double attention_relative_clip{};    // 8.0
-    double attention_log_scale_floor{};  // 8192
-    double attention_log_scale_alpha{};  // 0.1
-    // Per logical block: true when attention is sliding-window.
-    std::vector<bool> sliding_window_pattern;
+struct Inkling2TensorView {
+    std::string name;
+    std::uint32_t ggml_type{};
+    std::vector<std::uint64_t> shape;
+    std::uint64_t absolute_offset{}; // relative to the beginning of a whole-file mmap
+    std::uint64_t bytes{};           // payload length, excluding any alignment padding
 };
 
-// Everything a later slice needs from one opened checkpoint: the parsed
-// configuration plus every tensor as observed (name, type, offset, bytes).
+enum class Inkling2ExpertQuant {
+    Nvfp4,    // both expert tensors are NVFP4, each with per-expert F32 scales
+    Q5K_Q8_0, // Q5_K gate/up, Q8_0 down, no separate scales
+};
+
+struct Inkling2Config {
+    std::uint32_t block_count{};         // physical blocks with stored weights
+    std::uint32_t logical_block_count{}; // inkling2.block_count, including loop repetitions
+    std::uint32_t context_length{};
+    std::uint32_t embedding_length{};
+    std::uint32_t feed_forward_length{};
+    std::uint32_t expert_feed_forward_length{};
+    std::uint32_t expert_count{};
+    std::uint32_t expert_used_count{};
+    std::uint32_t vocab_size{};          // padded embedding/output dimension
+    std::uint32_t vocab_size_unpadded{};
+    std::uint32_t key_length{};
+    std::uint32_t value_length{};
+    std::uint32_t key_length_swa{};
+    std::uint32_t value_length_swa{};
+    std::uint32_t rope_dimension_count{};
+    std::uint32_t sliding_window{};
+    std::uint32_t num_loops{};
+    std::uint32_t loop_core_start{};     // inclusive physical block index
+    std::uint32_t loop_core_end{};       // exclusive physical block index
+    std::uint32_t loop_gate_rank{};
+    std::uint32_t shortconv_l_cache{};
+    std::uint32_t attn_res_block_size{};
+    std::uint32_t attention_relative_length{};
+    std::uint32_t attention_relative_extent{};
+    std::uint32_t attention_log_scale_floor{};
+    double rms_norm_eps{};
+    double situ_beta{};
+    double situ_linear_beta{};
+    double expert_weights_scale{};
+    double final_logit_softcapping{};
+    double attention_qk_clip{};
+    double attention_relative_clip{};
+    double attention_log_scale_alpha{};
+
+    // Indexed by LOGICAL pass, exactly as stored (48 entries in the Mini).
+    std::vector<std::uint32_t> head_count;
+    std::vector<std::uint32_t> head_count_kv;
+    std::vector<bool> sliding_window_pattern;
+    // The supported Mini checkpoint's storage profile, indexed by PHYSICAL block.
+    std::vector<Inkling2ExpertQuant> expert_quant;
+
+    [[nodiscard]] std::optional<std::uint32_t> physical_block(
+        std::uint32_t logical_pass) const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> first_logical_pass(
+        std::uint32_t physical_block) const noexcept;
+};
+
+// Owning raw metadata; no parsing of merge pairs, pretokenizer rules, or templates.
+struct Inkling2TokenizerData {
+    std::string model;
+    std::string pre;
+    std::vector<std::string> tokens;
+    std::vector<std::int32_t> token_type;
+    std::vector<std::string> merges;
+    std::optional<std::uint32_t> bos_token_id;
+    std::uint32_t eos_token_id{};
+    std::uint32_t eot_token_id{};
+    std::uint32_t padding_token_id{};
+    bool add_bos_token{};
+    bool add_eos_token{};
+    bool clean_spaces{};
+    std::string chat_template;
+};
+
 struct Inkling2Checkpoint {
     Inkling2Config config;
-    std::vector<Inkling2TensorView> tensors;
+    Inkling2TokenizerData tokenizer;
+    std::uint64_t data_offset{};
+    std::uint64_t file_size{};
+    std::vector<Inkling2TensorView> tensors; // sorted by name for lookup
 
-    // View lookup by exact GGUF name; nullptr when absent.
-    [[nodiscard]] const Inkling2TensorView* find(
-        std::string_view name) const noexcept;
+    // Does not access the file; nullptr when the exact GGUF name is absent.
+    [[nodiscard]] const Inkling2TensorView* find(std::string_view name) const noexcept;
 };
 
-// The tensor inventory the architecture defines for `config`, in file order
-// (top-level tensors first, then every physical block in order).
-[[nodiscard]] std::vector<Inkling2TensorSpec> expected_tensors(
-    const Inkling2Config& config);
+[[nodiscard]] ParseResult<Inkling2Config> parse_inkling2_config(const GgufMetadata& metadata);
 
-// Parses and validates an Inkling-2-Mini GGUF file: architecture string,
-// every "inkling2.*" key, and every tensor against the pinned shapes above.
-// Never maps tensor payloads; safe on a 16 GB checkpoint.
-[[nodiscard]] ParseResult<Inkling2Checkpoint> open_inkling2_checkpoint(
-    const std::string& path);
+// Inventory for a valid parsed config. Includes physical blocks only.
+[[nodiscard]] std::vector<Inkling2TensorSpec> expected_tensors(const Inkling2Config& config);
+
+// Validates architecture metadata and tensor descriptors; no tensor payload I/O.
+[[nodiscard]] ValidationResult validate_inkling2_checkpoint(const GgufMetadata& metadata);
+
+// Validates the checkpoint, also extracting raw tokenizer metadata. Does not
+// mmap or decode weights; offsets in the returned views can address a caller's mmap.
+[[nodiscard]] ParseResult<Inkling2Checkpoint> open_inkling2_checkpoint(const std::string& path);
 
 }  // namespace strata::inkling2

@@ -103,10 +103,10 @@ struct GgufMetadata {
 [[nodiscard]] ParseResult<GgufMetadata> load_gguf_metadata(
     const std::string& path, std::uint64_t maximum_header_bytes = 64ULL << 20U);
 
-// Payload bytes for one tensor of the supported types:
-//   0 (F32), 1 (F16), 30 (BF16) and 40 (NVFP4, 64 values in 36 bytes).
-// Returns nullopt for an unsupported type, an empty shape, an NVFP4 shape
-// that is not a multiple of 64 values, or an overflowing element count.
+// Payload bytes for a tensor (scalar or block-encoded GGML storage types).
+// Returns nullopt for an unsupported type, an empty or overflowing shape, or
+// a total element count that is not a multiple of the storage block size.
+// Sizing a storage type does not imply that any runtime can decode it.
 [[nodiscard]] std::optional<std::uint64_t> gguf_tensor_bytes(
     std::uint32_t type, std::span<const std::uint64_t> shape) noexcept;
 
