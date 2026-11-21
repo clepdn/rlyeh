@@ -1,13 +1,19 @@
 #include "test.hpp"
 
+#include "strata/app/openai_protocol.hpp"
 #include "strata/models/inkling2/inkling2_chat.hpp"
 #include "strata/models/inkling2/inkling2_tokenizer.hpp"
 #include "strata/platform/gguf.hpp"
+#include "strata/platform/json_value.hpp"
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,89 +21,195 @@
 
 namespace {
 
-void put_u32(std::string& out, const std::uint32_t value) {
-    for (int shift = 0; shift < 32; shift += 8) {
-        out.push_back(static_cast<char>((value >> shift) & 0xFFU));
-    }
-}
-
-void put_u64(std::string& out, const std::uint64_t value) {
-    for (int shift = 0; shift < 64; shift += 8) {
-        out.push_back(static_cast<char>((value >> shift) & 0xFFU));
-    }
-}
-
-void put_string(std::string& out, const std::string_view value) {
-    put_u64(out, value.size());
-    out.append(value);
-}
-
-[[nodiscard]] strata::ParseResult<strata::GgufMetadata> parse_gguf(
-    const std::string& buffer) {
-    return strata::parse_gguf_metadata(
-        std::span<const std::byte>(
-            reinterpret_cast<const std::byte*>(buffer.data()), buffer.size()),
-        buffer.size());
-}
-
 [[nodiscard]] std::string environment(const char* name) {
     const char* value = std::getenv(name);
     return value == nullptr ? std::string{} : std::string{value};
 }
 
-void require_encode(const strata::Inkling2Tokenizer& tokenizer,
-                    const std::string_view text, const bool parse_special,
-                    const std::vector<std::uint32_t>& expected) {
-    const auto encoded = tokenizer.encode(text, parse_special);
-    if (!encoded.ok() || encoded.value != expected) {
-        std::string actual;
-        for (const auto id : encoded.value) {
-            actual += std::to_string(id) + " ";
-        }
-        const std::string message =
-            encoded.ok() ? "got [" + actual + "]" : encoded.errors.front();
-        throw std::runtime_error("tokenizer mismatch: " + message);
-    }
+[[nodiscard]] std::string read_fixture(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) throw std::runtime_error("cannot open fixture " + path.string());
+    return std::string(std::istreambuf_iterator<char>{stream}, {});
 }
 
-// A small gpt2-shaped GGUF: printable byte pieces, one control token, one
-// merge pair. Enough to reach the contract pins and fail them; the passing
-// loader path is covered against the real checkpoint below.
-[[nodiscard]] std::string tiny_inkling2_gguf(const std::string& pre) {
-    std::vector<std::string> tokens;
-    std::vector<std::int32_t> types;
-    for (std::uint32_t byte = 33; byte <= 126; ++byte) {
-        tokens.push_back(std::string(1, static_cast<char>(byte)));
-        types.push_back(1);
+[[nodiscard]] strata::JsonValue fixture_json(const std::filesystem::path& path) {
+    const auto text = read_fixture(path);
+    strata::JsonValue json;
+    std::string error;
+    if (!strata::parse_json(text, json, error)) {
+        throw std::runtime_error(path.string() + ": " + error);
     }
-    tokens.emplace_back("<|control|>");
-    types.push_back(3);
+    return json;
+}
 
-    std::string out = "GGUF";
-    put_u32(out, 3U);       // meta version
-    put_u64(out, 1U);       // tensor count
-    put_u64(out, 5U);       // key/value count
-    put_string(out, "tokenizer.ggml.model");
-    put_u32(out, 8U);       // String
-    put_string(out, "gpt2");
-    put_string(out, "tokenizer.ggml.pre");
-    put_u32(out, 8U);
-    put_string(out, pre);
-    put_string(out, "tokenizer.ggml.merges");
-    return out;
+void require_encode(const strata::Inkling2Tokenizer& tokenizer,
+                    const std::string_view text, const bool parse_special,
+                    const strata::JsonValue& ids) {
+    REQUIRE(ids.kind == strata::JsonValue::Kind::Array);
+    std::vector<std::uint32_t> expected;
+    for (const auto& entry : ids.items) {
+        REQUIRE(entry.kind == strata::JsonValue::Kind::Number);
+        const auto& number = entry.text;
+        std::uint32_t id{};
+        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), id);
+        REQUIRE(parsed.ec == std::errc{} && parsed.ptr == number.data() + number.size());
+        expected.push_back(id);
+    }
+    const auto encoded = tokenizer.encode(text, parse_special);
+    if (!encoded.ok() || encoded.value != expected) {
+        std::string actual_ids;
+        for (const auto id : encoded.value) actual_ids += std::to_string(id) + " ";
+        const std::string message =
+            encoded.ok() ? "got [" + actual_ids + "]" : encoded.errors.front();
+        throw std::runtime_error("tokenizer mismatch on '" + std::string(text) +
+                                 "', parse_special=" + std::to_string(parse_special) +
+                                 ", expected " + strata::dump_json(ids) + ": " + message);
+    }
+    const auto decoded = tokenizer.decode(encoded.value);
+    REQUIRE(decoded.ok());
+    REQUIRE(decoded.value == text);
+}
+
+[[nodiscard]] strata::Inkling2Tokenizer load_checkpoint() {
+    const auto override = environment("STRATA_INKLING2_GGUF");
+    const auto home = environment("HOME");
+    const auto path = override.empty()
+        ? std::filesystem::path(home) / "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf"
+        : std::filesystem::path(override);
+    if (override.empty() && (home.empty() || !std::filesystem::is_regular_file(path))) {
+        SKIP("set STRATA_INKLING2_GGUF to the Inkling 2 Mini GGUF");
+    }
+    const auto metadata = strata::load_gguf_metadata(path.string());
+    if (!metadata.ok()) throw std::runtime_error(metadata.errors.front());
+    auto tokenizer = strata::Inkling2Tokenizer::load_from_gguf(metadata.value);
+    if (!tokenizer.ok()) throw std::runtime_error(tokenizer.errors.front());
+    return std::move(tokenizer.value);
 }
 
 }  // namespace
 
-TEST_CASE("the inkling2 GGUF contract rejects foreign pre-tokenizers and shapes") {
-    const auto wrong_pre = tiny_inkling2_gguf("flint");
-    const auto metadata = parse_gguf(wrong_pre);
-    REQUIRE(metadata.ok());
-    const auto loaded = strata::Inkling2Tokenizer::load_from_gguf(metadata.value);
-    REQUIRE(!loaded.ok());
-    REQUIRE(loaded.errors.size() == 1);
-    REQUIRE(loaded.errors.front().find("pre-tokenizer is not inkling2") !=
-            std::string::npos);
+TEST_CASE("the Inkling2 GGUF contract rejects foreign pre-tokenizers and shapes") {
+    const auto str = [](std::string_view value) {
+        strata::GgufValue result;
+        result.type = strata::GgufValueType::String;
+        result.string_value = value;
+        return result;
+    };
+    strata::GgufMetadata metadata;
+    metadata.values.emplace_back("tokenizer.ggml.model", str("gpt2"));
+    metadata.values.emplace_back("tokenizer.ggml.pre", str("flint"));
+    auto tokenizer = strata::Inkling2Tokenizer::load_from_gguf(metadata);
+    REQUIRE(!tokenizer.ok());
+    REQUIRE(tokenizer.errors.front().find("pre-tokenizer is not inkling2") != std::string::npos);
+
+    metadata.values.back().second = str("inkling2");
+    strata::GgufValue empty;
+    empty.type = strata::GgufValueType::Array;
+    for (const auto* key : {"tokens", "token_type", "merges"}) {
+        metadata.values.emplace_back(std::string("tokenizer.ggml.") + key, empty);
+    }
+    tokenizer = strata::Inkling2Tokenizer::load_from_gguf(metadata);
+    REQUIRE(!tokenizer.ok());
+    REQUIRE(tokenizer.errors.front().find("does not match the pinned") != std::string::npos);
+}
+
+TEST_CASE("Inkling2 checkpoint tokenizer matches llama-tokenize for every bundled fixture") {
+    const auto tokenizer = load_checkpoint();
+    REQUIRE(tokenizer.vocabulary_size() == 200058);
+    REQUIRE(tokenizer.eos_token_id() == 200006);
+    REQUIRE(tokenizer.eot_token_id() == 200006);
+    REQUIRE(tokenizer.padding_token_id() == 199999);
+    REQUIRE(tokenizer.token_id("<|content_model_end_sampling|>") == 200006);
+    REQUIRE(!tokenizer.decode_token(200058).ok());
+
+    const auto json = fixture_json(std::filesystem::path(STRATA_SOURCE_DIR) /
+                                  "tests/fixtures/inkling2/tokenizer-fixtures.json");
+    const auto* cases = json.find("cases");
+    REQUIRE(cases != nullptr && cases->kind == strata::JsonValue::Kind::Array);
+    REQUIRE(!cases->items.empty());
+    for (const auto& entry : cases->items) {
+        const auto* text = entry.find("text");
+        const auto* ids = entry.find("ids");
+        const auto* special = entry.find("ids_special");
+        REQUIRE(text != nullptr && text->kind == strata::JsonValue::Kind::String);
+        REQUIRE(ids != nullptr && special != nullptr);
+        require_encode(tokenizer, text->text, false, *ids);
+        require_encode(tokenizer, text->text, true, *special);
+    }
+}
+
+TEST_CASE("Inkling2 checkpoint tokenizer matches all S0 llama-tokenize fixtures") {
+    const auto override = environment("STRATA_INKLING2_TOKENIZER_FIXTURES");
+    const auto home = environment("HOME");
+    const auto path = override.empty()
+        ? std::filesystem::path(home) / "code/rlyeh-ref/tokenizer/fixtures.jsonl"
+        : std::filesystem::path(override);
+    if (override.empty() && (home.empty() || !std::filesystem::is_regular_file(path))) {
+        SKIP("set STRATA_INKLING2_TOKENIZER_FIXTURES to S0's tokenizer/fixtures.jsonl");
+    }
+    std::ifstream stream(path);
+    REQUIRE(stream.is_open());
+    const auto tokenizer = load_checkpoint();
+    std::size_t count = 0;
+    std::string line;
+    while (std::getline(stream, line)) {
+        strata::JsonValue entry;
+        std::string error;
+        REQUIRE(strata::parse_json(line, entry, error));
+        const auto* text = entry.find("text");
+        const auto* ids = entry.find("ids");
+        const auto* special = entry.find("parse_special");
+        REQUIRE(text != nullptr && text->kind == strata::JsonValue::Kind::String);
+        REQUIRE(ids != nullptr);
+        REQUIRE(special != nullptr && special->kind == strata::JsonValue::Kind::Bool);
+        require_encode(tokenizer, text->text, special->boolean, *ids);
+        ++count;
+    }
+    REQUIRE(stream.eof());
+    REQUIRE(count > 0);
+}
+
+TEST_CASE("Inkling2 renders all S0 chat fixtures and matches their token IDs") {
+    const auto override = environment("STRATA_INKLING2_CHAT_FIXTURES");
+    const auto home = environment("HOME");
+    const auto root = override.empty()
+        ? std::filesystem::path(home) / "code/rlyeh-ref/chat"
+        : std::filesystem::path(override);
+    if (override.empty() && (home.empty() || !std::filesystem::is_directory(root))) {
+        SKIP("set STRATA_INKLING2_CHAT_FIXTURES to S0's chat fixture directory");
+    }
+    const auto tokenizer = load_checkpoint();
+    for (const auto* name : {"system-user", "multi-turn", "effort-minimal"}) {
+        const auto folder = root / name;
+        auto request_json = fixture_json(folder / "request.json");
+        REQUIRE(request_json.kind == strata::JsonValue::Kind::Object);
+        if (request_json.find("model") == nullptr) {
+            // The llama.cpp server has one model and accepts an omitted name.
+            strata::JsonValue model;
+            model.kind = strata::JsonValue::Kind::String;
+            model.text = "inkling2";
+            request_json.members.emplace_back("model", std::move(model));
+        }
+        strata::OpenAiChatRequest request;
+        std::string error;
+        if (!strata::parse_openai_chat_request(strata::dump_json(request_json), request, error)) {
+            throw std::runtime_error(folder.string() + ": " + error);
+        }
+        strata::Inkling2ChatOptions options{.tools = request.generation.tools};
+        if (!request.generation.reasoning_effort.empty()) {
+            const auto named = strata::inkling2_effort_from_name(request.generation.reasoning_effort);
+            REQUIRE(named.ok());
+            options.reasoning_effort = named.value;
+        }
+        const auto rendered = strata::render_inkling2_chat_prompt(request.messages, options);
+        REQUIRE(rendered.ok());
+        const auto expected = read_fixture(folder / "rendered.txt");
+        if (rendered.value != expected) {
+            throw std::runtime_error(std::string(name) + ": rendered a different chat prompt: " +
+                                     rendered.value);
+        }
+        require_encode(tokenizer, rendered.value, true, fixture_json(folder / "ids.json"));
+    }
 }
 
 TEST_CASE("Inkling2 pretokenizer boundaries follow the GPT-4o pattern") {
@@ -122,8 +234,13 @@ TEST_CASE("Inkling2 pretokenizer boundaries follow the GPT-4o pattern") {
     // The punctuation alternative absorbs trailing slashes like line breaks.
     REQUIRE(boundaries("x-y+z") == std::vector<std::string>({"x", "-y", "+z"}));
     // No separate CJK stage: CJK ideographs are uncased letters.
-    REQUIRE(boundaries("日本語test") ==
-            std::vector<std::string>({"日本語", "test"}));
+    REQUIRE(boundaries("日本語test") == std::vector<std::string>({"日本語test"}));
+    // Non-ASCII cased letters count as both upper and lower in llama.cpp.
+    REQUIRE(boundaries("éÀ aÉCé ABCéXYZ") ==
+            std::vector<std::string>({"éÀ", " aÉ", "Cé", " ABCé", "XYZ"}));
+    // U+2EBF0 is the start of CJK Extension I (Unicode 15.1).
+    REQUIRE(boundaries("x\U0002EBF0Y") ==
+            std::vector<std::string>({"x\U0002EBF0", "Y"}));
     // No standalone contraction alternative: a leading apostrophe is the
     // letter alternative's optional non-letter prefix; contractions ride the
     // end of a pre-token instead.
@@ -152,7 +269,11 @@ TEST_CASE("Inkling2 chat rendering inserts tool results after their calls") {
     const auto rendered = strata::render_inkling2_chat_prompt(messages);
     REQUIRE(rendered.ok());
     REQUIRE(rendered.value ==
-            "<|message_user|><|content_text|>weather?<|end_message|>");
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+            "<|message_user|><|content_text|>weather?<|end_message|>"
+            "<|message_model|>weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{}}"
+            "<|end_message|><|content_model_end_sampling|>"
+            "<|message_tool|>weather<|content_text|>12 degrees<|end_message|>");
 }
 
 TEST_CASE("Inkling2 chat rendering assigns tool results their call's name") {
@@ -169,7 +290,11 @@ TEST_CASE("Inkling2 chat rendering assigns tool results their call's name") {
     const auto rendered = strata::render_inkling2_chat_prompt(messages);
     REQUIRE(rendered.ok());
     REQUIRE(rendered.value ==
-            "<|message_user|><|content_text|>q<|end_message|>");
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+            "<|message_user|><|content_text|>q<|end_message|>"
+            "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"k\":2}}"
+            "<|end_message|><|content_model_end_sampling|>"
+            "<|message_tool|>lookup<|content_text|>result text<|end_message|>");
 }
 
 TEST_CASE("Inkling2 chat rendering follows the checkpoint template") {
@@ -232,6 +357,9 @@ TEST_CASE("Inkling2 chat rendering follows the checkpoint template") {
 
     // Unknown names raise through the same path.
     REQUIRE(!strata::inkling2_effort_from_name("ultra").ok());
+    const auto trimmed = strata::inkling2_effort_from_name("   medium\t");
+    REQUIRE(trimmed.ok());
+    REQUIRE(trimmed.value == Inkling2Effort::Medium);
 
     // A system message may open the conversation; the effort block lands
     // before the first non-system message.
@@ -332,7 +460,9 @@ TEST_CASE("Inkling2 chat rendering follows the checkpoint template") {
     // Image parts render the placeholder, for user and tool turns only.
     {
         std::vector<ChatMessage> with_image;
-        with_image.emplace_back(ChatRole::User, "look:");
+        with_image.emplace_back(ChatRole::User, "");
+        with_image.back().parts.push_back(strata::ChatContentPart{
+            strata::ChatContentKind::Text, "look:", ""});
         with_image.back().parts.push_back(strata::ChatContentPart{
             strata::ChatContentKind::Image, "", "image/png"});
         const auto rendered = strata::render_inkling2_chat_prompt(with_image);
