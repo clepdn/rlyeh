@@ -1,0 +1,229 @@
+#include "test.hpp"
+
+#include "strata/models/inkling2/inkling2_runtime.hpp"
+#include "strata/platform/json_value.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using namespace strata::inkling2;
+constexpr std::size_t vocab = 200058;
+constexpr std::size_t hidden = 2304;
+constexpr std::size_t steps = 32;
+
+std::filesystem::path fixture_path(const char* env, std::string_view fallback) {
+    if (const char* value = std::getenv(env); value && *value) {
+        REQUIRE(std::filesystem::exists(value));
+        return value;
+    }
+    if (const char* home = std::getenv("HOME")) {
+        auto path = std::filesystem::path(home) / fallback;
+        if (std::filesystem::exists(path)) return path;
+    }
+    SKIP(std::string("set ") + env + " to run the Inkling 2 CUDA runtime golden check");
+}
+
+const strata::JsonValue& member(const strata::JsonValue& record, std::string_view key) {
+    const auto* field = record.find(key);
+    REQUIRE(field != nullptr);
+    return *field;
+}
+
+std::vector<float> read_f32_npy(const std::filesystem::path& path, std::size_t elements) {
+    static_assert(std::endian::native == std::endian::little);
+    std::ifstream file(path, std::ios::binary);
+    std::array<unsigned char, 10> prefix{};
+    if (!file.read(reinterpret_cast<char*>(prefix.data()), prefix.size())) {
+        throw std::runtime_error("cannot read " + path.string());
+    }
+    REQUIRE(prefix[0] == 0x93 && std::string_view(reinterpret_cast<char*>(prefix.data() + 1), 5) == "NUMPY");
+    REQUIRE(prefix[6] == 1 && prefix[7] == 0);
+    std::string header(prefix[8] + 256 * prefix[9], '\0');
+    REQUIRE(static_cast<bool>(file.read(header.data(), header.size())));
+    REQUIRE(header.find("'<f4'") != std::string::npos);
+    REQUIRE(header.find("'fortran_order': False") != std::string::npos);
+    std::vector<float> result(elements);
+    REQUIRE(static_cast<bool>(file.read(reinterpret_cast<char*>(result.data()), result.size() * sizeof(float))));
+    REQUIRE(file.peek() == std::char_traits<char>::eof());
+    return result;
+}
+
+strata::JsonValue read_manifest(const std::filesystem::path& dir) {
+    std::ifstream file(dir / "manifest.json");
+    REQUIRE(static_cast<bool>(file));
+    const std::string source((std::istreambuf_iterator<char>(file)), {});
+    strata::JsonValue manifest;
+    std::string error;
+    if (!strata::parse_json(source, manifest, error)) throw std::runtime_error(error);
+    return manifest;
+}
+
+std::span<const float> last_row(std::span<const float> data) { return data.last(hidden); }
+
+struct Error {
+    Error(std::span<const float> x, std::span<const float> y) {
+        REQUIRE(x.size() == y.size());
+        double sq = 0.0, ref_sq = 0.0;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            REQUIRE(std::isfinite(x[i]) && std::isfinite(y[i]));
+            const double d = static_cast<double>(x[i]) - y[i];
+            max_abs = std::max(max_abs, std::abs(d));
+            sq += d * d;
+            ref_sq += static_cast<double>(y[i]) * y[i];
+        }
+        relative_l2 = std::sqrt(sq / std::max(ref_sq, 1.0e-30));
+    }
+    double max_abs{};
+    double relative_l2{};
+};
+
+void check(const strata::ValidationResult& result) {
+    if (!result.ok()) throw std::runtime_error(result.errors.front());
+}
+
+std::size_t top1(std::span<const float> x) { return std::max_element(x.begin(), x.end()) - x.begin(); }
+
+struct PromptBounds {
+    const char* name;
+    double prefill_max_abs;
+    double decode_max_abs;
+    int tie_step;
+};
+
+// PR32695 quantizes activations for CPU matmuls; SM75 does not. These are
+// bounds for this GPU path vs that CPU golden on pinned teacher histories,
+// not per-operation tolerances. The most sensitive prefill is short-fact.
+constexpr auto prompts = std::to_array<PromptBounds>({
+    {"one-token", 0.30, 1.45, -1},
+    {"short-fact", 1.40, 2.25, 3},
+    {"code-prefix", 0.30, 3.60, 14},
+});
+
+}  // namespace
+
+TEST_CASE("Inkling 2 runtime requires initialization before token append") {
+    Inkling2Runtime runtime;
+    REQUIRE(runtime.logits().empty());
+    REQUIRE(runtime.position() == 0);
+    REQUIRE(!runtime.reset().ok());
+    const std::uint32_t token = 1;
+    REQUIRE(!runtime.append(std::span(&token, 1)).ok());
+    REQUIRE(!runtime.initialize("missing", {.device = -1}).ok());
+}
+
+TEST_CASE("Inkling 2 CUDA runtime: prefill, teacher-forced decode and residual goldens") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    const auto fixtures = fixture_path("STRATA_INKLING2_ACTIVATIONS", "code/rlyeh-ref/activations");
+    Inkling2Runtime runtime;
+    check(runtime.initialize(model.string(), {.context = 128, .chunk = 32}));
+    for (const auto& bounds : prompts) {
+        const auto dir = fixtures / bounds.name;
+        const auto manifest = read_manifest(dir);
+        std::vector<std::uint32_t> prompt;
+        for (const auto& token : member(manifest, "prompt_ids").items) prompt.push_back(std::stoul(token.text));
+        const auto expected_logits = read_f32_npy(dir / "teacher_forced_logits.npy", steps * vocab);
+        std::vector<std::uint32_t> teacher;
+        std::ifstream file(dir / "greedy.ids");
+        for (std::uint32_t token; file >> token;) teacher.push_back(token);
+        REQUIRE(teacher.size() == steps);
+
+        check(runtime.reset());
+        REQUIRE(runtime.position() == 0);
+        REQUIRE(runtime.logits().empty());
+        int residual_count = 0;
+        check(runtime.append(prompt, [&](ResidualStage stage, int visit, int position, std::span<const float> x) {
+            REQUIRE(position == 0);
+            // Prelude, loop entry/transition, and coda; final norm is dumped
+            // only at the last position by the reference.
+            std::string name;
+            auto y = x;
+            double tolerance = 0.10;
+            if (stage == ResidualStage::OutputNorm) {
+                name = "result_norm";
+                y = last_row(x);
+            } else if (stage == ResidualStage::Attention && visit == 18) {
+                name = "ffn_inp-18";
+                tolerance = 0.04;
+            } else if (stage == ResidualStage::Ffn && (visit == 0 || visit == 30 || visit == 47)) {
+                name = "l_out-" + std::to_string(visit);
+                tolerance = 0.06;
+            } else {
+                return;
+            }
+            const auto& nodes = member(manifest, "nodes").items;
+            const auto found = std::find_if(nodes.begin(), nodes.end(), [&](const auto& node) {
+                return member(node, "name").text == name;
+            });
+            REQUIRE(found != nodes.end());
+            const auto expected = read_f32_npy(dir / member(*found, "file").text, y.size());
+            const Error d(y, expected);
+            std::cout << bounds.name << ' ' << name << " rel-L2=" << d.relative_l2 << '\n';
+            REQUIRE(d.relative_l2 <= tolerance);
+            ++residual_count;
+        }));
+        REQUIRE(residual_count == 5);
+        REQUIRE(runtime.position() == prompt.size());
+        REQUIRE(runtime.logits().size() == vocab);
+        const auto before_error = runtime.logits();
+        const std::uint32_t padding_row = vocab;
+        REQUIRE(!runtime.append(std::span(&padding_row, 1)).ok());
+        REQUIRE(!runtime.append({}).ok());
+        const std::vector<std::uint32_t> overflow(128, prompt.front());
+        REQUIRE(!runtime.append(overflow).ok());
+        REQUIRE(runtime.position() == prompt.size());
+        REQUIRE(runtime.logits().data() == before_error.data());
+
+        double prefill{}, decode{};
+        for (std::size_t step = 0; step < steps; ++step) {
+            if (step != 0) check(runtime.append(std::span(&teacher[step - 1], 1)));
+            const auto got = runtime.logits();
+            const auto expected = std::span(expected_logits).subspan(step * vocab, vocab);
+            const Error d(got, expected);
+            if (step == 0) prefill = d.max_abs;
+            else decode = std::max(decode, d.max_abs);
+            REQUIRE(top1(expected) == teacher[step]);
+            const auto chosen = top1(got);
+            if (chosen != teacher[step]) {
+                const float margin = expected[teacher[step]] - expected[chosen];
+                std::cout << bounds.name << " step " << step << " top-1 " << chosen
+                          << " vs " << teacher[step] << " (CPU margin " << margin << ")\n";
+                REQUIRE(static_cast<int>(step) == bounds.tie_step);
+                REQUIRE(margin < 0.05F);
+            }
+        }
+        REQUIRE(runtime.position() == prompt.size() + steps - 1);
+        std::cout << bounds.name << " logits max |delta| prefill=" << prefill << " decode=" << decode << '\n';
+        REQUIRE(prefill <= bounds.prefill_max_abs);
+        REQUIRE(decode <= bounds.decode_max_abs);
+
+        if (prompt.size() > 1) {
+            // Same sequence after reset, then with the last prompt token fed
+            // through the decode path, crossing a conv/KV update boundary.
+            check(runtime.reset());
+            check(runtime.append(prompt));
+            const std::vector<float> one_append(runtime.logits().begin(), runtime.logits().end());
+            check(runtime.reset());
+            check(runtime.append(std::span(prompt).first(prompt.size() - 1)));
+            check(runtime.append(std::span(prompt).last(1)));
+            REQUIRE(runtime.position() == prompt.size());
+            REQUIRE(Error(runtime.logits(), one_append).relative_l2 < 5.0e-4);
+        }
+    }
+}
