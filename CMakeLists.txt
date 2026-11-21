@@ -147,6 +147,7 @@ add_library(strata_engine STATIC
     src/engine/chat_protocol.cpp
     src/engine/expert_record.cpp
     src/engine/expert_substitution.cpp
+    src/engine/expert_frequency.cpp
     src/engine/expert_tiers.cpp
     src/engine/load_report.cpp
     src/engine/placement.cpp
@@ -538,6 +539,7 @@ if(BUILD_TESTING)
         tests/test_compressed_tensors.cpp
         tests/test_cuda_backend.cpp
         tests/test_deepseek_expert_residency.cpp
+        tests/test_expert_frequency.cpp
         tests/test_expert_tiers.cpp
         tests/test_fp4_decode.cpp
         tests/test_glm52_ops.cpp
