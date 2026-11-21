@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -200,56 +201,152 @@ INKLING2_TARGET float avx_warp_sum(__m512 low, __m512 high) {
     return _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps(c, c, 0x55)));  // offset 1
 }
 
-INKLING2_TARGET void decode_nv(const Byte* block, __m512 (&v)[4], __m128& scales) {
-    // Each dword contains the four weight codes for its chain, with the low
-    // and high nibble chains initially sharing the dword. Expand for 4 groups
-    // x 4 chains. VPERMPS uses only the low four bits of each index.
-    const __m512i q = _mm512_broadcast_i64x4(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 4)));
-    const __m512i chains = _mm512_permutexvar_epi32(
-        _mm512_setr_epi32(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7), q);
-    const __m512i codes = _mm512_mask_srli_epi32(chains, 0xCCCC, chains, 4);
-    const __m512 values = _mm512_loadu_ps(kNvValues);
-    v[0] = _mm512_permutexvar_ps(codes, values);
-    v[1] = _mm512_permutexvar_ps(_mm512_srli_epi32(codes, 8), values);
-    v[2] = _mm512_permutexvar_ps(_mm512_srli_epi32(codes, 16), values);
-    v[3] = _mm512_permutexvar_ps(_mm512_srli_epi32(codes, 24), values);
-    scales = _mm_setr_ps(kNvScales[block[0]], kNvScales[block[1]], kNvScales[block[2]], kNvScales[block[3]]);
-}
+// A SIMD lane is one CUDA sub-block here. Four GGML blocks are enough
+// to fill a ZMM, with consecutive tiles corresponding to alternating halves
+// of the CUDA warp. The packed activations are shared by all output rows.
+constexpr int kNvTile = 16;
+constexpr int kNvTileCols = kNvTile * kNvSubblock;
+constexpr int kNvBlocksPerTile = kNvTileCols / kNvBlock;
+constexpr int kNvTileBytes = kNvBlocksPerTile * kNvBytes;
 
 template <int K, bool Single>
-INKLING2_TARGET void avx_nv_dot(const Byte* weight, const PackedInput<K, Single>& x, int m, float* dots) {
-    struct alignas(64) Warp { __m128 lanes[kWarp / 4]; };
-    Warp acc[PackedInput<K, Single>::capacity]{};
-    for (int b = 0; b < K / kNvBlock; ++b) {
-        __m512 value[4];
-        __m128 scale;
-        decode_nv(weight + b * kNvBytes, value, scale);
-        for (int t = 0; t < m; ++t) {
-            const auto& input = x.v[b * m + t];
-            __m512 p = _mm512_mul_ps(value[0], input[0]);
-            p = _mm512_fmadd_ps(value[1], input[1], p);
-            p = _mm512_fmadd_ps(value[2], input[2], p);
-            p = _mm512_fmadd_ps(value[3], input[3], p);
-            // Within each 128-bit quarter: (p0+p1)+(p2+p3). Keep the
-            // result of each quarter in its original CUDA lane.
-            const __m512 pairs = _mm512_add_ps(p, _mm512_permute_ps(p, 0xB1));
-            const __m512 sums = _mm512_add_ps(pairs, _mm512_permute_ps(pairs, 0x4E));
-            const __m128 sum = _mm512_castps512_ps128(_mm512_maskz_compress_ps(0x1111, sums));
-            auto& a = acc[t].lanes[b % (kWarp / 4)];
-            a = _mm_fmadd_ps(sum, scale, a);
+struct PackedNvInput {
+    static constexpr int capacity = Single ? 1 : kMaxTokens;
+    alignas(64) float v[(K + kNvTileCols - 1) / kNvTileCols * capacity][kNvSubblock][kNvTile];
+
+    INKLING2_TARGET void pack(const float* x, int m) {
+        for (int tile = 0; tile < (K + kNvTileCols - 1) / kNvTileCols; ++tile) {
+            const int lanes = tile < K / kNvTileCols ? kNvTile : (K % kNvTileCols) / kNvSubblock;
+            for (int t = 0; t < m; ++t) {
+                const float* in = x + t * K + tile * kNvTileCols;
+                auto& dst = v[tile * m + t];
+                for (int j = 0; j < kNvSubblock; ++j) {
+                    for (int lane = 0; lane < lanes; ++lane) dst[j][lane] = in[lane * kNvSubblock + j];
+                    for (int lane = lanes; lane < kNvTile; ++lane) dst[j][lane] = 0.0F;
+                }
+            }
         }
     }
+};
+
+INKLING2_TARGET inline __attribute__((always_inline)) __m512 nv_scales(__m128i bits) {
+    // Every UE4M3 scale (including subnormals, after the GGML factor of
+    // one half) is exactly representable in binary16. Assemble its half
+    // encoding and widen to FP32 before the one scale FMA. x == 0x7f is
+    // the only sentinel; as on CUDA, the exponent ignores the top bit.
+    const __m256i bytes = _mm256_cvtepu8_epi16(bits);
+    const __m256i e_m = _mm256_and_si256(bytes, _mm256_set1_epi16(127));
+    const __m256i normal = _mm256_add_epi16(_mm256_slli_epi16(e_m, 7), _mm256_set1_epi16(7 << 10));
+    // Binary16 bits for the eight subnormal UE4M3 values m * 2^-10.
+    const __m256i subnormal = _mm256_permutexvar_epi16(e_m, _mm256_setr_epi16(
+        0, 0x1400, 0x1800, 0x1A00, 0x1C00, 0x1D00, 0x1E00, 0x1F00,
+        0, 0x1400, 0x1800, 0x1A00, 0x1C00, 0x1D00, 0x1E00, 0x1F00));
+    const auto small = _mm256_cmplt_epu16_mask(e_m, _mm256_set1_epi16(8));
+    const auto valid = _mm256_cmpneq_epi16_mask(bytes, _mm256_set1_epi16(127));
+    return _mm512_cvtph_ps(_mm256_maskz_mov_epi16(valid, _mm256_mask_mov_epi16(normal, small, subnormal)));
+}
+
+template <int Start, int Shift>
+INKLING2_TARGET inline __attribute__((always_inline)) void nv_decode_chain(__m512i q, __m512 values,
+                                                                            __m512 (&v)[16]) {
+    // VPERMPS only uses the low four bits of each index.
+    v[Start] = _mm512_permutexvar_ps(_mm512_srli_epi32(q, Shift), values);
+    v[Start + 1] = _mm512_permutexvar_ps(_mm512_srli_epi32(q, Shift + 8), values);
+    v[Start + 2] = _mm512_permutexvar_ps(_mm512_srli_epi32(q, Shift + 16), values);
+    v[Start + 3] = _mm512_permutexvar_ps(_mm512_srli_epi32(q, Shift + 24), values);
+}
+
+template <bool Tail>
+INKLING2_TARGET inline __attribute__((always_inline)) __m512 nv_decode_tile(const Byte* p, __m512 (&v)[16]) {
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 4));
+    const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + kNvBytes + 4));
+    const __m512i lo = _mm512_inserti64x4(_mm512_castsi256_si512(a), b, 1);
+    __m512i hi = _mm512_setzero_si512();
+    __m128i raw = _mm_cvtsi32_si128(read_block<int>(p));
+    raw = _mm_insert_epi32(raw, read_block<int>(p + kNvBytes), 1);
+    if constexpr (!Tail) {
+        const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2 * kNvBytes + 4));
+        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 3 * kNvBytes + 4));
+        hi = _mm512_inserti64x4(_mm512_castsi256_si512(c), d, 1);
+        raw = _mm_insert_epi32(raw, read_block<int>(p + 2 * kNvBytes), 2);
+        raw = _mm_insert_epi32(raw, read_block<int>(p + 3 * kNvBytes), 3);
+    }
+    // Each sub-block has two consecutive dwords. Gather the first and
+    // second words into vectors to decode the four CUDA chains separately.
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i q0 = _mm512_permutex2var_epi32(lo, even, hi);
+    const __m512i q1 = _mm512_permutex2var_epi32(lo, _mm512_add_epi32(even, _mm512_set1_epi32(1)), hi);
+    const __m512 values = _mm512_loadu_ps(kNvValues);
+    nv_decode_chain<0, 0>(q0, values, v);
+    nv_decode_chain<4, 0>(q1, values, v);
+    nv_decode_chain<8, 4>(q0, values, v);
+    nv_decode_chain<12, 4>(q1, values, v);
+    return nv_scales(raw);
+}
+
+template <int Start, int Rows>
+INKLING2_TARGET inline __attribute__((always_inline)) void nv_part(const __m512 (&v)[Rows][16],
+                                                     const float (&in)[16][16], __m512 (&part)[Rows]) {
+    auto x = _mm512_load_ps(in[Start]);
+#pragma GCC unroll 2
+    for (int r = 0; r < Rows; ++r) part[r] = _mm512_mul_ps(v[r][Start], x);
+#pragma GCC unroll 3
+    for (int j = 1; j < 4; ++j) {
+        x = _mm512_load_ps(in[Start + j]);
+#pragma GCC unroll 2
+        for (int r = 0; r < Rows; ++r) part[r] = _mm512_fmadd_ps(v[r][Start + j], x, part[r]);
+    }
+}
+
+template <bool Tail, int Half, int K, bool Single, int Rows, int Capacity>
+INKLING2_TARGET inline __attribute__((always_inline)) void
+nv_step(const Byte* weight, int row_stride, const PackedNvInput<K, Single>& x, int tile,
+        int m, __m512 (&acc)[Rows][2 * Capacity]) {
+    __m512 v[Rows][16], scale[Rows];
+#pragma GCC unroll 2
+    for (int r = 0; r < Rows; ++r) {
+        scale[r] = nv_decode_tile<Tail>(weight + r * row_stride + tile * kNvTileBytes, v[r]);
+    }
     for (int t = 0; t < m; ++t) {
-        const auto* lanes = acc[t].lanes;
-        __m512 low = _mm512_castps128_ps512(lanes[0]);
-        low = _mm512_insertf32x4(low, lanes[1], 1);
-        low = _mm512_insertf32x4(low, lanes[2], 2);
-        low = _mm512_insertf32x4(low, lanes[3], 3);
-        __m512 high = _mm512_castps128_ps512(lanes[4]);
-        high = _mm512_insertf32x4(high, lanes[5], 1);
-        high = _mm512_insertf32x4(high, lanes[6], 2);
-        high = _mm512_insertf32x4(high, lanes[7], 3);
-        dots[t] = avx_warp_sum(low, high);
+        const auto& in = x.v[tile * m + t];
+        __m512 a[Rows], b[Rows], c[Rows], d[Rows];
+        nv_part<0>(v, in, a);
+        nv_part<4>(v, in, b);
+        nv_part<8>(v, in, c);
+        nv_part<12>(v, in, d);
+#pragma GCC unroll 2
+        for (int r = 0; r < Rows; ++r) {
+            // CUDA nvfp4_apply: ((p0+p1)+(p2+p3)) then the scale FMA.
+            const __m512 p = _mm512_add_ps(_mm512_add_ps(a[r], b[r]), _mm512_add_ps(c[r], d[r]));
+            auto& lane = acc[r][2 * t + Half];
+            if constexpr (Tail) lane = _mm512_mask3_fmadd_ps(p, scale[r], lane, 0x00FF);
+            else lane = _mm512_fmadd_ps(p, scale[r], lane);
+        }
+    }
+}
+
+template <int Rows, int K, bool Single>
+INKLING2_TARGET void avx_nv_dot(const Byte* weight, int row_stride, const PackedNvInput<K, Single>& x,
+                               int m, float* dots0, float* dots1 = nullptr) {
+    constexpr int capacity = PackedNvInput<K, Single>::capacity;
+    __m512 acc[Rows][2 * capacity]{};
+    constexpr int full = K / kNvTileCols;
+    // Keep each warp half on its own dependency chain. The compile-time
+    // half index lets the M=1 path hold both accumulators in registers.
+    for (int tile = 0; tile < full / 2 * 2; tile += 2) {
+        nv_step<false, 0, K, Single, Rows, capacity>(weight, row_stride, x, tile, m, acc);
+        nv_step<false, 1, K, Single, Rows, capacity>(weight, row_stride, x, tile + 1, m, acc);
+    }
+    if constexpr (full % 2 != 0) {
+        nv_step<false, 0, K, Single, Rows, capacity>(weight, row_stride, x, full - 1, m, acc);
+    }
+    if constexpr (K % kNvTileCols != 0) {
+        static_assert(K % kNvTileCols == kNvTileCols / 2);
+        nv_step<true, full % 2, K, Single, Rows, capacity>(weight, row_stride, x, full, m, acc);
+    }
+    for (int t = 0; t < m; ++t) {
+        dots0[t] = avx_warp_sum(acc[0][2 * t], acc[0][2 * t + 1]);
+        if constexpr (Rows == 2) dots1[t] = avx_warp_sum(acc[1][2 * t], acc[1][2 * t + 1]);
     }
 }
 
@@ -364,22 +461,41 @@ INKLING2_TARGET void avx_project(const CpuExpertRecord& expert, const float* x, 
     const auto* weight = static_cast<const Byte*>(Gate ? expert.gate_up : expert.down);
     const float scale = Q == Quant::Nv ? (Gate ? expert.gate_up_scale : expert.down_scale) : 1.0F;
     if constexpr (Single) m = 1;
-    PackedInput<k, Single> input;
+    using Input = std::conditional_t<Q == Quant::Nv, PackedNvInput<k, Single>, PackedInput<k, Single>>;
+    Input input;
     input.pack(x, m);
-    auto dot = [](const Byte* base, const PackedInput<k, Single>& packed, int tokens, float* dots) INKLING2_TARGET {
-        if constexpr (Q == Quant::Nv) avx_nv_dot(base, packed, tokens, dots);
-        else avx_q_dot<Q>(base, packed, tokens, dots);
-    };
     for (int row = begin; row < end; ++row) {
         const Byte* base = weight + row * stride;
-        float gate[PackedInput<k, Single>::capacity], up[PackedInput<k, Single>::capacity];
-        dot(base, input, m, gate);
-        if constexpr (Gate) dot(base + rows * stride, input, m, up);
+        float dots[2][Input::capacity];
+        if constexpr (Q == Quant::Nv) {
+            if constexpr (Gate && !Single) {
+                // For a multi-token batch, decode both rows once, then
+                // apply them together to re-use each packed activation load.
+                avx_nv_dot<2>(base, rows * stride, input, m, dots[0], dots[1]);
+            } else {
+                if constexpr (!Gate && !Single) {
+                    if (m >= 8 && row + 1 < end) {
+                        avx_nv_dot<2>(base, stride, input, m, dots[0], dots[1]);
+                        for (int t = 0; t < m; ++t) {
+                            out[t * rows + row] = dots[0][t] * scale;
+                            out[t * rows + row + 1] = dots[1][t] * scale;
+                        }
+                        ++row;
+                        continue;
+                    }
+                }
+                avx_nv_dot<1>(base, 0, input, m, dots[0]);
+                if constexpr (Gate) avx_nv_dot<1>(base + rows * stride, 0, input, m, dots[1]);
+            }
+        } else {
+            avx_q_dot<Q>(base, input, m, dots[0]);
+            if constexpr (Gate) avx_q_dot<Q>(base + rows * stride, input, m, dots[1]);
+        }
         for (int t = 0; t < m; ++t) {
             if constexpr (Gate) {
-                out[t * rows + row] = portable::situ(gate[t] * scale, up[t] * scale, beta, linear_beta);
+                out[t * rows + row] = portable::situ(dots[0][t] * scale, dots[1][t] * scale, beta, linear_beta);
             } else {
-                out[t * rows + row] = gate[t] * scale;
+                out[t * rows + row] = dots[0][t] * scale;
             }
         }
     }

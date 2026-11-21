@@ -141,9 +141,8 @@ TEST_CASE("Inkling2 CPU expert row ranges and token batching preserve scalar bit
                                    begin, begin + 17, backend);
             }
             check_bits(situ.data(), ref_situ.data(), kTokens * kMoeIntermediate, "CPU SiTU row range");
-            for (int begin : {147, 169}) {
-                cpu_expert_down(f.expert, situ.data(), kTokens, down.data(), begin, begin + 22, backend);
-            }
+            cpu_expert_down(f.expert, situ.data(), kTokens, down.data(), 147, 168, backend);
+            cpu_expert_down(f.expert, situ.data(), kTokens, down.data(), 168, 191, backend);
             check_bits(down.data(), ref_down.data(), kTokens * kMoeHidden, "CPU down row range");
         }
     }
