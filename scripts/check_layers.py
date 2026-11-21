@@ -78,6 +78,7 @@ LAYER_ORDER = [
     # below the models tier that is its only consumer.
     "strata_qwen4exp_device",
     "strata_flint_device",
+    "strata_inkling2_device",
     "strata_models",
     "strata_app",
 ]

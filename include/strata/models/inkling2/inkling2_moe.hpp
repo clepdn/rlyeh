@@ -1,0 +1,99 @@
+#pragma once
+
+#include <string>
+
+namespace strata::inkling2 {
+
+// This execution seam targets the validated Inkling 2 Mini storage profile.
+inline constexpr int kMoeHidden = 2304;
+inline constexpr int kMoeIntermediate = 1152;
+inline constexpr int kMoeExperts = 128;
+inline constexpr int kMoeTop = 8;
+inline constexpr int kMoeConvTaps = 4;
+inline constexpr int kMoeMaxBatch = 65535;
+
+enum class MoeExpertFormat { Nvfp4, Q5K_Q8_0 };
+
+struct MoeRouterWeights {
+    const float* gate{};            // ffn_gate_inp.weight [experts, hidden]
+    const float* selection_bias{};  // exp_probs_b.bias [experts]
+    float weights_scale{8.0F};
+};
+
+struct MoeExpert {
+    const void* gate_up{}; // [2 * intermediate, hidden], contiguous gate half then up half
+    const void* down{};    // [hidden, intermediate]
+    float gate_up_scale{1.0F};
+    float down_scale{1.0F};
+};
+
+struct MoeExpertAccess {
+    MoeExpertFormat format{MoeExpertFormat::Nvfp4};
+    // Resident path: original checkpoint layouts, one consecutive matrix per
+    // expert. The scale arrays [experts] are required for NVFP4 only.
+    const void* gate_up{};
+    const void* down{};
+    const float* gate_up_scales{};
+    const float* down_scales{};
+    // Alternatively: device array [tokens, top_k] in router rank order. S8b
+    // can read back the IDs from moe_route, place them with the engine cache,
+    // then call moe_project with these addresses into cache slots. For Q5_K /
+    // Q8_0 the scales are ignored. All addressed records must stay alive until
+    // this stream has consumed them. Pointers may address mapped pinned RAM.
+    // A cache wave may set both pointers of an inactive route to null; that
+    // route's projection buffers are left untouched. Project every route once
+    // (in one call or disjoint waves) before combining. moe_forward requires
+    // all routes to be available in one call.
+    const MoeExpert* selected{};
+};
+
+struct MoeWorkspace {
+    float* logits{};   // [tokens, experts]
+    int* ids{};        // [tokens, top_k]
+    float* weights{};  // [tokens, top_k], normalized and scaled
+    float* situ{};     // [tokens, top_k, intermediate]
+    float* down{};     // [tokens, top_k, hidden], after per-expert scale
+};
+
+// Optional device outputs for node-level verification; null means no store.
+struct MoeTrace {
+    float* probs{};          // [tokens, experts], unmodified sigmoid
+    float* biased_probs{};   // [tokens, experts], only used for selection
+    float* raw_weights{};    // [tokens, top_k], selected unbiased sigmoid values
+    float* norm_weights{};   // [tokens, top_k], before weights_scale
+    float* gate_up{};        // [tokens, top_k, 2 * intermediate], after scale
+    float* weighted{};       // [tokens, top_k, hidden]
+    float* sum{};            // [tokens, hidden], before post-conv
+};
+
+// All arrays are device-visible, non-overlapping, and caller-owned. The
+// input is [tokens, hidden], after ffn_norm. Tokens are consecutive positions
+// of ONE sequence; batch 1 is decode. Each operation is stream-ordered and
+// allocates no memory. Returns launch status; synchronize to check execution.
+// Matrix bases must be at least 4-byte aligned for NVFP4/Q5_K, 2-byte aligned
+// for Q8_0, and x/situ at least 16-byte aligned. CUDA stream is opaque here.
+[[nodiscard]] bool moe_cuda_available() noexcept;
+[[nodiscard]] bool moe_route(const MoeRouterWeights& router, const float* x, int tokens,
+                             const MoeWorkspace& workspace, const MoeTrace& trace,
+                             void* stream, std::string& error);
+[[nodiscard]] bool moe_project(const MoeExpertAccess& experts, const float* x, int tokens,
+                               float beta, float linear_beta, const MoeWorkspace& workspace,
+                               const MoeTrace& trace, void* stream, std::string& error);
+
+// conv_weight [hidden, 4], oldest -> newest (tap 3 = current token).
+// history [hidden, 3], oldest -> newest, zeroed for a new sequence. Supply a
+// DIFFERENT state per logical visit, even for visits sharing physical weights.
+// This can be the FFN channel slice at offset 3 * (2*1024 + 2304) in a shared
+// conv-state allocation. On return it stores the last 3 pre-conv inputs.
+// out [tokens, hidden] is AFTER convolution but BEFORE the caller's residual.
+[[nodiscard]] bool moe_combine(const float* conv_weight, float* history, float* out, int tokens,
+                               const MoeWorkspace& workspace, const MoeTrace& trace,
+                               void* stream, std::string& error);
+
+[[nodiscard]] bool moe_forward(const MoeRouterWeights& router, const MoeExpertAccess& experts,
+                               const float* x, const float* conv_weight, float* history, float* out,
+                               int tokens, float beta, float linear_beta,
+                               const MoeWorkspace& workspace, const MoeTrace& trace,
+                               void* stream, std::string& error);
+
+}  // namespace strata::inkling2

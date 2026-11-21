@@ -2,6 +2,10 @@
 // are contiguous. Narrow only the final value on the FP16 prefill path.
 namespace {
 
+using ggml_quant_detail::q5_scale_min;
+using ggml_quant_detail::q5_weight;
+using ggml_quant_detail::scale_f32;
+
 __device__ __forceinline__ void write_dequant(float* out, float v) { *out = v; }
 __device__ __forceinline__ void write_dequant(std::uint16_t* out, float v) {
     *out = __half_as_ushort(__float2half_rn(v));

@@ -25,20 +25,38 @@ set(STRATA_NCCL_INCLUDE_DIR "" CACHE PATH
 set(STRATA_NCCL_LIBRARY "" CACHE FILEPATH
     "NCCL shared library used by the rank-local decode topology")
 
+# Inkling 2 can use Turing CUDA while leaving the shared SM86/SM120 backend off.
+option(STRATA_ENABLE_INKLING2_CUDA "Build the Inkling 2 CUDA kernels" ON)
+set(STRATA_INKLING2_CUDA_ARCHITECTURES "75" CACHE STRING
+    "CUDA architectures for the Inkling 2 kernels")
 include(CheckLanguage)
-if(STRATA_ENABLE_CUDA)
+if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_INKLING2_CUDA)
     check_language(CUDA)
 endif()
 
-if(STRATA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
+if(CMAKE_CUDA_COMPILER AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_INKLING2_CUDA))
     enable_language(CUDA)
-    set(STRATA_CUDA_SOURCE kernels/cuda/backend.cu)
     set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cuda/ggml_quant_device.cu)
+else()
+    set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cpu/ggml_quant_device.cpp)
+endif()
+if(STRATA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
+    set(STRATA_CUDA_SOURCE kernels/cuda/backend.cu)
     set(STRATA_HAS_CUDA ON)
 else()
     set(STRATA_CUDA_SOURCE src/platform/cuda_backend_stub.cpp)
-    set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cpu/ggml_quant_device.cpp)
     set(STRATA_HAS_CUDA OFF)
+endif()
+if(STRATA_ENABLE_INKLING2_CUDA AND CMAKE_CUDA_COMPILER)
+    set(STRATA_HAS_INKLING2_CUDA ON)
+    set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "")
+    set(CMAKE_CUDA_IMPLICIT_LINK_LIBRARIES "")
+    find_package(Threads REQUIRED)
+else()
+    set(STRATA_HAS_INKLING2_CUDA OFF)
+endif()
+if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+    find_package(CUDAToolkit REQUIRED)
 endif()
 
 # Strata is an application, not a C++ SDK. The headers under include/strata
@@ -111,10 +129,18 @@ target_include_directories(strata_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inc
 target_link_libraries(strata_kernels PUBLIC strata_device)
 # Q5_K decode uses the same separately rounded weight expression as ggml.
 set_source_files_properties(kernels/cpu/ggml_q5_k.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-if(STRATA_HAS_CUDA)
-    # Only this target needs Turing code; leave the shared backend and Marlin unchanged.
+if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+    target_compile_definitions(strata_kernels PUBLIC STRATA_HAS_GGML_CUDA=1)
+    # Leave the shared backend and Marlin unchanged. The quantized GGML
+    # projections belong to strata_kernels in either CUDA profile.
     set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 20
         CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY None)
+    if(STRATA_HAS_INKLING2_CUDA AND NOT STRATA_HAS_CUDA)
+        target_link_libraries(strata_kernels PUBLIC
+            "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    endif()
+else()
+    target_compile_definitions(strata_kernels PUBLIC STRATA_HAS_GGML_CUDA=0)
 endif()
 
 add_library(strata_engine STATIC
@@ -272,6 +298,29 @@ if(STRATA_ENABLE_FLINT_CUDA AND CMAKE_CUDA_COMPILER)
 else()
     target_sources(strata_models PRIVATE src/models/flint/flint_device_stub.cpp)
 endif()
+
+if(STRATA_HAS_INKLING2_CUDA)
+    set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
+else()
+    set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe_stub.cpp)
+endif()
+add_library(strata_inkling2_device STATIC
+    ${STRATA_INKLING2_MOE_SOURCE}
+)
+target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(STRATA_HAS_INKLING2_CUDA)
+    set_target_properties(strata_inkling2_device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_RUNTIME_LIBRARY None
+        POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(strata_inkling2_device PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+    target_link_libraries(strata_inkling2_device PUBLIC
+        "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata_inkling2_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
+endif()
+target_link_libraries(strata_models PUBLIC strata_inkling2_device)
 
 add_library(strata_app STATIC
     src/app/runtime.cpp
@@ -502,6 +551,7 @@ if(BUILD_TESTING)
         tests/test_inkling_ops.cpp
         tests/test_inkling_checkpoint.cpp
         tests/test_inkling2_checkpoint.cpp
+        tests/test_inkling2_moe.cpp
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
         tests/test_qwen4exp.cpp
@@ -537,7 +587,11 @@ if(BUILD_TESTING)
         tests/test_worker_pool.cpp
     )
     set_source_files_properties(tests/test_ggml_quant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+    if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+        target_include_directories(strata-tests SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    endif()
     target_link_libraries(strata-tests PRIVATE strata_core)
+    target_compile_definitions(strata-tests PRIVATE STRATA_HAS_INKLING2_CUDA=$<BOOL:${STRATA_HAS_INKLING2_CUDA}>)
     target_compile_definitions(strata-tests PRIVATE
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
