@@ -502,6 +502,7 @@ if(BUILD_TESTING)
         tests/test_flint_cpu_experts.cpp
         tests/test_flint_gguf.cpp
         tests/test_gguf.cpp
+        tests/test_ggml_quant.cpp
         tests/test_deepseek_manifest.cpp
         tests/test_deepseek_rank_shard.cpp
         tests/test_deepseek_rank_local_topology.cpp
@@ -526,6 +527,7 @@ if(BUILD_TESTING)
         tests/test_tokenizer.cpp
         tests/test_worker_pool.cpp
     )
+    set_source_files_properties(tests/test_ggml_quant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
     target_link_libraries(strata-tests PRIVATE strata_core)
     target_compile_definitions(strata-tests PRIVATE
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

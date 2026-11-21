@@ -1,52 +1,32 @@
-// Exact fp16 <-> f32 conversion for the ggml quant kernels. fp16 -> f32
-// reproduces ggml_compute_fp16_to_fp32 (llama.cpp @ 29b52d398,
-// ggml/src/ggml-impl.h); every binary16 value maps to one f32, so any exact
-// transcription agrees bit for bit. f32 -> fp16 is round-to-nearest-even with
-// IEEE overflow to infinity (see ggml_half.hpp).
-
 #include "strata/kernels/ggml_half.hpp"
 
-#include <cstring>
+#include <bit>
+#include <cstdint>
 
 namespace strata {
 
-namespace {
-
-std::uint32_t f32_bits(float value) noexcept {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
-}
-
-float f32_from_bits(std::uint32_t bits) noexcept {
-    float value = 0.0F;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-}  // namespace
-
 float ggml_fp16_to_f32(std::uint16_t encoded) noexcept {
-    const std::uint32_t w = static_cast<std::uint32_t>(encoded) << 16U;
-    const std::uint32_t sign = w & 0x8000'0000U;
-    const std::uint32_t two_w = w + w;
-
-    const std::uint32_t exp_offset = 0xE0U << 23U;
-    const float exp_scale = f32_from_bits(0x0780'0000U);
-    const float normalized_value = f32_from_bits((two_w >> 4U) + exp_offset) * exp_scale;
-
-    const std::uint32_t magic_mask = 126U << 23U;
-    const float magic_bias = 0.5F;
-    const float denormalized_value = f32_from_bits((two_w >> 17U) | magic_mask) - magic_bias;
-
-    const std::uint32_t denormalized_cutoff = 1U << 27U;
-    const std::uint32_t result = sign |
-        (two_w < denormalized_cutoff ? f32_bits(denormalized_value) : f32_bits(normalized_value));
-    return f32_from_bits(result);
+    const auto bits = static_cast<std::uint32_t>(encoded);
+    const auto sign = (bits & 0x8000U) << 16U;
+    const auto exponent = (bits >> 10U) & 31U;
+    const auto mantissa = bits & 1023U;
+    std::uint32_t value = sign;
+    if (exponent == 0 && mantissa != 0) {
+        // Normalize a binary16 subnormal; every one is normal in FP32.
+        const int shift = std::countl_zero(mantissa) - 21;
+        value |= (static_cast<std::uint32_t>(113 - shift) << 23U) |
+                 (((mantissa << shift) & 1023U) << 13U);
+    } else if (exponent == 31) {
+        value |= 0x7f80'0000U | (mantissa << 13U);
+        if (mantissa != 0) value |= 0x0040'0000U;  // quiet NaN
+    } else if (exponent != 0) {
+        value |= ((exponent + 112U) << 23U) | (mantissa << 13U);
+    }
+    return std::bit_cast<float>(value);
 }
 
 std::uint16_t ggml_f32_to_fp16(float value) noexcept {
-    const std::uint32_t bits = f32_bits(value);
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
     const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16U) & 0x8000U);
     const std::uint32_t magnitude = bits & 0x7FFF'FFFFU;
 
