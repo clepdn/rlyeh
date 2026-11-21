@@ -1,0 +1,161 @@
+// Included inside inkling2_attention.cu's private namespace.
+
+__device__ float warp_sum(float x) {
+    for (int step = 16; step > 0; step /= 2) x += __shfl_down_sync(0xffffffffU, x, step);
+    return x;
+}
+
+__device__ float block_sum_128(float x) {
+    __shared__ float totals[4];
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    x = warp_sum(x);
+    if (lane == 0) totals[warp] = x;
+    __syncthreads();
+    return (totals[0] + totals[1]) + (totals[2] + totals[3]);
+}
+
+struct NormJob {
+    const float* input;
+    const float* weight;
+    float* output;
+};
+
+__global__ void weighted_norm(NormJob q, NormJob k, NormJob v) {
+    const NormJob job = blockIdx.y == 0 ? q : blockIdx.y == 1 ? k : v;
+    if (!job.output) return;
+    const auto row = static_cast<std::size_t>(blockIdx.x) * kEmb;
+    float sum = 0;
+    for (int i = threadIdx.x; i < kEmb; i += blockDim.x) {
+        const float x = job.input[row + i];
+        sum = fmaf(x, x, sum);
+    }
+    const float scale = rsqrtf(block_sum_128(sum) / kEmb + kEps);
+    for (int i = threadIdx.x; i < kEmb; i += blockDim.x) {
+        job.output[row + i] = (job.input[row + i] * scale) * job.weight[i];
+    }
+}
+
+// Sink and dynamic-convolution weights are small BF16 projections. Decode
+// BF16 directly to F32 on SM75, where native BF16 math isn't supported.
+struct Bf16Job {
+    const std::uint16_t* weight;
+    const float* input;
+    float* output;
+    int rows;
+};
+
+__global__ void bf16_project(Bf16Job sink, Bf16Job k, Bf16Job v) {
+    const Bf16Job job = blockIdx.z == 0 ? sink : blockIdx.z == 1 ? k : v;
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= job.rows) return;
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x % 32;
+    const auto* w = job.weight + row * kEmb;
+    const auto* x = job.input + static_cast<std::size_t>(t) * kEmb;
+    float acc = 0;
+    for (int i = lane; i < kEmb; i += 32) {
+        acc = fmaf(__uint_as_float(static_cast<unsigned>(w[i]) << 16), x[i], acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) job.output[static_cast<std::size_t>(t) * job.rows + row] = acc;
+}
+
+// The old state is immutable until all token blocks have read it. The range
+// [-3,-1] addresses that state's oldest-to-newest taps; >=0 is this chunk.
+__device__ float conv_sample(const float* x, const float* state, int channels, int t, int c) {
+    return t < 0 ? state[3 * c + 3 + t] : x[static_cast<std::size_t>(t) * channels + c];
+}
+
+__device__ float convolve(const float* x, const float* state, const float* taps,
+                          const float* dyn, int channels, int t, int c) {
+    float samples[4];
+    float y = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        samples[i] = conv_sample(x, state, channels, t + i - 3, c);
+        y = fmaf(samples[i], taps[4 * c + i], y);
+    }
+    if (dyn) {
+#pragma unroll
+        for (int lag = 0; lag < 4; ++lag) y = fmaf(samples[3 - lag], dyn[lag], y);
+    }
+    return (samples[3] + y) * (dyn ? 1.0F / 3.0F : 0.4472135954999579F);
+}
+
+__global__ void prepare_kv(const float* k0, const float* v0, const float* history,
+                           const float* k_conv, const float* v_conv,
+                           const float* k_dyn, const float* v_dyn,
+                           float* k, float* v, __half* keys, __half* values,
+                           int start, int slots) {
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const bool is_v = blockIdx.z != 0;
+    const int c = head * kDim + threadIdx.x;
+    const auto* dyn = is_v ? v_dyn : k_dyn;
+    const float a = convolve(is_v ? v0 : k0, history + (is_v ? 3 * kKv : 0),
+                             is_v ? v_conv : k_conv,
+                             dyn ? dyn + t * kDyn + 4 * head : nullptr, kKv, t, c);
+    const float sum = block_sum_128(a * a);
+    const float scale = is_v ? rsqrtf(sum / kDim + kEps)
+                             : fminf(1.0F, kQkClip / (sqrtf(sum) + 1.0e-6F));
+    (is_v ? v : k)[static_cast<std::size_t>(t) * kKv + c] = a * scale;
+    const auto slot = static_cast<std::size_t>((start + t) % slots);
+    (is_v ? values : keys)[slot * kKv + c] = __float2half_rn(a * scale);
+}
+
+__global__ void prepare_q_bias(float* q, float* rel, const float* sink,
+                               const float* q_clip, const float* rel_clip,
+                               const float* rel_bias, float* bias, int start, bool full) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    const auto row = static_cast<std::size_t>(t) * kHeads + h;
+    const float tau = full ? 1.0F + 0.1F * logf(fmaxf(1.0F, (start + t + 1) / 8192.0F)) : 1.0F;
+    const float x = q[row * kDim + d] * q_clip[h * kDim + d];
+    const float sum = block_sum_128(x * x);
+    q[row * kDim + d] = (x * fminf(1.0F, kQkClip / (sqrtf(sum) + 1.0e-6F))) * tau;
+
+    __shared__ float r[kRel];
+    if (d < kRel) {
+        const float a = rel[row * kRel + d] * rel_clip[h * kRel + d];
+        float rr = a * a;
+        for (int step = kRel / 2; step > 0; step /= 2) {
+            rr += __shfl_xor_sync(0x0000ffffU, rr, step, kRel);
+        }
+        const float b = (a * fminf(1.0F, 8.0F / (sqrtf(rr) + 1.0e-6F))) * tau;
+        rel[row * kRel + d] = b;
+        r[d] = b;
+    }
+    __syncthreads();
+    const float neg_sink = -sink[row];
+    for (int dist = d; dist < kExtent; dist += blockDim.x) {
+        float dot = 0;
+#pragma unroll
+        for (int i = 0; i < kRel; ++i) dot = fmaf(rel_bias[dist * kRel + i], r[i], dot);
+        bias[row * kTable + dist] = dot + neg_sink;
+    }
+    if (d == 0) bias[row * kTable + kExtent] = neg_sink;
+}
+
+__global__ void post_convolve(const float* x, const float* history, const float* taps, float* out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (c < kEmb) out[static_cast<std::size_t>(t) * kEmb + c] =
+        convolve(x, history + 6 * kKv, taps, nullptr, kEmb, t, c);
+}
+
+__global__ void save_history(float* history, const float* k0, const float* v0,
+                             const float* post0, int tokens) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kConvChannels) return;
+    const int c = i < 2 * kKv ? i % kKv : i - 2 * kKv;
+    const int channels = i < 2 * kKv ? kKv : kEmb;
+    const float* x = i < kKv ? k0 : i < 2 * kKv ? v0 : post0;
+    const float* old = history + 3 * (i - c);
+    float tail[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) tail[j] = conv_sample(x, old, channels, tokens + j - 3, c);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) history[3 * i + j] = tail[j];
+}
