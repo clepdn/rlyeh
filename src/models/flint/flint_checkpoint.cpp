@@ -1093,6 +1093,70 @@ std::vector<ExpertLayerSpec> flint_expert_layers(const FlintConfig& config) {
     return layers;
 }
 
+ParseResult<ExpertRecordLayout> flint_expert_record_layout(const FlintCheckpoint& checkpoint) {
+    ParseResult<ExpertRecordLayout> result;
+    const auto reject = [&](std::string message) {
+        result.errors.push_back(std::move(message));
+        return result;
+    };
+    if (checkpoint.expert_record_bytes == 0U) return reject("checkpoint has no routed-expert records");
+    const FlintExpertRef* sample = nullptr;
+    for (const auto& record : checkpoint.experts) {
+        if (record.projections[0].bytes != 0U) {
+            sample = &record;
+            break;
+        }
+    }
+    if (sample == nullptr) return reject("checkpoint has no routed experts");
+    const auto& config = checkpoint.config;
+    const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
+    const std::uint32_t intermediate = static_cast<std::uint32_t>(config.moe_intermediate_size);
+    constexpr ExpertTensorRole roles[3] = {ExpertTensorRole::Gate, ExpertTensorRole::Up,
+                                           ExpertTensorRole::Down};
+    const std::uint32_t rows[3] = {intermediate, intermediate, hidden};
+    const std::uint32_t columns[3] = {hidden, hidden, intermediate};
+    ExpertRecordLayout layout;
+    for (int projection = 0; projection < 3; ++projection) {
+        const auto& reference = sample->projections[projection];
+        ExpertWeightFormat format{};
+        if (reference.encoding == FlintTensorEncoding::Bf16) {
+            format = ExpertWeightFormat::Bf16;
+        } else if (reference.encoding == FlintTensorEncoding::Nvfp4) {
+            if (columns[projection] % 64U != 0U)
+                return reject("routed-expert projection has input features that are not a "
+                              "multiple of 64");
+            format = ExpertWeightFormat::Nvfp4;
+        } else {
+            return reject("routed-expert projection is neither BF16 nor NVFP4");
+        }
+        layout.append(roles[projection], format, rows[projection], columns[projection],
+                      reference.bytes);
+    }
+    if (layout.bytes() != checkpoint.expert_record_bytes)
+        return reject("expert record layout is inconsistent");
+    for (const auto& part : layout.parts())
+        if (part.bytes != expert_weight_bytes(part.format, part.rows, part.columns))
+            return reject("routed-expert projection has an unexpected size");
+    if (sample->projections[0].encoding != sample->projections[1].encoding ||
+        sample->projections[0].encoding != sample->projections[2].encoding)
+        return reject("routed-expert projections use different encodings");
+    if (checkpoint.experts.size() != static_cast<std::size_t>(config.num_hidden_layers) *
+                                         static_cast<std::size_t>(config.num_experts))
+        return reject("checkpoint expert table does not match the layer and expert counts");
+    for (const auto& record : checkpoint.experts) {
+        if (record.projections[0].bytes == 0U) continue;
+        for (int projection = 0; projection < 3; ++projection) {
+            const auto& reference = record.projections[projection];
+            if (reference.bytes != sample->projections[projection].bytes ||
+                reference.encoding != sample->projections[projection].encoding ||
+                !std::isfinite(reference.global_scale))
+                return reject("routed-expert record layout is inconsistent");
+        }
+    }
+    result.value = std::move(layout);
+    return result;
+}
+
 ParseResult<ModelTokenizer> load_flint_tokenizer(const FlintCheckpoint& checkpoint) {
     ParseResult<ModelTokenizer> result;
     if (checkpoint.format == FlintWeightFormat::Bf16Safetensors) {

@@ -780,7 +780,9 @@ struct FlintRuntime::Impl {
     std::vector<std::uint8_t*> ram_slots;
     std::uint8_t* vram_arena{};
     std::size_t vram_slot_count{};
+    ExpertRecordLayout expert_record;
     std::uint64_t record_bytes{};
+    // Offsets, sizes and encodings of gate, up and down inside a record.
     std::uint64_t projection_bytes[3]{};
     std::uint64_t projection_sizes[3]{};
     flint::FlintTensorEncoding projection_encodings[3]{};
@@ -1429,8 +1431,12 @@ struct FlintRuntime::Impl {
     }
 
     void setup_expert_caches() {
-        record_bytes = checkpoint.expert_record_bytes;
-        if (record_bytes == 0U) fail("checkpoint has no routed-expert records");
+        // The record layout is the checkpoint contract's; the tiers move whole
+        // records, and the kernels address each projection by its offset.
+        auto record_layout = flint::flint_expert_record_layout(checkpoint);
+        if (!record_layout.ok()) fail(record_layout.errors.front());
+        expert_record = std::move(record_layout.value);
+        record_bytes = expert_record.bytes();
         const flint::FlintExpertRef* sample = nullptr;
         for (const auto& record : checkpoint.experts) {
             if (record.projections[0].bytes != 0U) {
@@ -1439,54 +1445,11 @@ struct FlintRuntime::Impl {
             }
         }
         if (sample == nullptr) fail("checkpoint has no routed experts");
-        std::uint64_t offset = 0;
         for (int projection_index = 0; projection_index < 3; ++projection_index) {
-            projection_bytes[projection_index] = offset;
-            projection_sizes[projection_index] = sample->projections[projection_index].bytes;
+            const auto& part = expert_record.parts()[static_cast<std::size_t>(projection_index)];
+            projection_bytes[projection_index] = part.offset;
+            projection_sizes[projection_index] = part.bytes;
             projection_encodings[projection_index] = sample->projections[projection_index].encoding;
-            offset += projection_sizes[projection_index];
-        }
-        if (offset != record_bytes) fail("expert record layout is inconsistent");
-        {
-            const int rows[3] = {moe_intermediate, moe_intermediate, hidden};
-            const int columns[3] = {hidden, hidden, moe_intermediate};
-            for (int projection_index = 0; projection_index < 3; ++projection_index) {
-                const auto encoding = projection_encodings[projection_index];
-                std::uint64_t expected = 0;
-                if (encoding == flint::FlintTensorEncoding::Bf16) {
-                    expected = static_cast<std::uint64_t>(rows[projection_index]) *
-                               static_cast<std::uint64_t>(columns[projection_index]) * 2U;
-                } else if (encoding == flint::FlintTensorEncoding::Nvfp4) {
-                    if (columns[projection_index] % 64 != 0)
-                        fail("routed-expert projection has input features that are not a "
-                             "multiple of 64");
-                    expected = static_cast<std::uint64_t>(rows[projection_index]) *
-                               static_cast<std::uint64_t>(columns[projection_index] / 64) * 36U;
-                } else {
-                    fail("routed-expert projection is neither BF16 nor NVFP4");
-                }
-                if (projection_sizes[projection_index] != expected)
-                    fail("routed-expert projection has an unexpected size");
-            }
-            if (projection_encodings[0] != projection_encodings[1] ||
-                projection_encodings[0] != projection_encodings[2])
-                fail("routed-expert projections use different encodings");
-        }
-        // Per-expert scales ride on the projection refs; every record must have
-        // the same layout and a finite triple of scales.
-        if (checkpoint.experts.size() != static_cast<std::size_t>(layers_count) *
-                                             static_cast<std::size_t>(experts))
-            fail("checkpoint expert table does not match the layer and expert counts");
-        for (const auto& record : checkpoint.experts) {
-            if (record.projections[0].bytes == 0U) continue;
-            for (int projection_index = 0; projection_index < 3; ++projection_index) {
-                if (record.projections[projection_index].bytes !=
-                        projection_sizes[projection_index] ||
-                    record.projections[projection_index].encoding !=
-                        projection_encodings[projection_index] ||
-                    !std::isfinite(record.projections[projection_index].global_scale))
-                    fail("routed-expert record layout is inconsistent");
-            }
         }
 
         const std::uint64_t minimum_slots =
@@ -3140,6 +3103,7 @@ struct FlintRuntime::Impl {
         const auto position = static_cast<int>(sequence.size());
         if (position >= static_cast<int>(max_context))
             fail("sequence exceeds maximum_context_tokens");
+        tiers.begin_token();
         profile.mark(ProfileSlot::Norms);
         dev::embedding(embed_table, vocab, static_cast<int>(token), hidden, x, stream);
         profile.count_launch(ProfileSlot::Norms);
@@ -3226,6 +3190,9 @@ struct FlintRuntime::Impl {
         // request's prefill wall time does not include them).
         const bool chunk_profiled = prefill_profile.enabled() && !all_rows;
         if (chunk_profiled) prefill_profile.begin_token();
+        // One chunk is one token boundary for the tier cache's loop
+        // retention (Flint layers run once, so this only advances the epoch).
+        tiers.begin_token();
         for (int row = 0; row < m; ++row) chunk_ids[static_cast<std::size_t>(row)] =
             static_cast<int>(tokens[static_cast<std::size_t>(row)]);
         if (!dev::copy_h2d(chunk_ids_device, chunk_ids.data(),

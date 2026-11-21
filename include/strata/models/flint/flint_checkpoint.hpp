@@ -152,6 +152,13 @@ struct FlintCheckpoint {
 // num_experts_per_tok, one record class, one pass per token.
 [[nodiscard]] std::vector<ExpertLayerSpec> flint_expert_layers(const FlintConfig& config);
 
+// The byte layout of every routed-expert record as the tiers move it: gate,
+// up and down back to back in their stored encoding (all BF16 or all NVFP4).
+// Per-expert global scales stay on the FlintTensorRefs. Fails when the
+// records disagree with each other, with the configured shapes, or carry a
+// non-finite scale.
+[[nodiscard]] ParseResult<ExpertRecordLayout> flint_expert_record_layout(
+    const FlintCheckpoint& checkpoint);
 
 // tokenizer.json for BF16 safetensors, or the byte-level BPE tokenizer
 // reconstructed from a GGUF `tokenizer.ggml.*` metadata block, with

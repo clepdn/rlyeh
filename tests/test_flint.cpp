@@ -619,6 +619,52 @@ TEST_CASE("flint: placement admits only the selected experts") {
     }
 }
 
+TEST_CASE("flint: routed-expert records map onto the engine record layout") {
+    const auto config = strata::flint::parse_flint_config_text(make_config_json());
+    REQUIRE(config.ok());
+    strata::flint::FlintCheckpoint checkpoint;
+    checkpoint.config = config.value;
+    constexpr std::uint64_t kProjection = 512U * (2048U / 64U) * 36U;
+    checkpoint.experts.resize(49U * 256U);
+    for (int layer = 2; layer < 49; ++layer) {
+        for (int expert = 0; expert < 256; ++expert) {
+            auto& record = checkpoint.experts[static_cast<std::size_t>(layer) * 256U +
+                                              static_cast<std::size_t>(expert)];
+            for (auto& projection : record.projections) {
+                projection.shard = 0;
+                projection.bytes = kProjection;
+                projection.encoding = strata::flint::FlintTensorEncoding::Nvfp4;
+                projection.global_scale = 0.5F;
+            }
+        }
+    }
+    checkpoint.expert_record_bytes = 3U * kProjection;
+    const auto layout = strata::flint::flint_expert_record_layout(checkpoint);
+    REQUIRE(layout.ok());
+    REQUIRE(layout.value.validate().ok());
+    REQUIRE(layout.value.bytes() == 1769472U);
+    REQUIRE(layout.value.parts()[1].role == strata::ExpertTensorRole::Up);
+    REQUIRE(layout.value.parts()[1].offset == kProjection);
+    REQUIRE(layout.value.parts()[2].rows == 2048U);
+    REQUIRE(layout.value.parts()[2].columns == 512U);
+
+    // One record that drifts from the others, or a non-finite scale, is
+    // rejected rather than run with a wrong layout.
+    auto drifted = checkpoint;
+    drifted.experts[3U * 256U + 7U].projections[2].bytes = kProjection / 2U;
+    REQUIRE(!strata::flint::flint_expert_record_layout(drifted).ok());
+    auto bad_scale = checkpoint;
+    bad_scale.experts[4U * 256U].projections[0].global_scale =
+        std::numeric_limits<float>::infinity();
+    REQUIRE(!strata::flint::flint_expert_record_layout(bad_scale).ok());
+    auto bad_size = checkpoint;
+    for (auto& record : bad_size.experts)
+        if (record.projections[0].bytes != 0U) record.projections[0].bytes = kProjection + 36U;
+    bad_size.expert_record_bytes = 3U * kProjection + 36U;
+    REQUIRE(!strata::flint::flint_expert_record_layout(bad_size).ok());
+    REQUIRE(!strata::flint::flint_expert_record_layout(strata::flint::FlintCheckpoint{}).ok());
+}
+
 TEST_CASE("flint: config validation accepts the checkpoint contract") {
     const auto parsed = strata::flint::parse_flint_config_text(make_config_json());
     REQUIRE(parsed.ok());
