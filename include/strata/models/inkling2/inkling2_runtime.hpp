@@ -15,6 +15,8 @@ struct RuntimeOptions {
     std::uint32_t context{2048};
     std::uint32_t chunk{32};
     bool profile{};
+    // Keep the routed expert ids of the last forward chunk (last_routes()).
+    bool record_routes{};
 };
 
 struct RuntimeProfile {
@@ -54,6 +56,9 @@ public:
     [[nodiscard]] std::uint32_t position() const noexcept;
     [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
+    // With RuntimeOptions::record_routes: the expert ids chosen by the last
+    // forward chunk, [visit][token][rank] for 48 visits, `tokens` per visit.
+    [[nodiscard]] std::span<const std::int32_t> last_routes(int& tokens) const noexcept;
 
 private:
     struct State;

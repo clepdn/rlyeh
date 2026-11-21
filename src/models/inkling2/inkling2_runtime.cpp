@@ -275,5 +275,9 @@ std::span<const float> Inkling2Runtime::logits() const noexcept {
 std::uint32_t Inkling2Runtime::position() const noexcept { return state_ ? state_->position : 0; }
 RuntimeProfile Inkling2Runtime::profile() const noexcept { return state_ ? state_->device.profile() : RuntimeProfile{}; }
 void Inkling2Runtime::clear_timings() noexcept { if (state_) state_->device.clear_timings(); }
+std::span<const std::int32_t> Inkling2Runtime::last_routes(int& tokens) const noexcept {
+    tokens = 0;
+    return state_ ? state_->device.last_routes(tokens) : std::span<const std::int32_t>{};
+}
 
 }  // namespace strata::inkling2

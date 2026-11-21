@@ -71,6 +71,7 @@ public:
                                const ResidualTrace& trace, std::string& error);
     [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
+    [[nodiscard]] std::span<const std::int32_t> last_routes(int& tokens) const noexcept;
 
 private:
     struct State;

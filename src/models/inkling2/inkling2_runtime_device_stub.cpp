@@ -24,5 +24,9 @@ bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uin
 }
 RuntimeProfile RuntimeDevice::profile() const noexcept { return {}; }
 void RuntimeDevice::clear_timings() noexcept {}
+std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noexcept {
+    tokens = 0;
+    return {};
+}
 
 }  // namespace strata::inkling2

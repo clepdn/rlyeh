@@ -32,7 +32,9 @@ struct VisitEvents {
 }  // namespace
 
 struct RuntimeDevice::State {
-    explicit State(const RuntimeOptions& o) : device(o.device), profiling(o.profile), stride(o.chunk * kHidden) {}
+    explicit State(const RuntimeOptions& o)
+        : device(o.device), profiling(o.profile), recording(o.record_routes), chunk(static_cast<int>(o.chunk)),
+          stride(o.chunk * kHidden) {}
     ~State() {
         (void)cudaSetDevice(device);
         if (stream) (void)cudaStreamSynchronize(stream);
@@ -45,6 +47,8 @@ struct RuntimeDevice::State {
 
     const int device;
     const bool profiling;
+    const bool recording;
+    const int chunk;
     const int stride;
     cudaStream_t stream{};
     std::unique_ptr<Inkling2Attention> attention;
@@ -69,6 +73,9 @@ struct RuntimeDevice::State {
     float* rank{};
     float* ffn_history{};
     MoeWorkspace moe;
+    int* route_log{};  // [visit][chunk][top-k]; moe.ids points into it per visit
+    std::vector<std::int32_t> routes;
+    int route_tokens{};
     float* logits{};
     std::vector<float> trace_buffer;
 
@@ -150,10 +157,12 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
         !s->alloc(s->msg_kv, 2 * elements, error) || !s->alloc(s->controllers, 3 * elements, error) ||
         !s->alloc(s->rank, chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
         !s->alloc(s->ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden, error) ||
-        !s->alloc(m.logits, chunk * kMoeExperts, error) || !s->alloc(m.ids, routes, error) ||
+        !s->alloc(m.logits, chunk * kMoeExperts, error) ||
+        !s->alloc(s->route_log, kAttentionVisits * routes, error) ||
         !s->alloc(m.weights, routes, error) || !s->alloc(m.situ, routes * kMoeIntermediate, error) ||
         !s->alloc(m.down, routes * kHidden, error)) return false;
     for (auto& block : s->blocks) if (!s->alloc(block, elements, error)) return false;
+    m.ids = s->route_log;
     if (s->profiling) {
         if (!s->event(s->begin, error) || !s->event(s->end, error)) return false;
         for (auto& ev : s->visit_events) {
@@ -276,13 +285,15 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
             ffn = s.controllers;
         }
         rms_rows<<<tokens, kReduction, 0, s.stream>>>(ffn, l.ffn_norm, s.attn_inputs, w.eps);
+        MoeWorkspace moe = s.moe;
+        moe.ids = s.route_log + v * s.chunk * kMoeTop;
         if (!s.mark(ev.moe_begin, error) ||
-            !moe_route(l.router, s.attn_inputs, tokens, s.moe, {}, s.stream, error) ||
+            !moe_route(l.router, s.attn_inputs, tokens, moe, {}, s.stream, error) ||
             !s.mark(ev.project_begin, error) ||
-            !moe_project(l.experts, s.attn_inputs, tokens, w.beta, w.linear_beta, s.moe, {}, s.stream, error) ||
+            !moe_project(l.experts, s.attn_inputs, tokens, w.beta, w.linear_beta, moe, {}, s.stream, error) ||
             !s.mark(ev.project_end, error) ||
             !moe_combine(l.ffn_conv, s.ffn_history + v * (kMoeConvTaps - 1) * kHidden,
-                         branch, tokens, s.moe, {}, s.stream, error) || !s.mark(ev.moe_end, error)) {
+                         branch, tokens, moe, {}, s.stream, error) || !s.mark(ev.moe_end, error)) {
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
         }
@@ -305,6 +316,13 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         if (!ok(cudaMemcpyAsync(logits.data(), s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
                                s.stream), "read logits", error)) return false;
     }
+    if (s.recording) {
+        s.routes.resize(static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
+        s.route_tokens = tokens;
+        if (!ok(cudaMemcpy2DAsync(s.routes.data(), tokens * kMoeTop * sizeof(int), s.route_log,
+                                  s.chunk * kMoeTop * sizeof(int), tokens * kMoeTop * sizeof(int),
+                                  kAttentionVisits, cudaMemcpyDeviceToHost, s.stream), "read routes", error)) return false;
+    }
     if (!ok(cudaPeekAtLastError(), "launch forward", error) || !s.mark(s.end, error) ||
         !ok(cudaStreamSynchronize(s.stream), "wait for forward", error)) return false;
     if (s.profiling) {
@@ -319,6 +337,10 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
 }
 
 RuntimeProfile RuntimeDevice::profile() const noexcept { return state_->totals; }
+std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noexcept {
+    tokens = state_->route_tokens;
+    return state_->routes;
+}
 void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
     t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = 0.0;
