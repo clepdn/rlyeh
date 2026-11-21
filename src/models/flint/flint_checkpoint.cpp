@@ -8,6 +8,8 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
@@ -19,6 +21,7 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace strata::flint {
 
@@ -1077,6 +1080,17 @@ ParseResult<FlintCheckpoint> load_flint_checkpoint(const std::string& model_path
     result.errors.emplace_back(model_path +
                                " is neither a model directory nor a .gguf file");
     return result;
+}
+
+std::vector<ExpertLayerSpec> flint_expert_layers(const FlintConfig& config) {
+    std::vector<ExpertLayerSpec> layers(static_cast<std::size_t>(std::max(0, config.num_hidden_layers)));
+    for (int layer = 0; layer < config.num_hidden_layers; ++layer) {
+        if (config.is_dense_layer(layer)) continue;
+        layers[static_cast<std::size_t>(layer)] =
+            ExpertLayerSpec{static_cast<std::uint32_t>(config.num_experts),
+                            static_cast<std::uint32_t>(config.num_experts_per_tok), 0U, 1U};
+    }
+    return layers;
 }
 
 ParseResult<ModelTokenizer> load_flint_tokenizer(const FlintCheckpoint& checkpoint) {

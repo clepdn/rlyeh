@@ -16,6 +16,7 @@
 //   4 KV heads, head_dim 128, 35 sliding layers (window 513 including the
 //   current token), 14 full layers with no RoPE, learned per-head sinks.
 
+#include "strata/engine/expert_record.hpp"
 #include "strata/models/common/tokenizer.hpp"
 #include "strata/platform/result.hpp"
 #include "strata/platform/safetensors.hpp"
@@ -145,6 +146,12 @@ struct FlintCheckpoint {
 // only the tiny per-tensor F32 global-scale payloads. Does not read weights.
 [[nodiscard]] ParseResult<FlintCheckpoint> load_flint_checkpoint(
     const std::string& model_path);
+
+// Routed-expert geometry for the engine's tiered expert cache: one spec per
+// layer, empty for the dense layers, num_experts experts selecting
+// num_experts_per_tok, one record class, one pass per token.
+[[nodiscard]] std::vector<ExpertLayerSpec> flint_expert_layers(const FlintConfig& config);
+
 
 // tokenizer.json for BF16 safetensors, or the byte-level BPE tokenizer
 // reconstructed from a GGUF `tokenizer.ggml.*` metadata block, with
