@@ -58,7 +58,7 @@ bool project_q8(const void* w, int rows, int columns, const float* x,
                 int tokens, float* y, cudaStream_t stream, std::string& error) {
     if (tokens <= 8) return ggml_q8_0_matvec_device(w, rows, columns, x, tokens, y, stream, error);
     // Every output width in the Mini is a multiple of 64.
-    prefill_q8<<<dim3(rows / 64, ceil_div(tokens, 32)), kThreads, 0, stream>>>(
+    prefill_q8_mma<<<dim3(rows / kQ8MmaTile, ceil_div(tokens, kQ8MmaTile)), 128, 0, stream>>>(
         static_cast<const GgmlBlockQ8_0*>(w), rows, columns, x, tokens, y);
     return ok(cudaGetLastError(), "prefill Q8_0 projection", error);
 }
