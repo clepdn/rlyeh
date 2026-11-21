@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#if STRATA_HAS_CUDA
+#if STRATA_HAS_GGML_CUDA
 #include <cuda_runtime_api.h>
 #endif
 
@@ -284,7 +284,7 @@ TEST_CASE("GGML CPU dequant matches ggml on Inkling 2 Mini checkpoint tensor byt
     cpu_dequant<Q8>(read_sample<Q8>(path, embedding), sample_rows, embedding.k);
 }
 
-#if STRATA_HAS_CUDA
+#if STRATA_HAS_GGML_CUDA
 namespace {
 
 void cuda_ok(cudaError_t error) {
@@ -385,7 +385,7 @@ void cuda_matvec(int k) {
 #endif
 
 TEST_CASE("GGML CUDA dequant matches ggml bit for bit on random and edge blocks") {
-#if STRATA_HAS_CUDA
+#if STRATA_HAS_GGML_CUDA
     sm75_or_skip();
     cuda_dequant<Q8>(random_blocks<Q8>(37, 96, true), 37, 96);
     cuda_dequant<Q5>(random_blocks<Q5>(37, 768, true), 37, 768);
@@ -396,7 +396,7 @@ TEST_CASE("GGML CUDA dequant matches ggml bit for bit on random and edge blocks"
 }
 
 TEST_CASE("GGML CUDA matvec matches FP32 reference for every decode batch size") {
-#if STRATA_HAS_CUDA
+#if STRATA_HAS_GGML_CUDA
     sm75_or_skip();
     cuda_matvec<Q5>(2304);
     cuda_matvec<Q8>(1152);
@@ -407,7 +407,7 @@ TEST_CASE("GGML CUDA matvec matches FP32 reference for every decode batch size")
 }
 
 TEST_CASE("GGML CUDA dequant matches ggml on Inkling 2 Mini checkpoint tensor bytes") {
-#if STRATA_HAS_CUDA
+#if STRATA_HAS_GGML_CUDA
     const auto path = checkpoint_path();
     sm75_or_skip();
     cuda_dequant<Q5>(read_sample<Q5>(path, gate_up), sample_rows, gate_up.k);

@@ -51,10 +51,12 @@ if(STRATA_ENABLE_INKLING2_CUDA AND CMAKE_CUDA_COMPILER)
     set(STRATA_HAS_INKLING2_CUDA ON)
     set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "")
     set(CMAKE_CUDA_IMPLICIT_LINK_LIBRARIES "")
-    find_package(CUDAToolkit REQUIRED)
     find_package(Threads REQUIRED)
 else()
     set(STRATA_HAS_INKLING2_CUDA OFF)
+endif()
+if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+    find_package(CUDAToolkit REQUIRED)
 endif()
 
 # Strata is an application, not a C++ SDK. The headers under include/strata
@@ -128,6 +130,7 @@ target_link_libraries(strata_kernels PUBLIC strata_device)
 # Q5_K decode uses the same separately rounded weight expression as ggml.
 set_source_files_properties(kernels/cpu/ggml_q5_k.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+    target_compile_definitions(strata_kernels PUBLIC STRATA_HAS_GGML_CUDA=1)
     # Leave the shared backend and Marlin unchanged. The quantized GGML
     # projections belong to strata_kernels in either CUDA profile.
     set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 20
@@ -136,6 +139,8 @@ if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
         target_link_libraries(strata_kernels PUBLIC
             "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
     endif()
+else()
+    target_compile_definitions(strata_kernels PUBLIC STRATA_HAS_GGML_CUDA=0)
 endif()
 
 add_library(strata_engine STATIC
@@ -577,6 +582,9 @@ if(BUILD_TESTING)
         tests/test_worker_pool.cpp
     )
     set_source_files_properties(tests/test_ggml_quant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+    if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+        target_include_directories(strata-tests SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    endif()
     target_link_libraries(strata-tests PRIVATE strata_core)
     target_compile_definitions(strata-tests PRIVATE
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
