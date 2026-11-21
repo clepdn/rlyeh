@@ -4,6 +4,7 @@
 
 #include "../../platform/json_cursor.hpp"
 #include "../inkling/inkling_unicode.hpp"
+#include "strata/models/inkling2/inkling2_tokenizer.hpp"
 #include "../laguna/laguna_unicode.hpp"
 #include "flint_unicode.hpp"
 
@@ -19,6 +20,22 @@ namespace strata {
 namespace {
 
 using detail::JsonCursor;
+
+// Names for the loader's contract mismatch error, kept in sync with the enum.
+[[nodiscard]] std::string_view tokenizer_contract_name(TokenizerContract contract) {
+    switch (contract) {
+        case TokenizerContract::Glm52: return "GLM-5.2";
+        case TokenizerContract::DeepSeekV4: return "DeepSeek-V4";
+        case TokenizerContract::Gemma4: return "Gemma-4";
+        case TokenizerContract::KimiK3: return "Kimi-K3";
+        case TokenizerContract::Laguna: return "Laguna";
+        case TokenizerContract::Inkling: return "Inkling";
+        case TokenizerContract::Qwen4Exp: return "Qwen4-Exp";
+        case TokenizerContract::Flint: return "Flint";
+        case TokenizerContract::Inkling2: return "Inkling-2";
+    }
+    return "unknown";
+}
 
 [[nodiscard]] std::string utf8(std::uint32_t codepoint) {
     std::string output;
@@ -1257,6 +1274,11 @@ ParseResult<std::vector<std::string>> pretokenize(
     if (contract == TokenizerContract::Flint) {
         return pretokenize_flint(text, runes.value);
     }
+    if (contract == TokenizerContract::Inkling2) {
+        // llama.cpp maps pre "inkling2" to its GPT-4o pattern, which is the
+        // same regex the Inkling (v1) contract already implements here.
+        return pretokenize_inkling(text, runes.value);
+    }
     ParseResult<std::vector<std::string>> result;
     result.value.emplace_back(text);
     return result;
@@ -1554,7 +1576,10 @@ ParseResult<ModelTokenizer> ModelTokenizer::load(const std::string& path) {
     return result;
 }
 
-ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& metadata) {
+ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_bpe(
+    const GgufMetadata& metadata, TokenizerContract contract,
+    const std::string_view expected_pre, std::uint64_t expected_tokens,
+    std::uint64_t expected_merges) {
     ParseResult<ModelTokenizer> result;
     try {
         const auto require_string = [&](std::string_view key) -> std::string {
@@ -1571,12 +1596,12 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
         };
         if (require_string("tokenizer.ggml.model") != "gpt2") {
             throw std::runtime_error(
-                "GGUF tokenizer model is not gpt2; the Flint contract needs a "
-                "byte-level BPE tokenizer");
+                "GGUF tokenizer model is not gpt2; a byte-level BPE contract "
+                "needs a gpt2 tokenizer");
         }
-        if (require_string("tokenizer.ggml.pre") != "flint") {
-            throw std::runtime_error(
-                "GGUF tokenizer pre-tokenizer is not flint");
+        if (require_string("tokenizer.ggml.pre") != expected_pre) {
+            throw std::runtime_error("GGUF tokenizer pre-tokenizer is not " +
+                                     std::string(expected_pre));
         }
         const auto* tokens_value = metadata.find("tokenizer.ggml.tokens");
         const auto* types_value = metadata.find("tokenizer.ggml.token_type");
@@ -1592,11 +1617,12 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
             throw std::runtime_error(
                 "GGUF tokenizer tokens, token_type and merges must be arrays");
         }
-        if (tokens->size() != 150144U || merges->size() != 149744U) {
+        if (tokens->size() != expected_tokens || merges->size() != expected_merges) {
             throw std::runtime_error(
-                "GGUF tokenizer does not match the Flint contract (tokens " +
-                std::to_string(tokens->size()) + ", merges " +
-                std::to_string(merges->size()) + ")");
+                "GGUF tokenizer does not match the pinned " +
+                std::string(tokenizer_contract_name(contract)) +
+                " contract (tokens " + std::to_string(tokens->size()) +
+                ", merges " + std::to_string(merges->size()) + ")");
         }
         if (types->size() != tokens->size()) {
             throw std::runtime_error("GGUF token token_type count does not match tokens");
@@ -1607,7 +1633,7 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
         // are the literal special tokens that tokenizer.json lists under
         // added_tokens; everything else is a byte-level BPE base piece.
         ModelTokenizer tokenizer;
-        tokenizer.contract_ = TokenizerContract::Flint;
+        tokenizer.contract_ = contract;
         tokenizer.vocabulary_.reserve(tokens->size());
         tokenizer.merge_ranks_.reserve(merges->size());
         tokenizer.id_to_piece_.resize(tokens->size());
@@ -1642,7 +1668,7 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
                     throw std::runtime_error(
                         "GGUF tokenizer token " + std::to_string(id) + " (" + *piece +
                         ") has token_type " + std::to_string(*type) +
-                        "; the Flint byte-level contract uses only NORMAL, CONTROL "
+                        "; byte-level BPE contracts use only NORMAL, CONTROL "
                         "and USER_DEFINED");
                 default:
                     throw std::runtime_error("GGUF tokenizer token " + std::to_string(id) +
@@ -1687,6 +1713,12 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
         result.value = ModelTokenizer{};
     }
     return result;
+}
+
+ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(
+    const GgufMetadata& metadata) {
+    return load_gguf_bpe(metadata, TokenizerContract::Flint, "flint", 150144U,
+                         149744U);
 }
 
 std::int32_t ModelTokenizer::token_id(std::string_view piece) const noexcept {
@@ -1917,18 +1949,21 @@ ParseResult<std::vector<std::uint32_t>> ModelTokenizer::encode_plain_chunk(
     return result;
 }
 
-ParseResult<std::vector<std::uint32_t>> ModelTokenizer::encode(std::string_view text) const {
+ParseResult<std::vector<std::uint32_t>> ModelTokenizer::encode(
+    std::string_view text, bool parse_special) const {
     ParseResult<std::vector<std::uint32_t>> result;
     std::size_t cursor = 0;
     while (cursor < text.size()) {
         std::size_t hit = text.size();
         const AddedToken* selected = nullptr;
-        for (const auto& token : added_tokens_) {
-            const auto position = text.find(token.content, cursor);
-            if (position < hit || (position == hit && selected != nullptr &&
-                                   token.content.size() > selected->content.size())) {
-                hit = position;
-                selected = &token;
+        if (parse_special) {
+            for (const auto& token : added_tokens_) {
+                const auto position = text.find(token.content, cursor);
+                if (position < hit || (position == hit && selected != nullptr &&
+                                       token.content.size() > selected->content.size())) {
+                    hit = position;
+                    selected = &token;
+                }
             }
         }
         if (hit > cursor) {
