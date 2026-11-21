@@ -149,7 +149,7 @@ struct GenerationOptions {
     // reasoning off, and the lowest budget still reasons.
     std::string reasoning_effort;
     // Functions the request offers the model. Only a model whose registration
-    // sets `accepts_tools` renders them; the server rejects tools for the rest.
+    // declares a tool format renders them; the server rejects tools for the rest.
     std::vector<ChatTool> tools;
 };
 
@@ -214,6 +214,9 @@ public:
     [[nodiscard]] virtual const ModelTokenizer* transport_tokenizer() const noexcept { return nullptr; }
 };
 
+// Tool response syntax emitted by the native chat template.
+enum class ToolCallFormat : std::uint8_t { None, TaggedArguments, NamedJson };
+
 struct ModelRegistration {
     RuntimeModel model{};
     // Human-readable, used in diagnostics and rejection messages.
@@ -240,7 +243,7 @@ struct ModelRegistration {
     std::unique_ptr<ModelExecutor> (*make)(){};
     // Whether the model's chat template renders `GenerationOptions::tools` and
     // assistant tool calls, and its output carries calls the server can parse.
-    bool accepts_tools{};
+    ToolCallFormat tool_format{ToolCallFormat::None};
     // The model path is a GGUF file rather than a checkpoint directory.
     bool model_path_is_gguf{};
 };
