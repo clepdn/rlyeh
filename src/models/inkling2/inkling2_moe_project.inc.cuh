@@ -117,6 +117,7 @@ __global__ void project_gate_up(MoeExpertAccess access, const float* x, float be
     const int row = blockIdx.x * kWarps + threadIdx.x / kWarp;
     const int lane = threadIdx.x % kWarp;
     const auto expert = expert_at<Nvfp4>(access, w.ids, route);
+    if (access.selected && (!expert.gate_up || !expert.down)) return;
     x += token * kMoeHidden;
     constexpr int stride = row_bytes<Nvfp4, true>();
     const auto* gate = static_cast<const unsigned char*>(expert.gate_up) + row * stride;
@@ -160,6 +161,7 @@ __global__ void project_down(MoeExpertAccess access, MoeWorkspace w) {
     const int row = blockIdx.x * kWarps + threadIdx.x / kWarp;
     const int lane = threadIdx.x % kWarp;
     const auto expert = expert_at<Nvfp4>(access, w.ids, route);
+    if (access.selected && (!expert.gate_up || !expert.down)) return;
     const float* x = w.situ + route * kMoeIntermediate;
     const auto* weight = static_cast<const unsigned char*>(expert.down) + row * row_bytes<Nvfp4, false>();
     float acc[1]{};

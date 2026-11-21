@@ -40,6 +40,10 @@ struct MoeExpertAccess {
     // then call moe_project with these addresses into cache slots. For Q5_K /
     // Q8_0 the scales are ignored. All addressed records must stay alive until
     // this stream has consumed them. Pointers may address mapped pinned RAM.
+    // A cache wave may set both pointers of an inactive route to null; that
+    // route's projection buffers are left untouched. Project every route once
+    // (in one call or disjoint waves) before combining. moe_forward requires
+    // all routes to be available in one call.
     const MoeExpert* selected{};
 };
 

@@ -547,6 +547,7 @@ if(BUILD_TESTING)
         tests/test_inkling_ops.cpp
         tests/test_inkling_checkpoint.cpp
         tests/test_inkling2_checkpoint.cpp
+        tests/test_inkling2_moe.cpp
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
         tests/test_qwen4exp.cpp
@@ -586,6 +587,7 @@ if(BUILD_TESTING)
         target_include_directories(strata-tests SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     endif()
     target_link_libraries(strata-tests PRIVATE strata_core)
+    target_compile_definitions(strata-tests PRIVATE STRATA_HAS_INKLING2_CUDA=$<BOOL:${STRATA_HAS_INKLING2_CUDA}>)
     target_compile_definitions(strata-tests PRIVATE
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
