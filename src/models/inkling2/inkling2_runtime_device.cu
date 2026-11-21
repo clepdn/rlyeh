@@ -147,8 +147,6 @@ struct RuntimeDevice::State {
     std::array<float*, kMaxStreams - 1> blocks{};
     float* bank_first{};
     float* bank_last{};
-    float* mix_rms{};
-    float* mix_logits{};
     float* attn_inputs{};
     float* msg_a{};
     float* msg_kv{};
@@ -241,16 +239,29 @@ struct RuntimeDevice::State {
         cb(stage, visit, pos, trace_buffer);
         return true;
     }
-    void mix(MixInputs src, const float* query, int rows, float* out, int tokens, float eps) const {
-        normalize_streams<<<dim3(tokens, src.count), kReduction, 0, stream>>>(src, mix_rms, tokens, eps);
-        mix_scores<<<dim3(tokens, src.count, rows), kReduction, 0, stream>>>(mix_rms, query, mix_logits, tokens);
-        mix_values<<<dim3(tokens, rows), kReduction, 0, stream>>>(mix_rms, mix_logits, out, tokens, src.count, stride);
+    void mix(MixInputs src, const float* query, int rows, float* out, int tokens, float eps,
+             const float* norm_weight = nullptr) const {
+        MixProblems problems{};
+        problems.p[0] = {query, out};
+        mix_fused<<<dim3(tokens, rows, 1), kReduction, 0, stream>>>(src, problems, stride, eps, norm_weight);
+    }
+    void mix2(MixInputs src, const float* q0, float* out0, const float* q1, float* out1, int rows, int tokens,
+              float eps) const {
+        MixProblems problems{};
+        problems.p[0] = {q0, out0};
+        problems.p[1] = {q1, out1};
+        mix_fused<<<dim3(tokens, rows, 2), kReduction, 0, stream>>>(src, problems, stride, eps, nullptr);
+    }
+    void control3(const ControlProblems& problems, int count, int tokens, float eps) const {
+        controller_down_multi<<<dim3(tokens, kRank, count), kReduction, 0, stream>>>(problems, rank, tokens, eps);
+        controller_apply_multi<<<dim3(kHidden / (kReduction / 32), tokens, count), kReduction, 0, stream>>>(
+            problems, rank, tokens);
     }
     void control(const ControllerWeights& w, const float* x, const float* msg, float* out,
                  int tokens, float eps) const {
-        controller_down<<<dim3(tokens, kRank), kReduction, 0, stream>>>(x, msg, w.down, rank, eps);
-        controller_apply<<<dim3(kHidden / (kReduction / 32), tokens), kReduction, 0, stream>>>(
-            x, msg, rank, w.gain, w.forget, out);
+        ControlProblems c{};
+        c.p[0] = {x, msg, w.down, w.gain, w.forget, out};
+        control3(c, 1, tokens, eps);
     }
 };
 
@@ -274,11 +285,10 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
     auto& m = s->moe;
     if (!s->alloc(s->ids, chunk, error) || !s->alloc(s->current, elements, error) ||
         !s->alloc(s->other, elements, error) || !s->alloc(s->bank_first, elements, error) ||
-        !s->alloc(s->bank_last, elements, error) || !s->alloc(s->mix_rms, kMaxStreams * elements, error) ||
-        !s->alloc(s->mix_logits, 3 * kMaxStreams * chunk, error) ||
+        !s->alloc(s->bank_last, elements, error) ||
         !s->alloc(s->attn_inputs, 3 * elements, error) || !s->alloc(s->msg_a, 2 * elements, error) ||
         !s->alloc(s->msg_kv, 2 * elements, error) || !s->alloc(s->controllers, 3 * elements, error) ||
-        !s->alloc(s->rank, chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
+        !s->alloc(s->rank, 3 * chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
         !s->alloc(s->ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden, error) ||
         !s->alloc(m.logits, chunk * kMoeExperts, error) ||
         !s->alloc(s->route_log, kAttentionVisits * routes, error) ||
@@ -508,7 +518,7 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
     const MixInputs bank{{s.bank_first, s.bank_last}, 2};
-    auto mix_current = [&](const float* queries, int rows, float* out, int n) {
+    auto mix_current = [&](const float* queries, int rows, float* out, int n, const float* norm = nullptr) {
         MixInputs mix{};
         // Match the reference order: latest saved block first, current last.
         for (int i = 0; i < saved; ++i) mix.ptr[i] = s.blocks[saved - i - 1];
@@ -517,7 +527,7 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
             for (int i = 0; i < saved; ++i) mix.ptr[i] += (tokens - n) * kHidden;
         }
         mix.count = saved + 1;
-        s.mix(mix, queries, rows, out, n, w.eps);
+        s.mix(mix, queries, rows, out, n, w.eps, norm);
     };
     for (int v = 0; v < kAttentionVisits; ++v) {
         const int p = w.physical[v];
@@ -543,11 +553,13 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         }
         if (messages) {
             const int offset = 2 * (p - w.core_begin) * kHidden;
-            s.mix(bank, w.loop_query + offset, 2, s.msg_a, tokens, w.eps);
-            s.mix(bank, w.loop_kv_query + offset, 2, s.msg_kv, tokens, w.eps);
-            s.control(l.control[0], q, s.msg_a, s.controllers, tokens, w.eps);
-            s.control(l.control[1], k, s.msg_kv, s.controllers + s.stride, tokens, w.eps);
-            s.control(l.control[2], val, s.msg_kv + s.stride, s.controllers + 2 * s.stride, tokens, w.eps);
+            s.mix2(bank, w.loop_query + offset, s.msg_a, w.loop_kv_query + offset, s.msg_kv, 2, tokens, w.eps);
+            ControlProblems c{};
+            const ControllerWeights* cw = l.control.data();
+            c.p[0] = {q, s.msg_a, cw[0].down, cw[0].gain, cw[0].forget, s.controllers};
+            c.p[1] = {k, s.msg_kv, cw[1].down, cw[1].gain, cw[1].forget, s.controllers + s.stride};
+            c.p[2] = {val, s.msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget, s.controllers + 2 * s.stride};
+            s.control3(c, 3, tokens, w.eps);
             q = s.controllers;
             k = q + s.stride;
             val = k + s.stride;
@@ -567,13 +579,13 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
             add_residual<<<(size + 255) / 256, 256, 0, s.stream>>>(cur, branch, size);
         }
         if (!s.trace(trace, ResidualStage::Attention, v, position, cur, size, error)) return false;
-        mix_current(l.ffn_query, 1, s.attn_inputs, tokens);
-        const float* ffn = s.attn_inputs;
         if (messages) {
-            s.control(l.control[3], ffn, s.msg_a + s.stride, s.controllers, tokens, w.eps);
-            ffn = s.controllers;
+            mix_current(l.ffn_query, 1, s.attn_inputs, tokens);
+            s.control(l.control[3], s.attn_inputs, s.msg_a + s.stride, s.controllers, tokens, w.eps);
+            rms_rows<<<tokens, kReduction, 0, s.stream>>>(s.controllers, l.ffn_norm, s.attn_inputs, w.eps);
+        } else {
+            mix_current(l.ffn_query, 1, s.attn_inputs, tokens, l.ffn_norm);  // fused rms_rows
         }
-        rms_rows<<<tokens, kReduction, 0, s.stream>>>(ffn, l.ffn_norm, s.attn_inputs, w.eps);
         MoeWorkspace moe = s.moe;
         moe.ids = s.route_log + v * s.chunk * kMoeTop;
         MoeExpertAccess experts = l.experts;
@@ -624,10 +636,7 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         if (!s.trace(trace, ResidualStage::OutputNorm, -1, position, s.attn_inputs, size, error)) return false;
     }
     if (!logits.empty()) {
-        if (!trace) {
-            mix_current(w.output_query, 1, s.attn_inputs, 1);
-            rms_rows<<<1, kReduction, 0, s.stream>>>(s.attn_inputs, w.output_norm, s.attn_inputs, w.eps);
-        }
+        if (!trace) mix_current(w.output_query, 1, s.attn_inputs, 1, w.output_norm);
         const float* last = s.attn_inputs + (trace ? (tokens - 1) * kHidden : 0);
         if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, last, 1, s.logits, s.stream, error)) return false;
         softcap_logits<<<(w.vocab + 255) / 256, 256, 0, s.stream>>>(s.logits, w.vocab, w.softcap);
