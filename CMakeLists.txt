@@ -113,7 +113,7 @@ target_link_libraries(strata_kernels PUBLIC strata_device)
 set_source_files_properties(kernels/cpu/ggml_q5_k.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if(STRATA_HAS_CUDA)
     # Only this target needs Turing code; leave the shared backend and Marlin unchanged.
-    set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 17
+    set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 20
         CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY None)
 endif()
 
