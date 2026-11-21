@@ -123,10 +123,6 @@ HEADER_OVERRIDES = {
     "model_executor.hpp": "strata_engine",
     "lru_residency.hpp": "strata_engine",
     "quantization.hpp": "strata_platform",
-    # Header-only by construction: the cache has no flint_cache.cpp, so the
-    # same-basename rule that assigns flint_runtime.hpp/flint_checkpoint.hpp
-    # and friends leaves it unowned -- and an unowned header is not scanned.
-    "flint_cache.hpp": "strata_models",
     # model.hpp and checkpoint.hpp each have a same-basename .cpp assigned to
     # strata_models below, so neither needs an override; listed here only as
     # a note that both were checked, not assumed, given the misleading names.

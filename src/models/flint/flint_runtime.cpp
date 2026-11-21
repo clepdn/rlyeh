@@ -1,7 +1,8 @@
 #include "strata/models/flint/flint_runtime.hpp"
 
+#include "strata/engine/expert_record.hpp"
+#include "strata/engine/expert_tiers.hpp"
 #include "strata/models/common/tokenizer.hpp"
-#include "strata/models/flint/flint_cache.hpp"
 #include "strata/models/flint/flint_checkpoint.hpp"
 #include "strata/models/flint/flint_cpu_experts.hpp"
 #include "strata/models/flint/flint_device.hpp"
@@ -538,10 +539,10 @@ private:
     bool stop_{};
 };
 
-// ---------------------------------------------------------------- LRU --
-// The host tier uses the shared slot LRU from flint_cache.hpp; the VRAM tier
-// uses its partitioned cache there. Both are defined once so the regression
-// tests exercise the same policy the runtime runs.
+// ---------------------------------------------------------------- tiers --
+// Expert residency is the engine's ExpertTierCache (strata/engine/
+// expert_tiers.hpp): a partitioned VRAM cache over an exclusive pinned-RAM
+// LRU. The runtime owns the arenas and performs the copies it names.
 
 [[nodiscard]] std::uint64_t mem_available_bytes() {
     if (std::FILE* file = std::fopen("/proc/meminfo", "r")) {
@@ -779,11 +780,17 @@ struct FlintRuntime::Impl {
     std::vector<std::uint8_t*> ram_slots;
     std::uint8_t* vram_arena{};
     std::size_t vram_slot_count{};
+    ExpertRecordLayout expert_record;
     std::uint64_t record_bytes{};
+    // Offsets, sizes and encodings of gate, up and down inside a record.
     std::uint64_t projection_bytes[3]{};
     std::uint64_t projection_sizes[3]{};
     flint::FlintTensorEncoding projection_encodings[3]{};
-    flint::FlintExpertTiers tiers;
+    std::vector<ExpertLayerSpec> expert_layers;
+    ExpertTierCache tiers;
+    ExpertTierCache::Placement decode_placement;
+    ExpertTierCache::Placement wave_current;
+    ExpertTierCache::Placement wave_next;
     std::vector<std::uint8_t> ram_pending;
 
     std::unique_ptr<IoPool> io_pool;
@@ -853,7 +860,7 @@ struct FlintRuntime::Impl {
     std::vector<std::uint32_t> hit_experts;
     std::vector<int> hit_slots;
     std::vector<std::uint32_t> miss_experts;
-    std::vector<flint::PrefillWave> waves;
+    std::vector<ExpertWave> waves;
     std::vector<int> routed_ids;
     std::vector<float> routed_weights;
     std::vector<int> chunk_ids;
@@ -1424,8 +1431,12 @@ struct FlintRuntime::Impl {
     }
 
     void setup_expert_caches() {
-        record_bytes = checkpoint.expert_record_bytes;
-        if (record_bytes == 0U) fail("checkpoint has no routed-expert records");
+        // The record layout is the checkpoint contract's; the tiers move whole
+        // records, and the kernels address each projection by its offset.
+        auto record_layout = flint::flint_expert_record_layout(checkpoint);
+        if (!record_layout.ok()) fail(record_layout.errors.front());
+        expert_record = std::move(record_layout.value);
+        record_bytes = expert_record.bytes();
         const flint::FlintExpertRef* sample = nullptr;
         for (const auto& record : checkpoint.experts) {
             if (record.projections[0].bytes != 0U) {
@@ -1434,54 +1445,11 @@ struct FlintRuntime::Impl {
             }
         }
         if (sample == nullptr) fail("checkpoint has no routed experts");
-        std::uint64_t offset = 0;
         for (int projection_index = 0; projection_index < 3; ++projection_index) {
-            projection_bytes[projection_index] = offset;
-            projection_sizes[projection_index] = sample->projections[projection_index].bytes;
+            const auto& part = expert_record.parts()[static_cast<std::size_t>(projection_index)];
+            projection_bytes[projection_index] = part.offset;
+            projection_sizes[projection_index] = part.bytes;
             projection_encodings[projection_index] = sample->projections[projection_index].encoding;
-            offset += projection_sizes[projection_index];
-        }
-        if (offset != record_bytes) fail("expert record layout is inconsistent");
-        {
-            const int rows[3] = {moe_intermediate, moe_intermediate, hidden};
-            const int columns[3] = {hidden, hidden, moe_intermediate};
-            for (int projection_index = 0; projection_index < 3; ++projection_index) {
-                const auto encoding = projection_encodings[projection_index];
-                std::uint64_t expected = 0;
-                if (encoding == flint::FlintTensorEncoding::Bf16) {
-                    expected = static_cast<std::uint64_t>(rows[projection_index]) *
-                               static_cast<std::uint64_t>(columns[projection_index]) * 2U;
-                } else if (encoding == flint::FlintTensorEncoding::Nvfp4) {
-                    if (columns[projection_index] % 64 != 0)
-                        fail("routed-expert projection has input features that are not a "
-                             "multiple of 64");
-                    expected = static_cast<std::uint64_t>(rows[projection_index]) *
-                               static_cast<std::uint64_t>(columns[projection_index] / 64) * 36U;
-                } else {
-                    fail("routed-expert projection is neither BF16 nor NVFP4");
-                }
-                if (projection_sizes[projection_index] != expected)
-                    fail("routed-expert projection has an unexpected size");
-            }
-            if (projection_encodings[0] != projection_encodings[1] ||
-                projection_encodings[0] != projection_encodings[2])
-                fail("routed-expert projections use different encodings");
-        }
-        // Per-expert scales ride on the projection refs; every record must have
-        // the same layout and a finite triple of scales.
-        if (checkpoint.experts.size() != static_cast<std::size_t>(layers_count) *
-                                             static_cast<std::size_t>(experts))
-            fail("checkpoint expert table does not match the layer and expert counts");
-        for (const auto& record : checkpoint.experts) {
-            if (record.projections[0].bytes == 0U) continue;
-            for (int projection_index = 0; projection_index < 3; ++projection_index) {
-                if (record.projections[projection_index].bytes !=
-                        projection_sizes[projection_index] ||
-                    record.projections[projection_index].encoding !=
-                        projection_encodings[projection_index] ||
-                    !std::isfinite(record.projections[projection_index].global_scale))
-                    fail("routed-expert record layout is inconsistent");
-            }
         }
 
         const std::uint64_t minimum_slots =
@@ -1541,20 +1509,20 @@ struct FlintRuntime::Impl {
             if (!model.is_dense_layer(layer)) moe_layers.push_back(layer);
         if (static_cast<int>(moe_layers.size()) != checkpoint.moe_layers)
             fail("checkpoint MoE layer count disagrees with the dense-layer list");
-        const auto layout = flint::FlintExpertCache::plan(
-            tiers_slot_count, moe_layers.size(), static_cast<std::size_t>(top_k));
-        if (layout.resident_per_layer * moe_layers.size() + layout.stream_slots !=
-            tiers_slot_count)
-            fail("VRAM expert cache partition does not cover the arena");
+        expert_layers = flint::flint_expert_layers(model);
+        const auto layout = plan_expert_tier_layout(tiers_slot_count, expert_layers, 0U);
         if (layout.stream_slots < static_cast<std::size_t>(flint::kFlintTopK))
             fail("VRAM expert cache has fewer streaming slots than top-k");
+        if (!validate_expert_tier_layout(layout, tiers_slot_count, expert_layers, 0U).ok())
+            fail("VRAM expert cache partition does not cover the arena");
+        // Every MoE layer gets the same quota: Flint layers run once per token.
+        const std::size_t quota = layout.max_quota();
 
         // RAM is sized after VRAM: the tiers are exclusive, so RAM only ever
         // needs to hold the experts the VRAM resident quota cannot. Without an
         // explicit budget, take everything MemAvailable offers above a 3 GiB
         // reserve, up to that remainder (more pinned memory would never be used).
-        const std::uint64_t vram_resident =
-            static_cast<std::uint64_t>(layout.resident_per_layer) * moe_layers.size();
+        const std::uint64_t vram_resident = layout.resident_total();
         // The tiers are exclusive and the host path demotes a quota victim
         // into RAM before releasing the promoted expert's own RAM slot, so a
         // wave needs a little slack: with RAM filled to exactly the resident
@@ -1604,9 +1572,10 @@ struct FlintRuntime::Impl {
             made += count;
         }
         ram_pending.assign(ram_slots.size(), 0U);
-        tiers.configure(tiers_slot_count, ram_slots.size(),
-                        static_cast<std::size_t>(layers_count),
-                        static_cast<std::size_t>(top_k), moe_layers);
+        const ExpertTierClassConfig tier_class{tiers_slot_count, ram_slots.size(), layout};
+        const auto configured =
+            tiers.configure(expert_layers, std::span<const ExpertTierClassConfig>(&tier_class, 1U));
+        if (!configured.ok()) fail("expert tiers: " + configured.errors.front());
 
         const unsigned threads = std::min(6U, std::max(1U, cfg.io_threads));
         io_pool = std::make_unique<IoPool>(threads);
@@ -1617,7 +1586,7 @@ struct FlintRuntime::Impl {
         // One read in flight per slot a single wave can map, so a wave's NVMe
         // misses are read in parallel into distinct scratch buffers.
         wave_capacity = std::max<std::size_t>(
-            1U, std::min<std::size_t>(layout.resident_per_layer + layout.stream_slots,
+            1U, std::min<std::size_t>(quota + layout.stream_slots,
                                       static_cast<std::size_t>(flint::kFlintExpertLimit)));
         for (std::size_t i = 0; i < wave_capacity; ++i) {
             void* pointer = nullptr;
@@ -1625,20 +1594,20 @@ struct FlintRuntime::Impl {
                 fail("cannot allocate an aligned NVMe bounce buffer");
             bounce.push_back(static_cast<std::uint8_t*>(pointer));
         }
-        if (preload_enabled && layout.resident_per_layer > 0U) {
-            preload_staging_bytes = static_cast<std::size_t>(layout.resident_per_layer) * record_bytes;
+        if (preload_enabled && quota > 0U) {
+            preload_staging_bytes = quota * record_bytes;
             preload_staging =
                 static_cast<std::uint8_t*>(palloc(preload_staging_bytes, "preload staging"));
         }
         log("expert tiers: VRAM " + std::to_string(vram_slot_count) + " slots (" +
             std::to_string((vram_slot_count * record_bytes) >> 20U) + " MiB: quota " +
-            std::to_string(layout.resident_per_layer) + "/layer x " +
+            std::to_string(quota) + "/layer x " +
             std::to_string(moe_layers.size()) + " MoE = " +
-            std::to_string(layout.resident_per_layer * moe_layers.size()) +
+            std::to_string(layout.resident_total()) +
             " resident + " + std::to_string(layout.stream_slots) +
             " streaming; " +
-            (layout.resident_per_layer >= flint::kFlintTopK ? "all selected ranks resident"
-                                                            : "selected ranks overflow to stream") +
+            (quota >= flint::kFlintTopK ? "all selected ranks resident"
+                                        : "selected ranks overflow to stream") +
             "), RAM " + std::to_string(ram_slots.size()) + " slots (" +
             std::to_string((ram_slots.size() * record_bytes) >> 20U) + " MiB) of " +
             std::to_string(total_experts) + " experts (" +
@@ -1803,13 +1772,12 @@ struct FlintRuntime::Impl {
         }
         // The pool's contents stay authoritative: a promoted expert keeps its
         // RAM copy, so it is still RAM-tier in the cache above.
+        const auto keys = tiers.keys();
         for (std::size_t index = 0; index < pool.size(); ++index) {
             const auto& slot = pool[index];
             if (slot.key < 0 || !slot.live) continue;
-            const std::size_t layer = static_cast<std::size_t>(slot.key) /
-                                      static_cast<std::size_t>(flint::kFlintCacheStreamStride);
-            const std::size_t expert = static_cast<std::size_t>(slot.key) %
-                                       static_cast<std::size_t>(flint::kFlintCacheStreamStride);
+            const auto layer = static_cast<std::size_t>(keys.layer_of(slot.key));
+            const std::size_t expert = keys.expert_of(slot.key);
             if (layer >= static_cast<std::size_t>(layers_count) || expert >= static_cast<std::size_t>(experts))
                 continue;
             const void* base = vram_arena + (tiers_slot_count + index) * record_bytes;
@@ -2356,9 +2324,8 @@ struct FlintRuntime::Impl {
                 else ++metrics.ram_hits;
                 // Usefulness of the prefetch pool: was this selection served
                 // by a live promoted slot? (The quota is not counted.)
-                const auto pooled = pool_index.find(static_cast<std::int64_t>(layer) *
-                                                        flint::kFlintCacheStreamStride +
-                                                    expert);
+                const auto pooled =
+                    pool_index.find(tiers.keys().key(layer, static_cast<std::uint32_t>(expert)));
                 if (pooled != pool_index.end() && pool[static_cast<std::size_t>(pooled->second)].live)
                     ++fast_pool_hits;
                 mask(current, layer, expert);
@@ -2383,16 +2350,15 @@ struct FlintRuntime::Impl {
     // next tokens. All copies ride the copy stream, so they overlap the token
     // that follows.
     void maintain_fast_cache() {
+        const auto keys = tiers.keys();
         if (!pending_flips.empty() && dev::event_query(copy_batch_event)) {
             for (const auto& [key, index] : pending_flips) {
                 auto& slot = pool[static_cast<std::size_t>(index)];
                 slot.pending = false;
                 slot.live = true;
                 slot.use = ++fast_pool_clock;
-                const std::size_t layer = static_cast<std::size_t>(key) /
-                                          static_cast<std::size_t>(flint::kFlintCacheStreamStride);
-                const std::size_t expert = static_cast<std::size_t>(key) %
-                                           static_cast<std::size_t>(flint::kFlintCacheStreamStride);
+                const auto layer = static_cast<std::size_t>(keys.layer_of(key));
+                const std::size_t expert = keys.expert_of(key);
                 const void* base = vram_arena + (tiers_slot_count + static_cast<std::size_t>(index)) *
                                                     record_bytes;
                 auto& entry = weight_shadow[layer * static_cast<std::size_t>(experts) + expert];
@@ -2411,9 +2377,9 @@ struct FlintRuntime::Impl {
         // (built by classify_fast_routes()).
         const auto& selected = fast_current_selection;
         const auto& predicted = fast_prev_selection;
-        const auto in_set = [](const std::vector<std::uint64_t>& bits, std::int64_t key) {
-            const auto layer = static_cast<int>(key / flint::kFlintCacheStreamStride);
-            const auto expert = static_cast<int>(key % flint::kFlintCacheStreamStride);
+        const auto in_set = [keys](const std::vector<std::uint64_t>& bits, std::int64_t key) {
+            const int layer = keys.layer_of(key);
+            const auto expert = static_cast<int>(keys.expert_of(key));
             if (layer < 0 || layer * 4 + 4 > static_cast<int>(bits.size())) return false;
             return (bits[static_cast<std::size_t>(layer) * 4U +
                         static_cast<std::size_t>(expert >> 6)] &
@@ -2443,9 +2409,7 @@ struct FlintRuntime::Impl {
                                                      static_cast<std::size_t>(top_k) +
                                                  static_cast<std::size_t>(rank)];
                 if (expert < 0 || expert >= experts) continue;
-                const std::int64_t key = static_cast<std::int64_t>(layer) *
-                                             flint::kFlintCacheStreamStride +
-                                         expert;
+                const std::int64_t key = keys.key(layer, static_cast<std::uint32_t>(expert));
                 if (pool_index.find(key) != pool_index.end()) continue;
                 if (!selected_before(key)) continue;
                 const std::size_t tier_index = static_cast<std::size_t>(layer) *
@@ -2468,10 +2432,8 @@ struct FlintRuntime::Impl {
                         const auto& slot = pool[candidate];
                         if (!slot.live || slot.pending) continue;
                         if (slot.use >= oldest) continue;
-                        const auto victim_layer = static_cast<std::size_t>(slot.key) /
-                                                  static_cast<std::size_t>(flint::kFlintCacheStreamStride);
-                        const auto victim_expert = static_cast<std::size_t>(slot.key) %
-                                                   static_cast<std::size_t>(flint::kFlintCacheStreamStride);
+                        const auto victim_layer = static_cast<std::size_t>(keys.layer_of(slot.key));
+                        const std::size_t victim_expert = keys.expert_of(slot.key);
                         const int victim_ram = tiers.ram_slot_of(static_cast<int>(victim_layer),
                                                                  static_cast<std::uint32_t>(victim_expert));
                         // Without a RAM copy the victim's slot is its only
@@ -2482,10 +2444,8 @@ struct FlintRuntime::Impl {
                     }
                     if (index < 0) break;
                     auto& victim = pool[static_cast<std::size_t>(index)];
-                    const auto victim_layer = static_cast<std::size_t>(victim.key) /
-                                              static_cast<std::size_t>(flint::kFlintCacheStreamStride);
-                    const auto victim_expert = static_cast<std::size_t>(victim.key) %
-                                               static_cast<std::size_t>(flint::kFlintCacheStreamStride);
+                    const auto victim_layer = static_cast<std::size_t>(keys.layer_of(victim.key));
+                    const std::size_t victim_expert = keys.expert_of(victim.key);
                     const int victim_ram = tiers.ram_slot_of(static_cast<int>(victim_layer),
                                                              static_cast<std::uint32_t>(victim_expert));
                     const void* base = ram_device[static_cast<std::size_t>(victim_ram)];
@@ -2573,16 +2533,15 @@ struct FlintRuntime::Impl {
         // Classify, admit and claim every slot this layer needs before any
         // bytes move. The policy keeps the resident quota and RAM exclusive
         // and names the demotions those admissions cause.
-        flint::FlintExpertTiers::Placement placement;
-        if (!tiers.place(layer_index,
-                         std::span<const std::uint32_t>(decision.ids, flint::kFlintTopK),
-                         placement))
+        auto& placement = decode_placement;
+        if (!tiers.place_selected(layer_index,
+                                  std::span<const std::uint32_t>(decision.ids, flint::kFlintTopK),
+                                  placement))
             fail("host expert cache cannot place the selected experts");
         // Demote quota victims on the compute stream, before the new expert is
         // uploaded over that slot.
         profile.mark(ProfileSlot::Copy);
-        for (std::size_t index = 0; index < placement.demotion_count; ++index) {
-            const auto& demotion = placement.demotions[index];
+        for (const auto& demotion : placement.demotions) {
             const auto* source =
                 vram_arena + static_cast<std::size_t>(demotion.from_vram) * record_bytes;
             auto* destination = ram_slots[static_cast<std::size_t>(demotion.to_ram)];
@@ -2597,7 +2556,7 @@ struct FlintRuntime::Impl {
         int read_count = 0;
         bool host_write_pending = false;
         for (std::uint32_t rank = 0; rank < flint::kFlintTopK; ++rank) {
-            const auto& planned = placement.ranks[rank];
+            const auto& planned = placement.entries[rank];
             ++metrics.expert_requests;
             if (planned.vram_hit) {
                 ++metrics.vram_hits;
@@ -2639,7 +2598,7 @@ struct FlintRuntime::Impl {
         // copy-pending so a host write into it synchronizes first.
         profile.mark(ProfileSlot::Copy);
         for (std::uint32_t rank = 0; rank < flint::kFlintTopK; ++rank) {
-            const auto& planned = placement.ranks[rank];
+            const auto& planned = placement.entries[rank];
             if (planned.vram_hit) continue;
             upload_expert(planned.ram_slot, planned.vram_slot);
             profile.count_launch(ProfileSlot::Copy);
@@ -2663,7 +2622,7 @@ struct FlintRuntime::Impl {
         for (std::uint32_t rank = 0; rank < flint::kFlintTopK; ++rank) {
             const auto* weight =
                 vram_arena +
-                static_cast<std::size_t>(placement.ranks[rank].vram_slot) * record_bytes;
+                static_cast<std::size_t>(placement.entries[rank].vram_slot) * record_bytes;
             const auto& record = checkpoint.experts[
                 static_cast<std::size_t>(layer_index) * static_cast<std::size_t>(experts) +
                 decision.ids[rank]];
@@ -2702,8 +2661,7 @@ struct FlintRuntime::Impl {
     // Reads run on the IO pool while the previous wave's kernels execute; the
     // demotions and uploads are enqueued after them on the compute stream, so
     // a slot this wave recycles is never overwritten before its rows finish.
-    void load_wave(int layer_index, const flint::PrefillWave& wave,
-                   flint::FlintExpertTiers::WavePlacement& placement) {
+    void load_wave(int layer_index, const ExpertWave& wave, ExpertTierCache::Placement& placement) {
         // `prefill_gpu_misses` is the layer's miss list minus the experts the
         // CPU owns for this chunk; `prefill_pin_keys` keeps their RAM records
         // off this wave's eviction path while the CPU reads them.
@@ -2711,10 +2669,9 @@ struct FlintRuntime::Impl {
                                                           wave.count);
         const std::span<const std::int64_t> pinned(prefill_pin_keys.data(),
                                                    prefill_pin_keys.size());
-        if (!tiers.place_wave(layer_index, wave_experts, wave.first_rank, placement, pinned))
+        if (!tiers.place(layer_index, wave_experts, wave.first_rank, placement, pinned))
             fail("host expert cache cannot place a prefill wave");
-        for (std::size_t index = 0; index < placement.demotion_count; ++index) {
-            const auto& demotion = placement.demotions[index];
+        for (const auto& demotion : placement.demotions) {
             const auto* source =
                 vram_arena + static_cast<std::size_t>(demotion.from_vram) * record_bytes;
             auto* destination = ram_slots[static_cast<std::size_t>(demotion.to_ram)];
@@ -2857,9 +2814,7 @@ struct FlintRuntime::Impl {
                 if (ram < 0) continue;
                 prefill_cpu_experts.push_back(expert);
                 prefill_cpu_member[expert] = 1U;
-                prefill_pin_keys.push_back(
-                    static_cast<std::int64_t>(layer_index) * flint::kFlintCacheStreamStride +
-                    static_cast<std::int64_t>(expert));
+                prefill_pin_keys.push_back(tiers.keys().key(layer_index, expert));
                 cpu_rows += rows;
             }
         }
@@ -3057,13 +3012,13 @@ struct FlintRuntime::Impl {
         }
         run_group();
         prefill_profile.count_launch(ProfileSlot::PrefillResident, 3U);
-        tiers.begin_layer(layer_index);
+        tiers.begin_pass(layer_index);
 
-        const auto layout = tiers.layout();
-        flint::plan_prefill_waves(prefill_gpu_misses.size(), layout.resident_per_layer,
-                                  layout.stream_slots, waves);
-        flint::FlintExpertTiers::WavePlacement current;
-        flint::FlintExpertTiers::WavePlacement next;
+        const auto& layout = tiers.layout();
+        plan_expert_waves(prefill_gpu_misses.size(), layout.resident_admissions(layer_index),
+                          layout.stream_slots, static_cast<std::size_t>(experts), waves);
+        auto& current = wave_current;
+        auto& next = wave_next;
         if (!waves.empty()) {
             prefill_profile.mark(ProfileSlot::PrefillUpload);
             load_wave(layer_index, waves.front(), current);
@@ -3086,7 +3041,7 @@ struct FlintRuntime::Impl {
                 if (index + 1U >= waves.size()) break;
                 // Everything this layer protected so far has been computed.
                 prefill_profile.mark(ProfileSlot::PrefillUpload);
-                tiers.begin_layer(layer_index);
+                tiers.begin_pass(layer_index);
                 load_wave(layer_index, waves[index + 1U], next);
                 std::swap(current, next);
             }
@@ -3148,6 +3103,7 @@ struct FlintRuntime::Impl {
         const auto position = static_cast<int>(sequence.size());
         if (position >= static_cast<int>(max_context))
             fail("sequence exceeds maximum_context_tokens");
+        tiers.begin_token();
         profile.mark(ProfileSlot::Norms);
         dev::embedding(embed_table, vocab, static_cast<int>(token), hidden, x, stream);
         profile.count_launch(ProfileSlot::Norms);
@@ -3234,6 +3190,9 @@ struct FlintRuntime::Impl {
         // request's prefill wall time does not include them).
         const bool chunk_profiled = prefill_profile.enabled() && !all_rows;
         if (chunk_profiled) prefill_profile.begin_token();
+        // One chunk is one token boundary for the tier cache's loop
+        // retention (Flint layers run once, so this only advances the epoch).
+        tiers.begin_token();
         for (int row = 0; row < m; ++row) chunk_ids[static_cast<std::size_t>(row)] =
             static_cast<int>(tokens[static_cast<std::size_t>(row)]);
         if (!dev::copy_h2d(chunk_ids_device, chunk_ids.data(),
@@ -3554,9 +3513,7 @@ struct FlintRuntime::Impl {
     // does not have to stream its experts from NVMe.
     void preload_tiers() {
         if (!preload_enabled) return;
-        const auto& layout = tiers.layout();
-        const std::uint64_t resident_total =
-            static_cast<std::uint64_t>(layout.resident_per_layer) * moe_layers.size();
+        const std::uint64_t resident_total = tiers.layout().resident_total();
         const std::uint64_t capacity = resident_total + ram_slots.size();
         if (capacity < total_experts_count) {
             log("preload skipped: " + std::to_string(total_experts_count) +
@@ -3568,7 +3525,7 @@ struct FlintRuntime::Impl {
         std::vector<std::uint32_t> all_experts(static_cast<std::size_t>(experts));
         for (std::size_t expert = 0; expert < all_experts.size(); ++expert)
             all_experts[expert] = static_cast<std::uint32_t>(expert);
-        std::vector<flint::FlintExpertTiers::PreloadSlot> slots;
+        std::vector<ExpertTierCache::PreloadSlot> slots;
         std::uint64_t loaded = 0;
         for (const int layer : moe_layers) {
             if (!tiers.preload_layer(layer, all_experts, slots))
@@ -4136,7 +4093,7 @@ FlintGenerationResult FlintRuntime::generate_chat_stream(
             static_cast<unsigned long long>(metric.ram_hits),
             static_cast<unsigned long long>(metric.ssd_reads),
             static_cast<double>(metric.ssd_bytes) / static_cast<double>(1ULL << 30U),
-            runtime.tiers.layout().resident_per_layer,
+            static_cast<std::size_t>(runtime.tiers.layout().max_quota()),
             static_cast<unsigned long long>(metric.substitutions),
             runtime.substitution_mode == flint::SubstitutionMode::Vram
                 ? "vram"

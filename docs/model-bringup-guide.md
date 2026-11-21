@@ -119,7 +119,9 @@ mechanisms that looked DeepSeek-private turned out to be generic with a
 degenerate caller: `enqueue_moe` takes a `rows` argument that three models
 passed as `1U`; `upload` takes an `UploadCompletion` that one caller ever set
 to `Deferred`; `numa_bind_range` and the CPU-pinned `HostWorkerPool` had one
-caller between them. Follow the call graph, not the file name — reasoning from
+caller between them. Routed-expert offloading across VRAM, pinned RAM and
+NVMe is `strata/engine/expert_tiers.hpp` ([expert-tiers.md](expert-tiers.md)),
+not something to copy out of Flint. Follow the call graph, not the file name — reasoning from
 model-named *files* to model-private *capability* is an expensive category
 error.
 
