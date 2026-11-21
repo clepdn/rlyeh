@@ -24,7 +24,27 @@ backend is not needed. Both programs use the BPE tokenizer from the GGUF and
 render the native chat template. The HTTP server exposes the same tokenizer
 for `/v1/tokenize` and logprobs. Reasoning effort accepts `none`, `minimal`,
 `low`, `medium`, `high`, `xhigh`, or `max`; omitted uses the checkpoint template's
-default. Images and protocol-level tool calling are not supported by this runtime.
+default. Images are not supported by this runtime.
+
+### OpenAI tool calling
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{
+    "model":"inkling2", "max_tokens":72, "temperature":0, "reasoning_effort":"none",
+    "messages":[{"role":"user","content":"What is the current temperature in Paris? Use get_weather."}],
+    "tools":[{"type":"function","function":{"name":"get_weather",
+      "description":"Get the current temperature in Celsius in a city.",
+      "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],
+    "tool_choice":"auto"
+  }'
+```
+
+The client can replay the returned assistant message and append a `tool`
+message with the returned `tool_call_id` to get a final answer. Set
+`"stream":true` for SSE tool deltas; by default, a turn can return multiple
+calls. For named and required choices and malformed arguments, see
+[server tool calling](../server.md#tool-calling).
 
 ## Placement and measurements
 

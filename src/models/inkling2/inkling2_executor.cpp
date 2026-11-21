@@ -62,7 +62,7 @@ public:
                                            const TokenStreamCallback& on_token) override {
         GenerationResult result;
         Inkling2ChatOptions chat;
-        chat.tools = options.tools; // native template, even before protocol tool parsing is enabled
+        chat.tools = options.tools;
         if (!options.reasoning_effort.empty()) {
             auto parsed = inkling2_effort_from_name(options.reasoning_effort);
             if (!parsed.ok()) {
@@ -112,6 +112,7 @@ public:
         const auto text_tag = tokenizer_.token_id(kText);
         const auto thinking_tag = tokenizer_.token_id(kThinking);
         const auto end_tag = tokenizer_.token_id(kEndMessage);
+        const bool keep_frames = !options.tools.empty();
         bool thinking = false;
         for (std::uint32_t i = 0; i < options.maximum_new_tokens; ++i) {
             auto sampled = sample_logits(runtime_.logits(), options.sampling,
@@ -129,10 +130,12 @@ public:
             result.generated_token_ids.push_back(token);
             if (options.sampling.return_logprobs) result.logprobs.push_back(std::move(sampled));
 
-            // Strip text framing; retain thinking delimiters for the registered
-            // ReasoningFormat. Do not drop other content kinds (e.g. tool calls).
+            // The tool protocol needs the model header (before the function
+            // name) and end_message to find each invocation. With no tools,
+            // keep the existing plain-text + reasoning stream.
             const auto id = static_cast<std::int32_t>(token);
-            if (id != model_tag && id != text_tag && (id != end_tag || thinking)) {
+            if (keep_frames ||
+                (id != model_tag && id != text_tag && (id != end_tag || thinking))) {
                 auto piece = tokenizer_.decode_token(token);
                 if (!piece.ok()) {
                     result.errors = std::move(piece.errors);
@@ -167,7 +170,8 @@ const ModelRegistrar registrar{{
     RuntimeModel::Inkling2, "Inkling 2 Mini", "inkling2", PlacementModel::Inkling2,
     false, true, false, false,
     ReasoningFormat{kThinking, kEndMessage, false, "none,minimal,low,medium,high,xhigh,max"},
-    []() -> std::unique_ptr<ModelExecutor> { return std::make_unique<Inkling2Executor>(); }, false, true}};
+    []() -> std::unique_ptr<ModelExecutor> { return std::make_unique<Inkling2Executor>(); },
+    ToolCallFormat::NamedJson, true}};
 
 }  // namespace
 }  // namespace strata
