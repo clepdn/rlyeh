@@ -187,8 +187,10 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
             bool skewed, std::mt19937& rng) {
     const int experts = static_cast<int>(bank.records.size()), routes = tokens * kMoeTop;
     auto records = bank.records;
+    // Null/unused entries fill the full router table outside the fixture bank.
+    records.resize(kMoeExperts);
     // Check both forms of inactive work: a null group and omitted routes.
-    if (skewed) records.back().down = nullptr;
+    if (skewed) records[experts - 1].down = nullptr;
     std::vector<int> ids(routes);
     if (skewed) {
         for (auto& id : ids) id = rng() % 8 ? 0 : -1;
@@ -204,11 +206,18 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
         }
     }
     const Schedule schedule(records, ids, rng);
-    Buffer<MoeGroup> groups(schedule.groups.size());
+    Buffer<MoeGroup> groups(skewed ? schedule.groups.size() : kMoeExperts);
     Buffer<int> listed(schedule.route_list.size());
+    Buffer<MoeExpert> table(kMoeExperts);
+    Buffer<int> device_ids(routes);
     Buffer<MoeExpert> selected(schedule.selected.size());
-    groups.put(schedule.groups);
-    listed.put(schedule.route_list);
+    if (skewed) {
+        groups.put(schedule.groups);
+        listed.put(schedule.route_list);
+    } else {
+        table.put(records);
+        device_ids.put(ids);
+    }
     selected.put(schedule.selected);
     std::vector<float> input(std::size_t(tokens) * kMoeHidden);
     fill_input(input, rng);
@@ -223,11 +232,38 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
     if (!moe_project(access, x.device(), tokens, 4.0F, 25.0F, reference.workspace(), {}, stream.s, error)) {
         throw std::runtime_error(error);
     }
-    if (!moe_project_grouped(format, groups.device(), static_cast<int>(schedule.groups.size()), schedule.max_count,
-                             listed.device(), x.device(), tokens, 4.0F, 25.0F, grouped.workspace(), stream.s, error)) {
+    if (!skewed && !moe_build_groups(table.device(), device_ids.device(), tokens, groups.device(),
+                                    listed.device(), stream.s, error)) {
+        throw std::runtime_error(error);
+    }
+    const int group_count = skewed ? static_cast<int>(schedule.groups.size()) : kMoeExperts;
+    const int bound = skewed ? schedule.max_count : tokens;
+    if (!moe_project_grouped(format, groups.device(), group_count, bound, listed.device(), x.device(), tokens,
+                             4.0F, 25.0F, grouped.workspace(), stream.s, error)) {
         throw std::runtime_error(error);
     }
     cuda_ok(cudaStreamSynchronize(stream.s));
+    if (!skewed) {
+        std::vector<MoeGroup> got_groups(kMoeExperts);
+        std::vector<int> got_routes(routes);
+        cuda_ok(cudaMemcpy(got_groups.data(), groups.device(), sizeof(MoeGroup) * kMoeExperts, cudaMemcpyDeviceToHost));
+        cuda_ok(cudaMemcpy(got_routes.data(), listed.device(), sizeof(int) * routes, cudaMemcpyDeviceToHost));
+        int i = 0;
+        for (int e = 0; e < kMoeExperts; ++e) {
+            const auto& group = got_groups[e];
+            const auto& record = records[e];
+            REQUIRE(group.expert.gate_up == record.gate_up);
+            REQUIRE(group.expert.down == record.down);
+            REQUIRE(group.expert.gate_up_scale == record.gate_up_scale);
+            REQUIRE(group.expert.down_scale == record.down_scale);
+            REQUIRE(group.begin == i);
+            for (int r = 0; r < routes; ++r) {
+                if (ids[r] == e) REQUIRE(got_routes[i++] == r);
+            }
+            REQUIRE(group.count == i - group.begin);
+        }
+        REQUIRE(i == routes);
+    }
     const std::string label = std::to_string(tokens) + (bank.layout.nv ? " NVFP4" : " Q5_K/Q8_0") +
                               (mapped ? " mapped" : " VRAM") + (skewed ? " skewed " : " random ");
     compare(reference.situ.device(), grouped.situ.device(), std::size_t(routes) * kMoeIntermediate, label + "SiTU");

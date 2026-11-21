@@ -196,6 +196,7 @@ __global__ void project_grouped(const MoeGroup* groups, const int* route_list, c
         if (threadIdx.x < kNvValues) values[threadIdx.x] = kNvLut[threadIdx.x];
     }
     const MoeGroup group = groups[blockIdx.y];
+    if (group.count == 0) return;
     const int first = blockIdx.x * kRows;
     const auto& expert = group.expert;
     if (!expert.gate_up || !expert.down) return;
@@ -245,6 +246,82 @@ __global__ void project_grouped(const MoeGroup* groups, const int* route_list, c
     }
 }
 
+constexpr int kBuildThreads = 128;
+constexpr int kBuildWarps = kBuildThreads / kWarp;
+constexpr unsigned kFullWarp = 0xffffffffu;
+
+__device__ int subgroup_sum(int x) {
+#pragma unroll
+    for (int i = kWarp / 2; i > 0; i /= 2) x += __shfl_down_sync(kFullWarp, x, i);
+    return x;
+}
+
+// Count and partition in separate launches, using the output groups as
+// intermediate storage. Each reader sees cacheable, contiguous IDs. The work
+// is O(experts * routes), with no scratch besides the caller's outputs.
+__global__ void count_groups(const MoeExpert* table, const int* ids, int routes,
+                             MoeGroup* groups) {
+    __shared__ int totals[kBuildWarps];
+    const int expert = blockIdx.x;
+    const int lane = threadIdx.x % kWarp;
+    int count = 0;
+    for (int r = threadIdx.x; r < routes; r += kBuildThreads) count += ids[r] == expert;
+    count = subgroup_sum(count);
+    if (lane == 0) totals[threadIdx.x / kWarp] = count;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int total = 0;
+#pragma unroll
+        for (int i = 0; i < kBuildWarps; ++i) total += totals[i];
+        groups[expert] = {table[expert], 0, total};
+    }
+}
+
+__global__ void partition_routes(const int* ids, int routes, MoeGroup* groups, int* route_list) {
+    __shared__ int begin;
+    __shared__ int totals[kBuildWarps];
+    const int expert = blockIdx.x;
+    const int warp = threadIdx.x / kWarp;
+    const int lane = threadIdx.x % kWarp;
+    if (warp == 0) {
+        int prefix = 0;
+        for (int e = lane; e < expert; e += kWarp) prefix += groups[e].count;
+        prefix = subgroup_sum(prefix);
+        if (lane == 0) {
+            begin = prefix;
+            groups[expert].begin = prefix;
+        }
+    }
+    if (groups[expert].count == 0) return;
+
+    // Give each warp a contiguous, aligned slice. Once the four counts are
+    // known, the warp prefix + ballot rank gives stable route order without
+    // atomics or barriers between the chunks of a slice.
+    const int span = ((routes + kBuildThreads - 1) / kBuildThreads) * kWarp;
+    const int first = warp * span;
+    const int end = min(routes, first + span);
+    int count = 0;
+    for (int r = first; r < end; r += kWarp) {
+        const int idx = r + lane;
+        count += idx < end && ids[idx] == expert;
+    }
+    count = subgroup_sum(count);
+    if (lane == 0) totals[warp] = count;
+    __syncthreads();
+
+    int cursor = begin;
+#pragma unroll
+    for (int w = 0; w < kBuildWarps; ++w) cursor += w < warp ? totals[w] : 0;
+    const unsigned peers = (1u << lane) - 1u;
+    for (int r = first; r < end; r += kWarp) {
+        const int idx = r + lane;
+        const bool member = idx < end && ids[idx] == expert;
+        const unsigned matches = __ballot_sync(kFullWarp, member);
+        if (member) route_list[cursor + __popc(matches & peers)] = idx;
+        cursor += __popc(matches);
+    }
+}
+
 bool aligned(const void* p, std::size_t n) {
     return p != nullptr && reinterpret_cast<std::uintptr_t>(p) % n == 0;
 }
@@ -284,7 +361,7 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
     }
     if ((!nv && format != MoeExpertFormat::Q5K_Q8_0) || tokens <= 0 || tokens > kMoeMaxBatch ||
         group_count <= 0 || group_count > kMoeExperts || max_count <= 0 ||
-        max_count > tokens * kMoeTop - group_count + 1 ||
+        max_count > tokens * kMoeTop ||
         !aligned(groups, alignof(MoeGroup)) || !aligned(route_list, alignof(int)) ||
         !aligned(x, 16) || !aligned(w.situ, 16) || !aligned(w.down, 4) ||
         !(std::isfinite(beta) && beta > 0.0F) || !(std::isfinite(linear_beta) && linear_beta > 0.0F)) {
@@ -298,6 +375,22 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
     }
     if (nv) return project<true, 2>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
     return project<false, 2>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
+}
+
+bool moe_build_groups(const MoeExpert* table, const int* ids, int tokens, MoeGroup* groups,
+                      int* route_list, void* stream, std::string& error) {
+    if (tokens <= 0 || tokens > kMoeMaxBatch || !aligned(table, alignof(MoeExpert)) ||
+        !aligned(ids, alignof(int)) || !aligned(groups, alignof(MoeGroup)) ||
+        !aligned(route_list, alignof(int))) {
+        error = "invalid Inkling 2 grouped MoE build arguments";
+        return false;
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    const int routes = tokens * kMoeTop;
+    count_groups<<<kMoeExperts, kBuildThreads, 0, s>>>(table, ids, routes, groups);
+    if (!launch_status(error, "Inkling 2 count MoE groups")) return false;
+    partition_routes<<<kMoeExperts, kBuildThreads, 0, s>>>(ids, routes, groups, route_list);
+    return launch_status(error, "Inkling 2 partition MoE routes");
 }
 
 }  // namespace strata::inkling2

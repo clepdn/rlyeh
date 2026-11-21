@@ -104,9 +104,10 @@ struct MoeGroup {
 
 // Project only the listed routes into workspace.situ and workspace.down. Each
 // expert may appear in at most one group per call. Device groups describe
-// disjoint, nonempty ranges of route_list, and each listed flat route index
-// (token * kMoeTop + rank) must be unique and in bounds. max_count is the
-// largest group count, or 0 for an empty call. Groups with either matrix
+// disjoint ranges of route_list, and each listed flat route index
+// (token * kMoeTop + rank) must be unique and in bounds. max_count is an
+// upper bound on group counts (e.g. tokens for distinct top-k IDs), or 0 if
+// group_count is 0. Empty groups and groups with either matrix
 // pointer null are skipped; the other records follow the alignment/lifetime
 // requirements of moe_project.
 // Unlisted routes are left untouched. No allocation or synchronization.
@@ -115,5 +116,14 @@ struct MoeGroup {
                                        const float* x, int tokens, float beta, float linear_beta,
                                        const MoeWorkspace& workspace, void* stream,
                                        std::string& error);
+
+// Stable expert-major partition of the router's flat IDs. Device table and
+// groups both have kMoeExperts entries; ids and route_list have tokens*kMoeTop
+// entries. IDs must be in [0, kMoeExperts). Writes every group in expert order,
+// including empty groups, and its route indices in ascending order. Arrays must
+// not overlap. No allocation or synchronization.
+[[nodiscard]] bool moe_build_groups(const MoeExpert* table, const int* ids, int tokens,
+                                    MoeGroup* groups, int* route_list, void* stream,
+                                    std::string& error);
 
 }  // namespace strata::inkling2
