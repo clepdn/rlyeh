@@ -243,12 +243,13 @@ TEST_CASE("runtime session cannot generate before initialization") {
 // must report the same "not initialized" error every model gets from a
 // session that was never touched, not silently produce output or crash.
 TEST_CASE("initialization failure leaves generation disabled, all models") {
-    constexpr std::array<strata::RuntimeModel, 9> models{
+    constexpr std::array<strata::RuntimeModel, 10> models{
         strata::RuntimeModel::Glm52,     strata::RuntimeModel::Glm53,
         strata::RuntimeModel::DeepSeekV4,
         strata::RuntimeModel::Gemma4,    strata::RuntimeModel::Laguna,
         strata::RuntimeModel::Inkling,   strata::RuntimeModel::KimiK3,
         strata::RuntimeModel::Qwen4Exp,  strata::RuntimeModel::Flint,
+        strata::RuntimeModel::Inkling2,
     };
     for (const auto model : models) {
         strata::RuntimeSession runtime;
@@ -315,9 +316,9 @@ TEST_CASE("generation metrics can express reuse fields as not applicable") {
 // because "unhandled runtime model: 0" is still a failure and an
 // uninitialized session still says "not initialized".
 TEST_CASE("every model is registered, which is what --whole-archive buys") {
-    REQUIRE(strata::registered_models().size() == 9U);
+    REQUIRE(strata::registered_models().size() == 10U);
     for (const auto* cli_name : {"glm", "glm53", "deepseek", "gemma4", "kimi-k3",
-                                 "laguna", "inkling", "qwen4exp", "flint"}) {
+                                 "laguna", "inkling", "qwen4exp", "flint", "inkling2"}) {
         const auto* found = strata::find_model_by_cli_name(cli_name);
         REQUIRE(found != nullptr);
         REQUIRE(found->make != nullptr);

@@ -1153,6 +1153,7 @@ struct OpenCheckpoints {
         case PlacementModel::Qwen4Exp:
             break;
         case PlacementModel::Flint:
+        case PlacementModel::Inkling2:
             break;
     }
     ParseResult<PlacementInventory> result;
@@ -1189,6 +1190,8 @@ struct OpenCheckpoints {
             // config.json's max_position_embeddings. The runtime's own context
             // argument sizes the KV caches; planning does not preselect them.
             return 262144U;
+        case PlacementModel::Inkling2:
+            return 1048576U; // GGUF context length; allocate only the requested capacity
     }
     return 0U;
 }
@@ -1279,6 +1282,10 @@ PlacementPlanResult plan_model_placement_impl(const PlacementRequest& request,
             // load and reports them; there is no planner inventory yet.
             result.errors.emplace_back(
                 "qwen4exp places its own tiers at load; no placement inventory");
+            return result;
+        case PlacementModel::Inkling2:
+            result.errors.emplace_back(
+                "inkling2 loads its spine in VRAM and experts in pinned RAM; no placement inventory");
             return result;
         case PlacementModel::Flint:
             // Flint also sizes its VRAM/RAM/NVMe expert tiers at load from the

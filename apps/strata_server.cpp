@@ -501,9 +501,9 @@ std::string token_logprobs_json(
 class ApiServer {
 public:
     ApiServer(const Options& options, strata::RuntimeSession& runtime,
-              strata::ModelTokenizer tokenizer,
+              const strata::ModelTokenizer& tokenizer,
               strata::ReasoningFormat reasoning, bool accepts_tools)
-        : options_(options), runtime_(runtime), tokenizer_(std::move(tokenizer)),
+        : options_(options), runtime_(runtime), tokenizer_(tokenizer),
           reasoning_(reasoning), accepts_tools_(accepts_tools) {}
 
     void handle(int socket, const HttpRequest& http) {
@@ -1157,7 +1157,7 @@ private:
 
     const Options& options_;
     strata::RuntimeSession& runtime_;
-    strata::ModelTokenizer tokenizer_;
+    const strata::ModelTokenizer& tokenizer_;
     strata::ReasoningFormat reasoning_{};
     bool accepts_tools_{};
     std::atomic<std::uint64_t> request_id_{};
@@ -1773,17 +1773,27 @@ int main(int argc, char** argv) {
         return resolved.value.plan.fits ? 0 : 1;
     }
 
-    auto tokenizer = strata::ModelTokenizer::load(
-        (std::filesystem::path(options.model) / "tokenizer.json").string());
-    if (!tokenizer.ok()) {
-        for (const auto& error : tokenizer.errors) std::cerr << "error: " << error << '\n';
-        return 1;
+    std::optional<strata::ModelTokenizer> json_tokenizer;
+    if (!registration->model_path_is_gguf) {
+        auto tokenizer = strata::ModelTokenizer::load(
+            (std::filesystem::path(options.model) / "tokenizer.json").string());
+        if (!tokenizer.ok()) {
+            for (const auto& error : tokenizer.errors) std::cerr << "error: " << error << '\n';
+            return 1;
+        }
+        json_tokenizer = std::move(tokenizer.value);
     }
     strata::RuntimeSession runtime;
     std::cerr << "[startup] loading " << options.model_id << "...\n";
     const auto initialized = runtime.initialize(options.model, config);
     if (!initialized.ok()) {
         for (const auto& error : initialized.errors) std::cerr << "error: " << error << '\n';
+        return 1;
+    }
+    const auto* tokenizer = runtime.transport_tokenizer();
+    if (tokenizer == nullptr && json_tokenizer) tokenizer = &*json_tokenizer;
+    if (tokenizer == nullptr) {
+        std::cerr << "error: loaded model does not provide a transport tokenizer\n";
         return 1;
     }
     listening_socket = bind_server(options);
@@ -1796,7 +1806,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, stop_server);
     std::signal(SIGPIPE, SIG_IGN);
     std::cerr << "[ready] http://" << options.host << ':' << options.port << "\n";
-    ApiServer server(options, runtime, std::move(tokenizer.value),
+    ApiServer server(options, runtime, *tokenizer,
                      registration->reasoning, registration->accepts_tools);
     const bool concurrent_requests =
         registration->model == strata::RuntimeModel::Glm53;

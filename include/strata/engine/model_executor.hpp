@@ -36,6 +36,8 @@
 
 namespace strata {
 
+class ModelTokenizer;
+
 enum class RuntimeModel : std::uint8_t {
     Glm52,
     Glm53,
@@ -46,6 +48,7 @@ enum class RuntimeModel : std::uint8_t {
     Inkling,
     Qwen4Exp,
     Flint,
+    Inkling2,
 };
 
 struct RuntimeConfig {
@@ -205,6 +208,10 @@ public:
 
     // Image parts in a chat message are rejected above unless this is true.
     [[nodiscard]] virtual bool accepts_images() const noexcept { return false; }
+
+    // Optional checkpoint-owned tokenizer for transport endpoints. The
+    // executor owns it for the lifetime of the loaded session.
+    [[nodiscard]] virtual const ModelTokenizer* transport_tokenizer() const noexcept { return nullptr; }
 };
 
 struct ModelRegistration {
@@ -234,6 +241,8 @@ struct ModelRegistration {
     // Whether the model's chat template renders `GenerationOptions::tools` and
     // assistant tool calls, and its output carries calls the server can parse.
     bool accepts_tools{};
+    // The model path is a GGUF file rather than a checkpoint directory.
+    bool model_path_is_gguf{};
 };
 
 // Registers a model. Call once per model, from that model's own translation

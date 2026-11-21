@@ -50,6 +50,7 @@ public:
     [[nodiscard]] ParseResult<std::string> decode_token(
         std::uint32_t token) const;
 
+    [[nodiscard]] const ModelTokenizer& bpe() const noexcept { return tokenizer_; }
     [[nodiscard]] std::uint32_t vocabulary_size() const noexcept {
         return tokenizer_.vocabulary_size();
     }

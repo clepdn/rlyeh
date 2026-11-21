@@ -41,7 +41,7 @@ make check                       # build and run the test suite
 ```
 
 `--model-type` is one of `gemma4`, `deepseek`, `glm`, `glm53`, `laguna`,
-`inkling`, `kimi-k3`, `qwen4exp`, `flint`. Add `--devices 0,1` to pin GPUs, `--admission-only --json` to print
+`inkling`, `kimi-k3`, `qwen4exp`, `flint`, [`inkling2`](docs/models/inkling2.md). Add `--devices 0,1` to pin GPUs, `--admission-only --json` to print
 the placement plan without loading anything.
 
 There is also an OpenAI-compatible server (`strata-server`).

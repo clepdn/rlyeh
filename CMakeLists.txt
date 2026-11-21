@@ -204,6 +204,8 @@ add_library(strata_models STATIC
     src/models/inkling/inkling_device.cpp
     src/models/inkling/inkling_runtime.cpp
     src/models/inkling2/inkling2_checkpoint.cpp
+    src/models/inkling2/inkling2_runtime.cpp
+    src/models/inkling2/inkling2_executor.cpp
     src/models/inkling2/inkling2_tokenizer.cpp
     src/models/inkling2/inkling2_chat.cpp
     src/models/inkling2/inkling2_reference.cpp
@@ -301,13 +303,16 @@ else()
 endif()
 
 if(STRATA_HAS_INKLING2_CUDA)
+    set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device.cu)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
     set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention.cu)
 else()
+    set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device_stub.cpp)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe_stub.cpp)
     set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention_stub.cpp)
 endif()
 add_library(strata_inkling2_device STATIC
+    ${STRATA_INKLING2_RUNTIME_SOURCE}
     ${STRATA_INKLING2_MOE_SOURCE}
     ${STRATA_INKLING2_ATTENTION_SOURCE}
 )
@@ -559,6 +564,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_checkpoint.cpp
         tests/test_inkling2_moe.cpp
         tests/test_inkling2_attention.cpp
+        tests/test_inkling2_runtime.cpp
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
         tests/test_inkling2_reference.cpp

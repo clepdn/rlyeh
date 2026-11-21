@@ -35,6 +35,7 @@ public:
 
     [[nodiscard]] ValidationResult initialize(
         const std::string& model_directory, const RuntimeConfig& config);
+    [[nodiscard]] const ModelTokenizer* transport_tokenizer() const noexcept;
     [[nodiscard]] GenerationResult generate_stream(
         std::string_view prompt, std::uint32_t maximum_new_tokens,
         const TokenStreamCallback& on_token = {});
