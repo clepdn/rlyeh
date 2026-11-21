@@ -39,6 +39,7 @@ struct RuntimeProfile {
     double attention_ms{};
     double moe_ms{};          // includes mapped expert reads over PCIe
     double projection_ms{};   // subset of MoE; includes mapped expert reads
+    double gather_ms{};       // subset of projection: waiting for and gathering CPU routes
     std::uint64_t vram_bytes{};
     std::uint64_t pinned_expert_bytes{};
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)

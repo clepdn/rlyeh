@@ -103,6 +103,7 @@ struct VisitEvents {
     cudaEvent_t project_begin{};
     cudaEvent_t project_end{};
     cudaEvent_t moe_end{};
+    cudaEvent_t gather_begin{};
 };
 
 }  // namespace
@@ -313,7 +314,8 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
         for (auto& ev : s->visit_events) {
             if (!s->event(ev.attention_begin, error) || !s->event(ev.attention_end, error) ||
                 !s->event(ev.moe_begin, error) || !s->event(ev.project_begin, error) ||
-                !s->event(ev.project_end, error) || !s->event(ev.moe_end, error)) return false;
+                !s->event(ev.project_end, error) || !s->event(ev.moe_end, error) ||
+                !s->event(ev.gather_begin, error)) return false;
         }
     }
     state_ = std::move(s);
@@ -603,6 +605,7 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
         }
+        if (!s.mark(ev.gather_begin, error)) return false;
         if (hybrid) {
             gather_cpu<<<kMoeTop, 256, 0, s.stream>>>(s.box_device, s.cpu, s.seq, moe.down, s.failed);
         }
@@ -651,7 +654,8 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         for (const auto& ev : s.visit_events) {
             if (!s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error) ||
                 !s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
-                !s.sum(s.totals.projection_ms, ev.project_begin, ev.project_end, error)) return false;
+                !s.sum(s.totals.projection_ms, ev.project_begin, ev.project_end, error) ||
+                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error)) return false;
         }
     }
     return true;
@@ -664,7 +668,7 @@ std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noex
 }
 void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
-    t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = 0.0;
+    t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = 0.0;
     t.promotions = t.promoted_bytes = 0;
 }
 
