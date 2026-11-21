@@ -3,6 +3,8 @@
 #include "strata/kernels/ggml_q5_k.hpp"
 #include "strata/kernels/ggml_q8_0.hpp"
 
+#include "detail/ggml_quant_row.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -14,7 +16,6 @@
 
 namespace strata {
 
-#include "detail/ggml_quant_common.inc.cuh"
 #include "detail/ggml_quant_dequant.inc.cuh"
 #include "detail/ggml_quant_matvec.inc.cuh"
 
