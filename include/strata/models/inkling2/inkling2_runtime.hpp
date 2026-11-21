@@ -13,8 +13,27 @@ namespace strata::inkling2 {
 struct RuntimeOptions {
     int device{0};
     std::uint32_t context{2048};
-    std::uint32_t chunk{32};
+    std::uint32_t chunk{1024};  // prefill tokens per forward (grouped experts amortize over the chunk)
     bool profile{};
+    // Keep the routed expert ids of the last forward chunk (last_routes()).
+    bool record_routes{};
+    // VRAM expert cache. Experts not resident are read from mapped pinned
+    // RAM. Residency follows a decayed per-expert use count and changes only
+    // between forwards, by budgeted asynchronous copies; it never changes
+    // which experts a token uses or the bits they produce.
+    double vram_headroom_gib{0.5};       // VRAM left free after the cache
+    double expert_cache_gib{-1.0};       // < 0: all free VRAM; 0: no cache
+    std::uint32_t decode_promotions{8};  // promotions planned per decode forward
+    std::uint32_t prefill_promotions{96};// ... per prefill chunk
+    double cache_decay{0.99};            // per-token score decay
+    // Hybrid decode: CPU threads computing the non-resident routes of
+    // one-token forwards (bit-identical to the GPU); 0 reads them over PCIe.
+    std::uint32_t cpu_threads{8};
+    // Multi-token forwards group routes by expert so each expert is read
+    // once per visit (same bits as the per-route projection).
+    bool grouped_prefill{true};
+    // Fill the VRAM cache at load, whole layers by passes per token.
+    bool preload_experts{true};
 };
 
 struct RuntimeProfile {
@@ -22,8 +41,22 @@ struct RuntimeProfile {
     double attention_ms{};
     double moe_ms{};          // includes mapped expert reads over PCIe
     double projection_ms{};   // subset of MoE; includes mapped expert reads
+    double gather_ms{};       // subset of projection: waiting for and gathering CPU routes
+    double pre_attention_ms{};// stream mixes and loop controllers before attention
+    double pre_moe_ms{};      // residual update, FFN mix and norm before the router
     std::uint64_t vram_bytes{};
     std::uint64_t pinned_expert_bytes{};
+    std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
+    std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
+    std::uint64_t expert_cache_slots{};
+    std::uint64_t expert_uses{};          // routed (visit, token, rank) uses
+    std::uint64_t expert_vram_uses{};     // ... served from the VRAM cache
+    std::uint64_t promotions{};
+    std::uint64_t promoted_bytes{};
+    std::uint64_t cpu_routes{};           // routes computed by the CPU workers
+    double cpu_ms{};                      // their request-to-reply time
+    double residency_ms{};                // host time planning residency between forwards
+    double launch_ms{};                   // host time enqueueing forwards (before the final wait)
 };
 
 // Optional, synchronous host checkpoint of [chunk_tokens, hidden]. Visit is
@@ -54,6 +87,9 @@ public:
     [[nodiscard]] std::uint32_t position() const noexcept;
     [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
+    // With RuntimeOptions::record_routes: the expert ids chosen by the last
+    // forward chunk, [visit][token][rank] for 48 visits, `tokens` per visit.
+    [[nodiscard]] std::span<const std::int32_t> last_routes(int& tokens) const noexcept;
 
 private:
     struct State;

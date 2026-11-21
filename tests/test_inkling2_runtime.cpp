@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <utility>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -284,4 +286,46 @@ TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") 
     };
     verify(prompt, 0);
     verify(std::span(&teacher, 1), static_cast<int>(prompt.size()));
+}
+
+TEST_CASE("Inkling 2 CUDA runtime: expert residency, CPU workers and grouped prefill keep every logit bit") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358, 149876,
+                                             171628, 181713, 150107, 13, 70646, 198};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 40; ++i) prompt.push_back(pattern[(i * 7) % pattern.size()]);
+    constexpr int decode = 8;
+    // Reference: no VRAM cache (every expert read from mapped RAM by the
+    // per-route projection), no CPU workers, no grouping.
+    auto run = [&](RuntimeOptions options) {
+        options.context = 64;
+        options.chunk = 16;  // chunks of 16, 16 and 8: grouped prefill and decode
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        std::vector<float> all;
+        std::vector<std::uint32_t> ids;
+        check(runtime.append(prompt));
+        for (int i = 0; i < decode; ++i) {
+            const auto logits = runtime.logits();
+            all.insert(all.end(), logits.begin(), logits.end());
+            const auto next = static_cast<std::uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+            ids.push_back(next);
+            check(runtime.append(std::span(&next, 1)));
+        }
+        const auto profile = runtime.profile();
+        return std::pair{all, profile};
+    };
+    const auto [reference, base] = run({.expert_cache_gib = 0.0, .cpu_threads = 0, .grouped_prefill = false,
+                                        .preload_experts = false});
+    REQUIRE(base.expert_vram_uses == 0);
+    // A small cache leaves most routes to the CPU workers; the default fills
+    // the free VRAM at load.
+    const auto [small, mixed] = run({.expert_cache_gib = 0.5});
+    REQUIRE(mixed.expert_vram_uses > 0 && mixed.cpu_routes > 0);
+    REQUIRE(small.size() == reference.size());
+    REQUIRE(std::memcmp(small.data(), reference.data(), reference.size() * sizeof(float)) == 0);
+    const auto [full, cached] = run({});
+    REQUIRE(cached.expert_vram_uses > mixed.expert_vram_uses);
+    REQUIRE(std::memcmp(full.data(), reference.data(), reference.size() * sizeof(float)) == 0);
 }

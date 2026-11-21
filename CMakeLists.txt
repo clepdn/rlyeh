@@ -147,6 +147,7 @@ add_library(strata_engine STATIC
     src/engine/chat_protocol.cpp
     src/engine/expert_record.cpp
     src/engine/expert_substitution.cpp
+    src/engine/expert_frequency.cpp
     src/engine/expert_tiers.cpp
     src/engine/load_report.cpp
     src/engine/placement.cpp
@@ -209,6 +210,8 @@ add_library(strata_models STATIC
     src/models/inkling2/inkling2_tokenizer.cpp
     src/models/inkling2/inkling2_chat.cpp
     src/models/inkling2/inkling2_reference.cpp
+    src/models/inkling2/inkling2_cpu_experts.cpp
+    src/models/inkling2/inkling2_cpu_workers.cpp
     src/models/deepseek/deepseek_manifest.cpp
     src/models/deepseek/deepseek_kv_cache.cpp
     src/models/deepseek/deepseek_attention_kv.cpp
@@ -229,6 +232,8 @@ add_library(strata_models STATIC
     src/models/glm52/checkpoint.cpp
     kernels/cpu/deepseek_fp4_expert.cpp
 )
+set_source_files_properties(src/models/inkling2/inkling2_cpu_experts.cpp
+    PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 target_include_directories(strata_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_models PUBLIC strata_engine)
 
@@ -305,6 +310,7 @@ endif()
 if(STRATA_HAS_INKLING2_CUDA)
     set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device.cu)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
+    set(STRATA_INKLING2_MOE_GROUPED_SOURCE src/models/inkling2/inkling2_moe_grouped.cu)
     set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention.cu)
 else()
     set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device_stub.cpp)
@@ -314,6 +320,7 @@ endif()
 add_library(strata_inkling2_device STATIC
     ${STRATA_INKLING2_RUNTIME_SOURCE}
     ${STRATA_INKLING2_MOE_SOURCE}
+    ${STRATA_INKLING2_MOE_GROUPED_SOURCE}
     ${STRATA_INKLING2_ATTENTION_SOURCE}
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -539,6 +546,7 @@ if(BUILD_TESTING)
         tests/test_compressed_tensors.cpp
         tests/test_cuda_backend.cpp
         tests/test_deepseek_expert_residency.cpp
+        tests/test_expert_frequency.cpp
         tests/test_expert_tiers.cpp
         tests/test_fp4_decode.cpp
         tests/test_glm52_ops.cpp
@@ -564,6 +572,8 @@ if(BUILD_TESTING)
         tests/test_inkling_checkpoint.cpp
         tests/test_inkling2_checkpoint.cpp
         tests/test_inkling2_moe.cpp
+        tests/test_inkling2_cpu_experts.cpp
+        tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling_runtime.cpp

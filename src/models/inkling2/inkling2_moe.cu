@@ -1,6 +1,7 @@
 #include "strata/models/inkling2/inkling2_moe.hpp"
 
 #include "../../../kernels/cuda/detail/ggml_quant_row.cuh"
+#include "inkling2_situ.hpp"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -13,8 +14,6 @@
 namespace strata::inkling2 {
 namespace {
 
-using ggml_quant_detail::q5_row_partial;
-using ggml_quant_detail::q8_row_partial;
 using ggml_quant_detail::warp_sum;
 
 constexpr int kWarp = 32;
@@ -136,19 +135,18 @@ bool moe_project(const MoeExpertAccess& a, const float* x, int tokens, float bet
     if (!valid_project(a, x, tokens, beta, linear_beta, w)) {
         return fail(error, "Inkling 2 MoE: invalid projection arguments");
     }
-    const auto s = static_cast<cudaStream_t>(stream);
-    const dim3 gate_up_grid(kMoeIntermediate / kWarps, tokens, kMoeTop);
-    const dim3 down_grid(kMoeHidden / kWarps, tokens, kMoeTop);
-    if (a.format == MoeExpertFormat::Nvfp4) {
-        project_gate_up<true><<<gate_up_grid, kThreads, 0, s>>>(a, x, beta, linear_beta, w, trace.gate_up);
-        if (!launch_status(error, "Inkling 2 MoE NVFP4 gate_up")) return false;
-        project_down<true><<<down_grid, kThreads, 0, s>>>(a, w);
-        return launch_status(error, "Inkling 2 MoE NVFP4 down");
+    const char* failed = "";
+    const cudaError_t status = a.format == MoeExpertFormat::Nvfp4
+        ? launch_project<true>(a, x, tokens, beta, linear_beta, w, trace.gate_up, static_cast<cudaStream_t>(stream), &failed)
+        : launch_project<false>(a, x, tokens, beta, linear_beta, w, trace.gate_up, static_cast<cudaStream_t>(stream), &failed);
+    if (status != cudaSuccess) {
+        error.assign(failed);
+        error.append(": ");
+        error.append(cudaGetErrorString(status));
+        return false;
     }
-    project_gate_up<false><<<gate_up_grid, kThreads, 0, s>>>(a, x, beta, linear_beta, w, trace.gate_up);
-    if (!launch_status(error, "Inkling 2 MoE Q5_K gate_up")) return false;
-    project_down<false><<<down_grid, kThreads, 0, s>>>(a, w);
-    return launch_status(error, "Inkling 2 MoE Q8_0 down");
+    error.clear();
+    return true;
 }
 
 bool moe_combine(const float* conv, float* history, float* out, int tokens, const MoeWorkspace& w,

@@ -50,60 +50,86 @@ struct MixInputs {
     int count{};
 };
 
-__global__ void normalize_streams(MixInputs src, float* rms, int tokens, float eps) {
-    const int t = blockIdx.x;
-    const int s = blockIdx.y;
-    const float* x = src.ptr[s] + t * kHidden;
-    float* out = rms + (s * tokens + t) * kHidden;
-    const float scale = rms_scale(x, eps);
-    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) out[i] = x[i] * scale;
-}
+// Stream mix: per stream RMS-normalize, score against the query (softmax
+// over streams, scale 1/sqrt(2304)) and blend; optional rms_rows epilogue.
+// One block per (token, query row, problem). Grid (tokens, rows,
+// problems); problem z uses queries[z] and writes result[z].
+struct MixProblem {
+    const float* queries{};
+    float* result{};
+};
+struct MixProblems {
+    MixProblem p[2];
+};
 
-__global__ void mix_scores(const float* rms, const float* queries, float* scores, int tokens) {
-    const int t = blockIdx.x;
-    const int s = blockIdx.y;
-    const int q = blockIdx.z;
-    const float* x = rms + (s * tokens + t) * kHidden;
-    const float* w = queries + q * kHidden;
-    float dot = 0.0F;
-    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) dot = fmaf(x[i], w[i], dot);
-    const float sum = block_sum(dot);
-    // 48 = sqrt(2304). The softmax is across streams, not channels.
-    if (threadIdx.x == 0) scores[(q * tokens + t) * kMaxStreams + s] = sum / 48.0F;
-}
-
-__global__ void mix_values(const float* rms, const float* scores, float* result,
-                           int tokens, int streams, int stride) {
+__global__ void mix_fused(MixInputs src, MixProblems problems, int stride, float eps,
+                          const float* norm_weight) {
     const int t = blockIdx.x;
     const int q = blockIdx.y;
+    const auto& problem = problems.p[blockIdx.z];
+    const float* w = problem.queries + q * kHidden;
+    __shared__ float scales[kMaxStreams];
+    __shared__ float scores[kMaxStreams];
+    for (int s = 0; s < src.count; ++s) {
+        const float* x = src.ptr[s] + t * kHidden;
+        const float scale = rms_scale(x, eps);
+        float dot = 0.0F;
+        for (int i = threadIdx.x; i < kHidden; i += blockDim.x) dot = fmaf(__fmul_rn(x[i], scale), w[i], dot);
+        const float sum = block_sum(dot);
+        if (threadIdx.x == 0) {
+            scales[s] = scale;
+            scores[s] = sum / 48.0F;
+        }
+        __syncthreads();
+    }
     __shared__ float prob[kMaxStreams];
     if (threadIdx.x == 0) {
-        const float* logits = scores + (q * tokens + t) * kMaxStreams;
-        float mx = logits[0];
-        for (int s = 1; s < streams; ++s) mx = fmaxf(mx, logits[s]);
+        float mx = scores[0];
+        for (int s = 1; s < src.count; ++s) mx = fmaxf(mx, scores[s]);
         float denom = 0.0F;
-        for (int s = 0; s < streams; ++s) {
-            prob[s] = expf(logits[s] - mx);
+        for (int s = 0; s < src.count; ++s) {
+            prob[s] = expf(scores[s] - mx);
             denom += prob[s];
         }
-        for (int s = 0; s < streams; ++s) prob[s] /= denom;
+        for (int s = 0; s < src.count; ++s) prob[s] /= denom;
     }
     __syncthreads();
-    float* out = result + q * stride + t * kHidden;
+    float* out = problem.result + q * stride + t * kHidden;
     for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
         float value = 0.0F;
-        for (int s = 0; s < streams; ++s) value = fmaf(prob[s], rms[(s * tokens + t) * kHidden + i], value);
+        for (int s = 0; s < src.count; ++s) {
+            value = fmaf(prob[s], __fmul_rn(src.ptr[s][t * kHidden + i], scales[s]), value);
+        }
         out[i] = value;
+    }
+    if (norm_weight) {
+        // rms_rows(out, norm_weight, out): each thread rereads its own values.
+        __syncthreads();
+        const float scale = rms_scale(out, eps);
+        for (int i = threadIdx.x; i < kHidden; i += blockDim.x) out[i] = (out[i] * scale) * norm_weight[i];
     }
 }
 
-__global__ void controller_down(const float* x, const float* m, const float* w,
-                                float* h, float eps) {
+// Up to three controllers at once (grid z): Q, K and V of a message visit.
+struct ControlProblem {
+    const float* x{};
+    const float* msg{};
+    const float* down{};
+    const float* gain{};
+    const float* forget{};
+    float* out{};
+};
+struct ControlProblems {
+    ControlProblem p[3];
+};
+
+__global__ void controller_down_multi(ControlProblems problems, float* h, int tokens, float eps) {
+    const auto& c = problems.p[blockIdx.z];
     const int t = blockIdx.x;
     const int r = blockIdx.y;
-    x += t * kHidden;
-    m += t * kHidden;
-    w += r * 2 * kHidden;
+    const float* x = c.x + t * kHidden;
+    const float* m = c.msg + t * kHidden;
+    const float* w = c.down + r * 2 * kHidden;
     float xx = 0.0F, mm = 0.0F, wx = 0.0F, wm = 0.0F;
     for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
         xx = fmaf(x[i], x[i], xx);
@@ -111,8 +137,6 @@ __global__ void controller_down(const float* x, const float* m, const float* w,
         wx = fmaf(w[i], x[i], wx);
         wm = fmaf(w[kHidden + i], m[i], wm);
     }
-    // block_sum reuses shared storage; ensure each reduction has completed
-    // its shared reads before the next invocation can replace that storage.
     xx = block_sum(xx);
     __syncthreads();
     mm = block_sum(mm);
@@ -120,25 +144,28 @@ __global__ void controller_down(const float* x, const float* m, const float* w,
     wx = block_sum(wx);
     __syncthreads();
     wm = block_sum(wm);
-    if (threadIdx.x == 0) h[t * kRank + r] = wx * rsqrtf(xx / kHidden + eps) + wm * rsqrtf(mm / kHidden + eps);
+    if (threadIdx.x == 0) {
+        h[(blockIdx.z * tokens + t) * kRank + r] =
+            wx * rsqrtf(xx / kHidden + eps) + wm * rsqrtf(mm / kHidden + eps);
+    }
 }
 
-__global__ void controller_apply(const float* x, const float* m, const float* h,
-                                 const float* gain, const float* forget, float* out) {
+__global__ void controller_apply_multi(ControlProblems problems, const float* h, int tokens) {
+    const auto& c = problems.p[blockIdx.z];
     constexpr int lanes = 32;
     const int lane = threadIdx.x % lanes;
     const int channel = blockIdx.x * (kReduction / lanes) + threadIdx.x / lanes;
     const int t = blockIdx.y;
-    h += t * kRank;
-    gain += channel * kRank;
-    forget += channel * kRank;
+    h += (blockIdx.z * tokens + t) * kRank;
+    const float* gain = c.gain + channel * kRank;
+    const float* forget = c.forget + channel * kRank;
     float g = h[lane] * gain[lane];
     float f = h[lane] * forget[lane];
     g = warp_sum(fmaf(h[lane + lanes], gain[lane + lanes], g));
     f = warp_sum(fmaf(h[lane + lanes], forget[lane + lanes], f));
     if (lane == 0) {
         const int i = t * kHidden + channel;
-        out[i] = (1.0F - tanhf(f)) * x[i] + tanhf(g) * m[i];
+        c.out[i] = (1.0F - tanhf(f)) * c.x[i] + tanhf(g) * c.msg[i];
     }
 }
 

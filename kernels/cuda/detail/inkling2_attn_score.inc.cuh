@@ -5,18 +5,34 @@ constexpr int kGroup = kHeads / kKvHeads;
 constexpr int kTileKeys = 64;
 constexpr int kSplitStride = kDim + 2;
 constexpr int kTargetSplitBlocks = 1024;
+constexpr int kMaxSplits = kTargetSplitBlocks / kKvHeads;
+// Sliding spans are at most 1024 keys, i.e. at most 16 one-tile splits.
+constexpr int kMaxSlidingSplits = kExtent / kTileKeys;
+
+struct SplitShape {
+    int splits;
+    int keys_per_split;
+};
+
+// Split partition of the keys visible to `tokens` queries starting at
+// `position`. Shared by the host (prefill) and device (decode) paths.
+__host__ __device__ constexpr SplitShape split_shape(int position, int tokens, bool full) {
+    const int span = full ? position + tokens : (position + tokens < kExtent ? position + tokens : kExtent);
+    const int split_budget = kMaxSplits / tokens > 1 ? kMaxSplits / tokens : 1;
+    const int tile_span = kTileKeys * split_budget;
+    const int keys_per_split = (1 + (span - 1) / tile_span) * kTileKeys;
+    return {1 + (span - 1) / keys_per_split, keys_per_split};
+}
 
 __device__ float warp_max(float x) {
     for (int step = 16; step > 0; step /= 2) x = fmaxf(x, __shfl_down_sync(0xffffffffU, x, step));
     return x;
 }
 
-__global__ void attention_splits(const float* q, const float* bias, const __half* keys,
-                                 const __half* values, float* partials, int start,
-                                 int slots, int splits, int keys_per_split, bool full) {
-    const int s = blockIdx.x;
-    const int t = blockIdx.y;
-    const int kv_head = blockIdx.z;
+__device__ __forceinline__ void attention_split(const float* q, const float* bias, const __half* keys,
+                                                const __half* values, float* partials, int start,
+                                                int slots, int splits, int keys_per_split, bool full,
+                                                int s, int t, int kv_head) {
     const int query = start + t;
     const int oldest = full ? 0 : max(0, query - kExtent + 1);
     const int first = oldest + s * keys_per_split;
@@ -106,13 +122,181 @@ __global__ void attention_splits(const float* q, const float* bias, const __half
     }
 }
 
-__global__ void attention_merge(const float* partials, const float* gate, float* mix,
-                                float* gated, int start, int splits, int keys_per_split, bool full) {
-    const int t = blockIdx.y;
+__global__ void attention_splits(const float* q, const float* bias, const __half* keys,
+                                 const __half* values, float* partials, int start,
+                                 int slots, int splits, int keys_per_split, bool full) {
+    attention_split(q, bias, keys, values, partials, start, slots, splits, keys_per_split, full,
+                    blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+// Decode variant of attention_split with the same arithmetic per key and per
+// output element (the same lane split, fmaf chains, warp_sum tree, tile
+// order and running rescale); it only batches independent keys per warp so
+// their loads and shuffle reductions overlap, and walks ring slots
+// incrementally instead of with a modulo per key.
+constexpr int kKeyBatch = 4;
+
+__device__ __forceinline__ void attention_split_fast(const float* q, const float* bias, const __half* keys,
+                                                     const __half* values, float* partials, int start,
+                                                     int slots, int splits, int keys_per_split, bool full,
+                                                     int s, int t, int kv_head) {
+    const int query = start + t;
+    const int oldest = full ? 0 : max(0, query - kExtent + 1);
+    const int first = oldest + s * keys_per_split;
+    if (first > query) return;
+    const int length = min(keys_per_split, query - first + 1);
+    const int thread = threadIdx.x;
+    const int lane = thread % 32;
+    const int warp = thread / 32;
+    constexpr int warps = kThreads / 32;
+    const auto head_row = (static_cast<std::size_t>(t) * kHeads + kv_head * kGroup);
+    const auto kv_offset = kv_head * kDim;
+
+    float query_components[kGroup][4];
+#pragma unroll
+    for (int h = 0; h < kGroup; ++h) {
+        const float* row = q + (head_row + h) * kDim;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) query_components[h][i] = row[2 * lane + (i / 2) * 64 + i % 2];
+    }
+
+    __shared__ float logits[kGroup][kTileKeys];
+    __shared__ float tile_max[kGroup], tile_sum[kGroup];
+    float acc[kGroup]{};
+    float running_max[kGroup] = {-INFINITY, -INFINITY, -INFINITY};
+    float running_sum[kGroup]{};
+    int tile_slot = first % slots;
+    for (int tile = 0; tile < length; tile += kTileKeys) {
+        const int count = min(kTileKeys, length - tile);
+        for (int base = warp; base < count; base += warps * kKeyBatch) {
+            float2 a[kKeyBatch], b[kKeyBatch];
+            float relative[kKeyBatch][kGroup];
+#pragma unroll
+            for (int u = 0; u < kKeyBatch; ++u) {
+                const int i = base + u * warps;
+                a[u] = b[u] = make_float2(0.0F, 0.0F);
+                if (i < count) {
+                    int slot = tile_slot + i;
+                    if (slot >= slots) slot -= slots;
+                    const auto* k = reinterpret_cast<const __half2*>(keys + static_cast<std::size_t>(slot) * kKv + kv_offset);
+                    a[u] = __half22float2(k[lane]);
+                    b[u] = __half22float2(k[32 + lane]);
+                    const int distance = min(query - (first + tile + i), kExtent);
+#pragma unroll
+                    for (int h = 0; h < kGroup; ++h) relative[u][h] = bias[(head_row + h) * kTable + distance];
+                }
+            }
+            float dot[kKeyBatch][kGroup];
+#pragma unroll
+            for (int u = 0; u < kKeyBatch; ++u) {
+#pragma unroll
+                for (int h = 0; h < kGroup; ++h) {
+                    const float* p = query_components[h];
+                    dot[u][h] = fmaf(p[0], a[u].x, fmaf(p[1], a[u].y, fmaf(p[2], b[u].x, p[3] * b[u].y)));
+                }
+            }
+#pragma unroll
+            for (int step = 16; step > 0; step /= 2) {
+#pragma unroll
+                for (int u = 0; u < kKeyBatch; ++u) {
+#pragma unroll
+                    for (int h = 0; h < kGroup; ++h) dot[u][h] += __shfl_down_sync(0xffffffffU, dot[u][h], step);
+                }
+            }
+            if (lane == 0) {
+#pragma unroll
+                for (int u = 0; u < kKeyBatch; ++u) {
+                    const int i = base + u * warps;
+                    if (i < count) {
+#pragma unroll
+                        for (int h = 0; h < kGroup; ++h) logits[h][i] = fmaf(dot[u][h], 0.08838834764831845F, relative[u][h]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < kGroup) {
+            const float a = lane < count ? logits[warp][lane] : -INFINITY;
+            const float b = lane + 32 < count ? logits[warp][lane + 32] : -INFINITY;
+            const float maximum = __shfl_sync(0xffffffffU, warp_max(fmaxf(a, b)), 0);
+            const float pa = expf(a - maximum);
+            const float pb = expf(b - maximum);
+            const float sum = warp_sum(pa + pb);
+            logits[warp][lane] = pa;
+            logits[warp][lane + 32] = pb;
+            if (lane == 0) {
+                tile_max[warp] = maximum;
+                tile_sum[warp] = sum;
+            }
+        }
+        __syncthreads();
+        float tile_value[kGroup]{};
+        const __half* column = values + kv_offset + thread;
+        if (count == kTileKeys) {
+            float v[kTileKeys];
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) {
+                int slot = tile_slot + i;
+                if (slot >= slots) slot -= slots;
+                v[i] = __half2float(column[static_cast<std::size_t>(slot) * kKv]);
+            }
+#pragma unroll
+            for (int i = 0; i < kTileKeys; ++i) {
+#pragma unroll
+                for (int h = 0; h < kGroup; ++h) tile_value[h] = fmaf(v[i], logits[h][i], tile_value[h]);
+            }
+        } else {
+            for (int i = 0; i < count; ++i) {
+                int slot = tile_slot + i;
+                if (slot >= slots) slot -= slots;
+                const float v = __half2float(column[static_cast<std::size_t>(slot) * kKv]);
+#pragma unroll
+                for (int h = 0; h < kGroup; ++h) tile_value[h] = fmaf(v, logits[h][i], tile_value[h]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < kGroup; ++h) {
+            const float next = fmaxf(running_max[h], tile_max[h]);
+            const float old = expf(running_max[h] - next);
+            const float add = expf(tile_max[h] - next);
+            acc[h] = fmaf(add, tile_value[h], old * acc[h]);
+            running_sum[h] = fmaf(add, tile_sum[h], old * running_sum[h]);
+            running_max[h] = next;
+        }
+        tile_slot += kTileKeys;
+        if (tile_slot >= slots) tile_slot -= slots;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int h = 0; h < kGroup; ++h) {
+        auto* row = partials + ((head_row + h) * splits + s) * kSplitStride;
+        row[thread] = acc[h];
+        if (thread == 0) {
+            row[kDim] = running_max[h];
+            row[kDim + 1] = running_sum[h];
+        }
+    }
+}
+
+// Decode grid: (kMaxSplits or kMaxSlidingSplits, 1, kKvHeads); blocks past
+// the position's split count exit.
+__global__ void decode_attention_splits(const float* q, const float* bias, const __half* keys,
+                                        const __half* values, float* partials, const int* position,
+                                        int slots, bool full) {
+    const int start = *position;
+    const auto shape = split_shape(start, 1, full);
+    if (static_cast<int>(blockIdx.x) >= shape.splits) return;
+    attention_split_fast(q, bias, keys, values, partials, start, slots, shape.splits, shape.keys_per_split, full,
+                    blockIdx.x, 0, blockIdx.z);
+}
+
+__device__ __forceinline__ void attention_merge_head(const float* partials, const float* gate, float* mix,
+                                                     float* gated, int start, int splits, int keys_per_split,
+                                                     bool full, int head, int t) {
     const int query = start + t;
     const int length = full ? query + 1 : min(query + 1, kExtent);
     const int count = 1 + (length - 1) / keys_per_split;
-    const auto head_row = static_cast<std::size_t>(t) * kHeads + blockIdx.x;
+    const auto head_row = static_cast<std::size_t>(t) * kHeads + head;
     const float* partial = partials + head_row * splits * kSplitStride;
     // At most 128 splits. A single thread computes each split's rescale; the
     // virtual sink of logit 0 is counted once, never during the partial pass.
@@ -137,4 +321,16 @@ __global__ void attention_merge(const float* partials, const float* gate, float*
     const auto i = head_row * kDim + d;
     mix[i] = value / denom;
     gated[i] = mix[i] / (1.0F + expf(-gate[i]));
+}
+
+__global__ void attention_merge(const float* partials, const float* gate, float* mix,
+                                float* gated, int start, int splits, int keys_per_split, bool full) {
+    attention_merge_head(partials, gate, mix, gated, start, splits, keys_per_split, full, blockIdx.x, blockIdx.y);
+}
+
+__global__ void decode_attention_merge(const float* partials, const float* gate, float* mix,
+                                       float* gated, const int* position, bool full) {
+    const int start = *position;
+    const auto shape = split_shape(start, 1, full);
+    attention_merge_head(partials, gate, mix, gated, start, shape.splits, shape.keys_per_split, full, blockIdx.x, 0);
 }

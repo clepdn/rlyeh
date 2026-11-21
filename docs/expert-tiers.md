@@ -3,8 +3,8 @@
 `strata_engine` owns a model-neutral residency policy for routed-expert
 weights: a partitioned VRAM cache over an exclusive pinned-RAM tier over NVMe
 reads. Flint is its first consumer. This page describes the interface a model
-runtime uses; the last section, labeled as a target, records how Inkling 2
-Mini is expected to map onto it and is not implemented.
+runtime uses. The final section covers a second policy for runtimes that can
+serve misses in place rather than uploading on demand.
 
 Headers (all in `include/strata/engine/`, implemented in `src/engine/`):
 
@@ -12,6 +12,7 @@ Headers (all in `include/strata/engine/`, implemented in `src/engine/`):
 |---|---|
 | `expert_record.hpp` | expert identity (`ExpertKeySpace`), per-layer geometry (`ExpertLayerSpec`), record byte layout (`ExpertRecordLayout`), stored sizes of the weight formats (`expert_weight_bytes`) |
 | `expert_tiers.hpp` | the policy: `ExpertSlotLru`, `LayerResidentQuota`, `ExpertVramPartition`, `ExpertTierCache`, layout planning, prefill waves, statistics |
+| `expert_frequency.hpp` | frequency-scored VRAM residency with bounded asynchronous promotions over immutable backing records |
 | `expert_substitution.hpp` | the opt-in approximate routing mode and its rank-replacement rule |
 
 The code is in `strata_engine`, not `src/models/common/`, because it is
@@ -162,9 +163,9 @@ The speed comparison of the two builds under the same settings is pending a
 quiet-CPU window (Flint's hybrid decode uses eight CPU threads, so runs that
 overlap other builds are not comparable).
 
-## Target: Inkling 2 Mini (not implemented)
+## Inkling 2 Mini
 
-Planned mapping for the `inkling2` GGUF (`Inkling-2-Mini-UD-Q4_K_M`), from its
+Mapping for the `inkling2` GGUF (`Inkling-2-Mini-UD-Q4_K_M`), from its
 metadata and tensor table:
 
 | Layers | Spec | Record class and parts | Record bytes |
@@ -174,10 +175,19 @@ metadata and tensor table:
 | 20–23 | 128 experts, top-8, 1 pass | class 1: Q5_K `GateUp` [2304 × 2304] + Q8_0 `Down` [2304 × 1152] | 3,649,536 + 2,820,096 = 6,469,632 |
 
 The NVFP4 layers' `ffn_gate_up_exps.scale` / `ffn_down_exps.scale` (F32, one
-per expert) stay in the model's tables. The key space stride is 128. Per token
-the runtime calls `begin_token()` once and `begin_pass(layer, pass)` for each
-execution, with `pass` 0–2 for the core layers. The default plan gives each
-core layer three quota shares. Class 0 holds 20 × 128 records (11.5 GB) and
-class 1 4 × 128 (3.3 GB); how the 8 GiB card's arena is split between the two
-classes, and whether retention or the quota weights should change, is to be
-measured.
+per expert) stay in the model's tables. The key space stride is 128. The
+runtime splits the VRAM budget between the two classes in proportion to the
+bytes each class would read in one uncached token.
+
+Inkling 2 uses the engine's `ExpertFrequencyCache` instead of the synchronous
+`ExpertTierCache`. The homes of all expert records are immutable, mapped
+pinned host allocations. A miss can be computed in place, so uploading every
+miss would consume PCIe bandwidth unnecessarily. Preload gives priority to
+looped layers. After each whole decode step or prefill chunk, the runtime
+feeds the GPU's actual route IDs into decayed scores. A use on each pass of a
+looped block counts separately toward the same expert's score. The policy
+fills empty slots, then replaces a resident only if the candidate's score
+beats the victim by a margin. A per-forward budget limits background copies.
+The runtime removes the victim from the GPU table before overwriting its slot,
+and publishes the new resident only when the copy event has completed. It
+never needs to evict a record between passes of one forward.

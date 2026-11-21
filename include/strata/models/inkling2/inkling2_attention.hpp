@@ -55,7 +55,19 @@ struct AttentionTrace {
     // kq_b at distance d is bias[t,h,min(d,1024)] (negative d -> 1024).
     const float* bias{}; // [tokens, 24, 1025], includes negative sink logit
     const float* value_mix{}; // [tokens, 24, 128], before the gate
+    // Physical FP16 slots for this visit, [cache_slots, 8, 128]. Unwritten
+    // slots are undefined. Token p maps to slot p % cache_slots.
+    const std::uint16_t* keys{};
+    const std::uint16_t* values{};
+    int cache_slots{};
+    // This visit's FP32 short-conv history after the call, [2*1024 + 2304, 3].
+    const float* history{};
 };
+
+// One-token forwards use fused decode kernels (Optimized) or the original
+// launch sequence (Reference, kept for bit-exact equivalence tests). Both
+// produce bit-identical outputs, traces, KV and history.
+enum class AttentionDecodePath { Optimized, Reference };
 
 // Mini, one sequence, one device/stream. Owns FP16 KV and FP32 short-conv
 // history per logical visit, plus a workspace shared by the 48 visits. It does
@@ -63,7 +75,7 @@ struct AttentionTrace {
 // safe. Select the device before initialize, forward, reset and destruction.
 class Inkling2Attention {
 public:
-    Inkling2Attention() = default;
+    explicit Inkling2Attention(AttentionDecodePath decode = AttentionDecodePath::Optimized) : decode_(decode) {}
     ~Inkling2Attention();
     Inkling2Attention(const Inkling2Attention&) = delete;
     Inkling2Attention& operator=(const Inkling2Attention&) = delete;
@@ -89,6 +101,7 @@ public:
 private:
     struct State;
     State* state_{};
+    AttentionDecodePath decode_;
 };
 
 }  // namespace strata::inkling2

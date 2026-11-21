@@ -138,6 +138,9 @@ LOCAL_HEADER_OVERRIDES = {
     "laguna_unicode.hpp": "strata_models",
     "flint_unicode.hpp": "strata_models",
     "executor_support.hpp": "strata_models",
+    # Host/device SiTU shared by the Inkling 2 CUDA projections and the CPU
+    # expert workers in strata_models (which sits above the device target).
+    "inkling2_situ.hpp": "strata_inkling2_device",
 }
 
 INCLUDE_RE = re.compile(

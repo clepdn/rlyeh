@@ -13,6 +13,13 @@ bool moe_route(const MoeRouterWeights&, const float*, int, const MoeWorkspace&, 
                void*, std::string& error) { return unavailable(error); }
 bool moe_project(const MoeExpertAccess&, const float*, int, float, float, const MoeWorkspace&,
                  const MoeTrace&, void*, std::string& error) { return unavailable(error); }
+bool moe_project_grouped(MoeExpertFormat, const MoeGroup*, int, int, const int*, const float*,
+                         int, float, float, const MoeWorkspace&, void*, std::string& error) {
+    return unavailable(error);
+}
+bool moe_build_groups(const MoeExpert*, const int*, int, MoeGroup*, int*, void*, std::string& error) {
+    return unavailable(error);
+}
 bool moe_combine(const float*, float*, float*, int, const MoeWorkspace&, const MoeTrace&, void*,
                  std::string& error) { return unavailable(error); }
 bool moe_forward(const MoeRouterWeights&, const MoeExpertAccess&, const float*, const float*,

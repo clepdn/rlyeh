@@ -13,10 +13,26 @@ bool unavailable(std::string& error) {
 }
 }  // namespace
 bool RuntimeDevice::initialize(const RuntimeOptions&, std::string& error) { return unavailable(error); }
-void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error) {
+void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error, bool) {
     unavailable(error);
     return nullptr;
 }
+bool RuntimeDevice::configure_experts(const RuntimeWeights&, const RuntimeOptions&, std::array<std::size_t, 2>&,
+                                     std::string& error) {
+    return unavailable(error);
+}
+bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
+    idle = false;
+    return unavailable(error);
+}
+bool RuntimeDevice::promote(const RuntimeWeights&, std::span<const ExpertPromotion>, std::string& error) {
+    return unavailable(error);
+}
+bool RuntimeDevice::vram_resident(int, int) const noexcept { return false; }
+bool RuntimeDevice::wait_promotions(std::string& error) { return unavailable(error); }
+CpuMailbox* RuntimeDevice::mailbox() noexcept { return nullptr; }
+std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return {}; }
+void RuntimeDevice::set_hybrid(bool) noexcept {}
 bool RuntimeDevice::reset(std::string& error) { return unavailable(error); }
 bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uint32_t>,
                             std::span<float>, const ResidualTrace&, std::string& error) {
@@ -24,5 +40,9 @@ bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uin
 }
 RuntimeProfile RuntimeDevice::profile() const noexcept { return {}; }
 void RuntimeDevice::clear_timings() noexcept {}
+std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noexcept {
+    tokens = 0;
+    return {};
+}
 
 }  // namespace strata::inkling2

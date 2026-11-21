@@ -42,7 +42,6 @@ constexpr bool is_full(int visit) { return (visit + 1) % 6 == 0; }
 #include "../../../kernels/cuda/detail/inkling2_attn_projection.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_score.inc.cuh"
 
-constexpr int kMaxSplits = kTargetSplitBlocks / kKvHeads;
 static_assert(kMaxSplits == kThreads);
 
 constexpr int ceil_div(int value, int divisor) { return 1 + (value - 1) / divisor; }
@@ -92,8 +91,10 @@ struct Inkling2Attention::State {
     __half* values{};
     float* history{};
     float* scratch{};
+    int* positions{}; // device copy of next[], read by the decode kernels
 
     ~State() {
+        if (positions) cudaFree(positions);
         if (scratch) cudaFree(scratch);
         if (history) cudaFree(history);
         if (values) cudaFree(values);
@@ -147,7 +148,10 @@ bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std
         !ok(cudaMalloc(&state->values, cache_elements * sizeof(__half)), "allocate values", error) ||
         !ok(cudaMalloc(&state->history, history_bytes), "allocate history", error) ||
         !ok(cudaMalloc(&state->scratch, scratch * sizeof(float)), "allocate scratch", error) ||
-        !ok(cudaMemsetAsync(state->history, 0, history_bytes, state->stream), "clear history", error)) return false;
+        !ok(cudaMalloc(&state->positions, sizeof(int) * kAttentionVisits), "allocate positions", error) ||
+        !ok(cudaMemsetAsync(state->history, 0, history_bytes, state->stream), "clear history", error) ||
+        !ok(cudaMemsetAsync(state->positions, 0, sizeof(int) * kAttentionVisits, state->stream),
+            "clear positions", error)) return false;
     // KV need not be cleared: positions are contiguous and masked, and reads
     // are enqueued after the writes in the same stream.
     state->usable = true;
@@ -162,7 +166,9 @@ bool Inkling2Attention::reset(std::string& error) {
         return false;
     }
     constexpr auto history_bytes = sizeof(float) * kHistory * kAttentionVisits;
-    state_->usable = ok(cudaMemsetAsync(state_->history, 0, history_bytes, state_->stream), "clear history", error);
+    state_->usable = ok(cudaMemsetAsync(state_->history, 0, history_bytes, state_->stream), "clear history", error) &&
+                     ok(cudaMemsetAsync(state_->positions, 0, sizeof(int) * kAttentionVisits, state_->stream),
+                        "clear positions", error);
     if (!state_->usable) return false;
     state_->next.fill(0);
     error.clear();
@@ -183,6 +189,7 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         return false;
     }
     const bool full = is_full(visit);
+    const bool decode = tokens == 1 && decode_ == AttentionDecodePath::Optimized;
     if (!validate_weights(w, full) || !aligned(x.q, alignof(float)) || !aligned(x.k, alignof(float)) ||
         !aligned(x.v, alignof(float)) || !aligned(output, alignof(float)) ||
         output == x.q || output == x.k || output == x.v) {
@@ -226,42 +233,69 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     weighted_norm<<<dim3(tokens, share_k_q && share_v_q ? 1 : 3), kThreads, 0, stream>>>(
         {x.q, w.q_norm, nq}, {x.k, w.k_norm, share_k_q ? nullptr : nk},
         {x.v, w.v_norm, (share_v_q || share_v_k) ? nullptr : nv});
-    if (!ok(cudaGetLastError(), "input RMSNorm", error) ||
-        !project_q8(w.q, kQ, kEmb, nq, tokens, q, stream, error) ||
-        !project_q8(w.k, kKv, kEmb, nk, tokens, k0, stream, error) ||
-        !project_q8(w.v, kKv, kEmb, nv, tokens, v0, stream, error) ||
-        !project_q8(w.rel, kHeads * kRel, kEmb, nq, tokens, rel, stream, error) ||
-        !project_q8(w.gate, kQ, kEmb, nq, tokens, gate, stream, error)) return false;
-    bf16_project<<<dim3(full ? 8 : 6, tokens, full ? 3 : 1), kThreads, 0, stream>>>(
-        {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
-    if (!ok(cudaGetLastError(), "BF16 projection", error)) return false;
-    prepare_kv<<<dim3(kKvHeads, tokens, 2), kThreads, 0, stream>>>(
-        k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values, position, slots);
-    if (!ok(cudaGetLastError(), "prepare K/V", error)) return false;
-    prepare_q_bias<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
-        q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, position, full);
-    if (!ok(cudaGetLastError(), "prepare Q/relative bias", error)) return false;
-
-    const int span = full ? position + tokens : std::min(kExtent, position + tokens);
-    const int split_budget = std::max(1, kMaxSplits / tokens);
-    const int keys_per_split = ceil_div(span, kTileKeys * split_budget) * kTileKeys;
-    const int splits = ceil_div(span, keys_per_split);
-    attention_splits<<<dim3(splits, tokens, kKvHeads), kThreads, 0, stream>>>(
-        q, bias, keys, values, partials, position, slots, splits, keys_per_split, full);
-    if (!ok(cudaGetLastError(), "split attention", error)) return false;
-    attention_merge<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
-        partials, gate, mix, gated, position, splits, keys_per_split, full);
-    if (!ok(cudaGetLastError(), "merge attention splits", error) ||
-        !project_q8(w.output, kEmb, kQ, gated, tokens, post0, stream, error)) return false;
-    post_convolve<<<dim3(ceil_div(kEmb, kThreads), tokens), kThreads, 0, stream>>>(
-        post0, history, w.post_conv, output);
-    if (!ok(cudaGetLastError(), "output short convolution", error)) return false;
-    save_history<<<ceil_div(kConvChannels, kThreads), kThreads, 0, stream>>>(history, k0, v0, post0, tokens);
-    if (!ok(cudaGetLastError(), "store convolution history", error)) return false;
+    if (!ok(cudaGetLastError(), "input RMSNorm", error)) return false;
+    if (decode) {
+        const int rows = kDecodeQ8Rows + kHeads + (full ? 2 * kDyn : 0);
+        decode_input_project<<<rows / kDecodeRowsPerBlock, kThreads, 0, stream>>>(
+            {w.q, nq, q}, {w.k, nk, k0}, {w.v, nv, v0}, {w.rel, nq, rel}, {w.gate, nq, gate},
+            {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
+        if (!ok(cudaGetLastError(), "decode input projections", error)) return false;
+    } else {
+        if (!project_q8(w.q, kQ, kEmb, nq, tokens, q, stream, error) ||
+            !project_q8(w.k, kKv, kEmb, nk, tokens, k0, stream, error) ||
+            !project_q8(w.v, kKv, kEmb, nv, tokens, v0, stream, error) ||
+            !project_q8(w.rel, kHeads * kRel, kEmb, nq, tokens, rel, stream, error) ||
+            !project_q8(w.gate, kQ, kEmb, nq, tokens, gate, stream, error)) return false;
+        bf16_project<<<dim3(full ? 8 : 6, tokens, full ? 3 : 1), kThreads, 0, stream>>>(
+            {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
+        if (!ok(cudaGetLastError(), "BF16 projection", error)) return false;
+    }
+    if (decode) {
+        // Four more launches, none with position-dependent arguments.
+        int* device_position = s.positions + visit;
+        decode_prepare<<<2 * kKvHeads + kHeads, kThreads, 0, stream>>>(
+            k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values,
+            q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, device_position, slots, full);
+        if (!ok(cudaGetLastError(), "decode prepare", error)) return false;
+        decode_attention_splits<<<dim3(full ? kMaxSplits : kMaxSlidingSplits, 1, kKvHeads), kThreads, 0, stream>>>(
+            q, bias, keys, values, partials, device_position, slots, full);
+        if (!ok(cudaGetLastError(), "decode split attention", error)) return false;
+        decode_attention_merge<<<kHeads, kThreads, 0, stream>>>(partials, gate, mix, gated, device_position, full);
+        if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
+        decode_output_project<<<kEmb / kDecodeRowsPerBlock, kThreads, 0, stream>>>(w.output, gated, post0);
+        if (!ok(cudaGetLastError(), "decode output projection", error)) return false;
+        decode_post<<<ceil_div(kEmb, kThreads), kThreads, 0, stream>>>(post0, history, w.post_conv, output,
+                                                                       device_position);
+        if (!ok(cudaGetLastError(), "decode output short convolution", error)) return false;
+    } else {
+        // Original sequence; also the reference for one-token forwards.
+        prepare_kv<<<dim3(kKvHeads, tokens, 2), kThreads, 0, stream>>>(
+            k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values, position, slots);
+        if (!ok(cudaGetLastError(), "prepare K/V", error)) return false;
+        prepare_q_bias<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
+            q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, position, full);
+        if (!ok(cudaGetLastError(), "prepare Q/relative bias", error)) return false;
+        const auto shape = split_shape(position, tokens, full);
+        attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
+            q, bias, keys, values, partials, position, slots, shape.splits, shape.keys_per_split, full);
+        if (!ok(cudaGetLastError(), "split attention", error)) return false;
+        attention_merge<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
+            partials, gate, mix, gated, position, shape.splits, shape.keys_per_split, full);
+        if (!ok(cudaGetLastError(), "merge attention splits", error) ||
+            !project_q8(w.output, kEmb, kQ, gated, tokens, post0, stream, error)) return false;
+        post_convolve<<<dim3(ceil_div(kEmb, kThreads), tokens), kThreads, 0, stream>>>(
+            post0, history, w.post_conv, output);
+        if (!ok(cudaGetLastError(), "output short convolution", error)) return false;
+        save_history<<<ceil_div(kConvChannels, kThreads), kThreads, 0, stream>>>(
+            history, k0, v0, post0, tokens, s.positions + visit);
+        if (!ok(cudaGetLastError(), "store convolution history", error)) return false;
+    }
 
     s.next[visit] += tokens;
     s.usable = true;
-    if (trace) *trace = {q, k, v, rel, bias, mix};
+    if (trace) *trace = {q, k, v, rel, bias, mix,
+                         reinterpret_cast<const std::uint16_t*>(keys),
+                         reinterpret_cast<const std::uint16_t*>(values), slots, history};
     error.clear();
     return true;
 }

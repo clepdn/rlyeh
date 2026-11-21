@@ -46,28 +46,62 @@ message with the returned `tool_call_id` to get a final answer. Set
 calls. For named and required choices and malformed arguments, see
 [server tool calling](../server.md#tool-calling).
 
-## Placement and measurements
+## Placement and performance
 
-The embeddings, head and attention/loop weights are resident in VRAM in their
-checkpoint formats. Expert matrices are copied once into mapped pinned RAM
-(13.76 GiB); at inference the CUDA projections read selected rows directly over
-PCIe, not from the checkpoint. There is no VRAM expert cache. Available host
-RAM must be large enough to pin all expert matrices. The generic dry-run
-placement planner does not plan this model; the runtime reports its allocations
-at load. Requests start a fresh sequence; prefill runs in chunks (default 32,
-controlled by `--prefill-page-tokens`), and the 48 visit-specific FP16 KV and
-FP32 conv histories persist through decode. Context capacity is fixed at load.
+The output head, attention and loop weights stay in VRAM in their checkpoint
+formats. Expert weights (13.76 GiB) and the token embedding table (0.46 GiB)
+stay in mapped pinned RAM. The runtime uses free VRAM, minus a configurable
+reserve, to cache copies of expert records. There are no NVMe expert reads
+after load. Host RAM must be large enough to pin all experts and embeddings.
 
-On an RTX 2080 SUPER (8 GiB, SM75), context capacity 1088, 32-token prefill
-chunks, warm weights/kernels: 1024-token prefill at **5.91 tok/s** and the next
-32 one-token forwards at **5.67 tok/s**, with about **1.91 GiB** reserved for the
-runtime and weights (excluding the CUDA context). These measurements use repeated
-`code-prefix` tokens for prefill and greedy continuation for decode. Of device
-stream time, attention was 3.1% prefill / 3.9% decode, MoE was 96.7% / 93.4%,
-and other work was 0.3% / 2.7%. The projections alone, including their mapped
-expert reads, accounted for 96.6% / 92.9% respectively. Host expert transfer and
-compute overlap inside those projection kernels; no separately timed H2D copy
-occurs in this path.
+Expert residency uses decayed route counts keyed by physical block and expert.
+A looped block shares its records across all three visits and every visit
+contributes to their counts. No expert is evicted during a forward. Promotions
+run on a copy stream and only become visible after the copy completes. On
+one-token forwards the GPU projects the VRAM residents while CPU workers
+compute the misses. In multi-token prefill, the GPU groups routes by expert
+and reuses the expert weights across routed tokens; misses read mapped RAM.
+Both paths preserve selection, FP32 expert arithmetic and combine order.
+There is no expert substitution or reduced-precision activation mode.
+
+Each request starts a fresh sequence; the expert cache survives between
+requests. Context capacity and prefill scratch are fixed at load. The generic
+placement planner does not model these allocations; verbose load output reports
+reserved device memory and pinned expert weights.
+
+| Option | Default | Effect |
+| --- | ---: | --- |
+| `--prefill-page-tokens` | `1024` | Maximum tokens per prefill chunk. Smaller chunks save scratch VRAM but reuse fewer weights. |
+| `STRATA_INKLING2_VRAM_HEADROOM_GIB` | `0.5` | Free VRAM to leave outside the expert arena, after fixed allocations. |
+| `STRATA_INKLING2_EXPERT_CACHE_GIB` | `-1` | Additional arena cap in GiB. `-1` uses available VRAM up to the reserve; `0` disables the cache. |
+| `STRATA_INKLING2_PRELOAD` | `1` | Fill the arena at load, prioritizing weights of the looped core. `0` starts with empty slots. |
+| `STRATA_INKLING2_PROMOTE_DECODE` | `8` | Maximum new resident records per one-token forward. `0` disables these promotions. |
+| `STRATA_INKLING2_PROMOTE_PREFILL` | `96` | Maximum new resident records per multi-token chunk. `0` disables these promotions. |
+| `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
+| `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
+| `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
+
+Measured on an RTX 2080 SUPER (8 GiB, SM75) and Ryzen 7 7800X3D;
+1,024-token chunks, one sequence, greedy decode, load time excluded. Each
+row is a separate run, not a median. Hit percentages count routed uses,
+not bytes; decode hits are from the last 64 tokens. VRAM excludes the CUDA
+context and other clients.
+
+| Prompt | Prefill tok/s | Decode tok/s | Prefill / decode VRAM hit | VRAM used (expert arena) |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 prose | 150.2 | 47.6 (256 tokens) | 48.9% / 90.5% | 6.74 GiB (4.78 GiB) |
+| 1,024 code | 151.5 | 45.5 (256) | 47.8% / 88.6% | 6.74 GiB (4.78 GiB) |
+| 8,192 prose | 138.3 | 43.0 (128) | 66.9% / 86.0% | 6.74 GiB (4.45 GiB) |
+| 32,768 prose | 121.7 | 35.8 (64) | 67.0% / 81.6% | 6.75 GiB (3.71 GiB) |
+
+On the same 1,024-token prose input, the original uncached mapped path ran
+at 5.91 prefill and 5.68 decode tok/s (32-token prefill chunks, 64 decode
+tokens). CUDA stream events measured 163.4 ms/token in decode expert
+projections including PCIe reads, and 6.8 ms/token in attention. In the new
+path's last 64 decode tokens, that fell to 7.6 ms/token for projection
+(including 2.8 ms waiting for and gathering CPU results) and 5.3 ms/token
+for attention. Decode is not CUDA-graph captured. Prefill uses GPU expert
+compute only; CPU workers are used for one-token forwards.
 
 ## Regression fixtures
 

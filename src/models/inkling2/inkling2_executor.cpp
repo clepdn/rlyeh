@@ -48,7 +48,10 @@ public:
         if (cfg.verbose || cfg.load_progress) {
             const auto mem = runtime_.profile();
             std::cerr << "[inkling2] VRAM allocations " << format_bytes(mem.vram_bytes)
-                      << ", host expert weights " << format_bytes(mem.pinned_expert_bytes) << '\n';
+                      << " (expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
+                      << mem.expert_cache_slots << " slots), pinned host experts "
+                      << format_bytes(mem.pinned_expert_bytes) << ", embeddings "
+                      << format_bytes(mem.pinned_other_bytes) << '\n';
         }
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;
