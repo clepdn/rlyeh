@@ -1,5 +1,6 @@
 #include "test.hpp"
 
+#include "strata/models/inkling2/inkling2_reference.hpp"
 #include "strata/models/inkling2/inkling2_runtime.hpp"
 #include "strata/platform/json_value.hpp"
 
@@ -137,7 +138,11 @@ TEST_CASE("Inkling 2 CUDA runtime: prefill, teacher-forced decode and residual g
         const auto dir = fixtures / bounds.name;
         const auto manifest = read_manifest(dir);
         std::vector<std::uint32_t> prompt;
-        for (const auto& token : member(manifest, "prompt_ids").items) prompt.push_back(std::stoul(token.text));
+        for (const auto& token : member(manifest, "prompt_ids").items) {
+            const auto id = std::stoul(token.text);
+            REQUIRE(id < vocab);
+            prompt.push_back(static_cast<std::uint32_t>(id));
+        }
         const auto expected_logits = read_f32_npy(dir / "teacher_forced_logits.npy", steps * vocab);
         std::vector<std::uint32_t> teacher;
         std::ifstream file(dir / "greedy.ids");
@@ -226,4 +231,57 @@ TEST_CASE("Inkling 2 CUDA runtime: prefill, teacher-forced decode and residual g
             REQUIRE(Error(runtime.logits(), one_append).relative_l2 < 5.0e-4);
         }
     }
+}
+
+TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    Inkling2Runtime runtime;
+    check(runtime.initialize(model.string(), {.context = 32, .chunk = 32}));
+    auto reference = Inkling2Reference::open(model.string(),
+        {.threads = 4, .numerics = Inkling2Numerics::Fp32, .round_kv_to_f16 = true});
+    if (!reference.ok()) throw std::runtime_error(reference.errors.front());
+
+    // Six-token short-fact prefill, then feed the first teacher token. This
+    // compares batched and one-token forwards without llama.cpp's rollout
+    // quantization differences. The separate teacher-replay test checks all
+    // 32 rows against those CPU goldens, including routing near-ties.
+    constexpr std::array<std::uint32_t, 6> prompt{371, 151451, 152652, 149879, 151194, 149884};
+    constexpr std::uint32_t teacher = 152717;
+    auto verify = [&](std::span<const std::uint32_t> ids, int pos) {
+        Inkling2Capture capture;
+        auto expected = reference.value->prefill(ids, &capture);
+        if (!expected.ok()) throw std::runtime_error(expected.errors.front());
+        double max_residual = 0.0;
+        int trace_count = 0;
+        check(runtime.append(ids, [&](ResidualStage stage, int visit, int position, std::span<const float> x) {
+            REQUIRE(position == pos);
+            std::string name;
+            if (stage == ResidualStage::Attention) name = "ffn_inp-" + std::to_string(visit);
+            else if (stage == ResidualStage::Ffn) name = "l_out-" + std::to_string(visit);
+            else if (stage == ResidualStage::OutputNorm) name = "result_norm";
+            else return;
+            std::vector<float> y;
+            y.reserve(x.size());
+            for (std::size_t t = 0; t < ids.size(); ++t) {
+                const auto* row = capture.find(name, t);
+                REQUIRE(row != nullptr);
+                y.insert(y.end(), row->begin(), row->end());
+            }
+            const Error d(x, y);
+            max_residual = std::max(max_residual, d.relative_l2);
+            ++trace_count;
+        }));
+        REQUIRE(trace_count == 97);
+        const Error logits(runtime.logits(), expected.value);
+        std::cout << "short-fact matched precision position " << pos
+                  << " residual max rel-L2=" << max_residual << " logits rel-L2="
+                  << logits.relative_l2 << " max abs=" << logits.max_abs << '\n';
+        REQUIRE(max_residual < 3.0e-4);
+        REQUIRE(logits.relative_l2 < 3.0e-4);
+        REQUIRE(logits.max_abs < 0.008);
+        REQUIRE(top1(runtime.logits()) == top1(expected.value));
+    };
+    verify(prompt, 0);
+    verify(std::span(&teacher, 1), static_cast<int>(prompt.size()));
 }

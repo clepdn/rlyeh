@@ -67,3 +67,6 @@ logit error caps against those CPU goldens:
 
 The test also checks residual-stream nodes before/after the loop transitions
 and verifies that reset followed by partitioned prefill preserves the sequence.
+A separate test compares all 48 residual streams plus the prefill and first
+decode logits against the in-tree FP32 CPU reference with matching FP16 KV,
+without llama.cpp's activation rounding.
