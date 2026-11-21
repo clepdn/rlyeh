@@ -343,6 +343,7 @@ target_link_libraries(strata_models PUBLIC strata_inkling2_device)
 add_library(strata_app STATIC
     src/app/runtime.cpp
     src/app/openai_protocol.cpp
+    src/app/openai_named_json.cpp
     src/app/model_catalog.cpp
 )
 target_include_directories(strata_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

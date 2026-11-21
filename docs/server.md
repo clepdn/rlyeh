@@ -22,15 +22,19 @@ It serves `/v1/models`, `/v1/health`, `/v1/chat/completions`, `/v1/completions`,
 ## Tool calling
 
 `/v1/chat/completions` accepts OpenAI `tools` for a model whose chat template
-renders them — currently Flint. Every other model keeps the old behaviour and
-returns `400 unsupported_parameter`; `/v1/completions` never takes tools.
-Function definitions are forwarded to the template unchanged, so a JSON schema
-written for the model is the schema the prompt contains.
+renders them — Flint and Inkling 2 Mini. Other models return
+`400 unsupported_parameter`; `/v1/completions` never takes tools. The loaded
+model renders function definitions into its native template.
 
 - `tool_choice` `"auto"` (or absent) is the normal path. `"none"` drops the
-  tools from the prompt and from parsing, as SGLang does. `"required"` and the
-  named-function object are rejected with `400`: they need constrained
-  decoding to guarantee a call, which this server does not implement.
+  declarations from the prompt and disables output call parsing. Existing
+  assistant calls and tool results are still rendered as history.
+- Inkling 2 also accepts `"required"` and named choices of the form
+  `{"type":"function","function":{"name":"get_weather"}}`. The name must match
+  a declared tool; only that tool is offered for a named choice. Both modes
+  instruct the model to call a tool and return an error if it does not produce
+  a completed call. This is prompt-based, not grammar-constrained decoding.
+  Flint accepts only `"auto"` and `"none"`.
 - `response_format: {"type":"json_object"}` combined with `tools` is rejected;
   the constrained answer and the call markup cannot share one turn.
 - `parallel_tool_calls` defaults to true. `false` ends the turn as soon as the
@@ -40,26 +44,33 @@ written for the model is the schema the prompt contains.
   omit `content`; `tool_call_id` links a `tool` result back to its call. A tool
   result may be an empty string, which is a command with no output.
 
-A non-streaming response puts the calls in `message.tool_calls`, each with
-`"type":"function"` and `arguments` as a compact JSON string, and sends
-`"content":null` when the turn only called functions (or its text is
-whitespace). `finish_reason` is `"tool_calls"` when at least one call completed
-and the turn ended on its own; a turn cut by the token budget is `"length"`
-even then, and an unclosed final call is not reported as a call.
+A non-streaming response puts calls in `message.tool_calls`, each with an
+`id`, `"type":"function"`, and a function name and argument string. It sends
+`"content":null` if the turn only called functions. A completed Inkling 2 call
+sets `finish_reason` to `"tool_calls"`; Flint returns `"length"` if its turn
+hit the token budget. An unclosed invocation is not a completed call. The
+server returns calls for the client to execute, and does not run tools itself.
 
 Streaming sends an empty role chunk, then for each call a delta naming it —
 `{"tool_calls":[{"index":i,"id":"call_…","type":"function","function":{"name":"…","arguments":""}}]}`
-— followed by one delta per argument fragment. Argument fragments concatenate
-to the same compact JSON object, and a string-typed argument arrives
-character by character as the model writes it rather than at the end of the
-call. Content and reasoning share a delta when one piece produced both.
+— followed by the argument delta(s). Flint can send fragments as it decodes;
+Inkling 2 sends the name and one argument delta as soon as a complete native
+invocation frame closes, without waiting for the rest of the turn. Clients
+concatenate argument deltas for a given call index. Reasoning is carried
+separately in `reasoning_content`.
 
-Arguments follow the reference parser's typing: a value whose schema type is
+Flint arguments follow the reference parser's typing: a value whose schema type is
 `string` (including `["string","null"]` and an `anyOf` that admits a string) is
 the text between the tags, exactly as written; every other value, including a
 key with no schema, is trimmed and parsed as JSON, and becomes a JSON string if
 it does not parse. Call markup for a function the request did not offer is not
 a call: it stays in `content` instead of disappearing.
+
+Inkling 2 uses `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{…}}<|end_message|>`.
+The server keeps the `args` bytes as generated. If the arguments do not parse
+as a JSON object, it logs a warning and still returns the raw argument string;
+clients should validate it before execution. An invocation for an undeclared
+name or with an unrecognized envelope remains content.
 
 For DeepSeek V4 on two GPUs, see
 [the rank-local TP2 route](#fastest-deepseek-v4-route-rank-local-tp2) above for

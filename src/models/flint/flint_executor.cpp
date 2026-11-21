@@ -164,7 +164,8 @@ const ModelRegistrar registrar{{
     // The template emits <think> only when a message carries
     // reasoning_content; it has no budget switch and no opening tag.
     ReasoningFormat{"<think>", "</think>", false, ""},
-    [] { return std::unique_ptr<ModelExecutor>(new FlintExecutor()); }, true}};
+    [] { return std::unique_ptr<ModelExecutor>(new FlintExecutor()); },
+    ToolCallFormat::TaggedArguments}};
 
 }  // namespace
 }  // namespace strata
