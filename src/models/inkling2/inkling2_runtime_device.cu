@@ -20,6 +20,82 @@ bool ok(cudaError_t status, const char* action, std::string& error) {
 
 #include "inkling2_runtime_ops.inc.cuh"
 
+constexpr int kLayers = 24;
+constexpr int kTableEntries = kLayers * kMoeExperts;
+
+// selected[i] = table[layer][ids[i]]: the VRAM slot or mapped pinned record
+// of every route of one visit.
+__global__ void resolve_routes(const MoeExpert* table, const int* ids, int routes, MoeExpert* selected) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < routes) selected[i] = table[ids[i]];
+}
+
+// Hybrid decode, one token: VRAM residents go to `selected`; the others are
+// listed for the CPU workers with the normed input, then `request` is
+// released with a fresh sequence number. cpu = {count, ranks...} on device.
+__global__ void resolve_hybrid(const MoeExpert* table, const std::int8_t* resident, const int* ids, int layer,
+                               const float* x, MoeExpert* selected, CpuMailbox* box, unsigned* seq, int* cpu) {
+    __shared__ int count;
+    if (threadIdx.x == 0) {
+        int c = 0;
+        for (int r = 0; r < kMoeTop; ++r) {
+            const int e = ids[r];
+            if (resident[e]) {
+                selected[r] = table[e];
+            } else {
+                selected[r] = MoeExpert{nullptr, nullptr, 1.0F, 1.0F};
+                box->rank[c] = r;
+                box->expert[c] = e;
+                cpu[1 + c] = r;
+                ++c;
+            }
+        }
+        box->count = static_cast<std::uint32_t>(c);
+        box->layer = static_cast<std::uint32_t>(layer);
+        cpu[0] = c;
+        count = c;
+    }
+    __syncthreads();
+    if (count == 0) return;
+    for (int i = threadIdx.x; i < kMoeHidden; i += blockDim.x) box->x[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned next = *seq + 1U;
+        *seq = next;
+        __threadfence_system();
+        *static_cast<volatile std::uint32_t*>(&box->request) = next;
+    }
+}
+
+// One block per CPU route: wait for the workers' reply, then move that
+// route's down projection into the workspace. A missing reply sets `failed`
+// after about two seconds instead of hanging the stream.
+__global__ void gather_cpu(const CpuMailbox* box, const int* cpu, const unsigned* seq, float* down, int* failed) {
+    const int count = cpu[0];
+    if (static_cast<int>(blockIdx.x) >= count) return;
+    __shared__ bool ready;
+    if (threadIdx.x == 0) {
+        const unsigned want = *seq;
+        const auto* reply = static_cast<const volatile std::uint32_t*>(&box->reply);
+        const long long start = clock64();
+        bool okay = true;
+        while (*reply != want) {
+            if (clock64() - start > 4000000000LL) {
+                atomicExch(failed, 1);
+                okay = false;
+                break;
+            }
+        }
+        ready = okay;
+    }
+    __syncthreads();
+    if (!ready) return;
+    const auto* src = reinterpret_cast<const float4*>(box->out[blockIdx.x]);
+    auto* dst = reinterpret_cast<float4*>(down + static_cast<std::size_t>(cpu[1 + blockIdx.x]) * kMoeHidden);
+    for (int i = threadIdx.x; i < kMoeHidden / 4; i += blockDim.x) dst[i] = __ldcv(src + i);
+}
+
 struct VisitEvents {
     cudaEvent_t attention_begin{};
     cudaEvent_t attention_end{};
@@ -41,7 +117,13 @@ struct RuntimeDevice::State {
         attention.reset(); // stream remains live until S4 releases its state
         for (auto event : events) if (event) (void)cudaEventDestroy(event);
         for (auto ptr : vram) if (ptr) (void)cudaFree(ptr);
+        if (copy_stream) (void)cudaStreamSynchronize(copy_stream);
         for (auto ptr : pinned) if (ptr) (void)cudaFreeHost(ptr);
+        if (table_host) (void)cudaFreeHost(table_host);
+        if (resident_host) (void)cudaFreeHost(resident_host);
+        if (box) (void)cudaFreeHost(box);
+        if (failed_host) (void)cudaFreeHost(failed_host);
+        if (copy_stream) (void)cudaStreamDestroy(copy_stream);
         if (stream) (void)cudaStreamDestroy(stream);
     }
 
@@ -73,6 +155,39 @@ struct RuntimeDevice::State {
     float* rank{};
     float* ffn_history{};
     MoeWorkspace moe;
+    // Expert residency. table[layer * 128 + expert] is read by resolve_routes;
+    // table_host is its pinned staging mirror, uploaded before a forward when
+    // it changed. mapped[] holds every expert's pinned-RAM entry.
+    MoeExpert* table{};
+    MoeExpert* table_host{};
+    std::int8_t* resident{};       // device [24 * 128], uploaded with the table
+    std::int8_t* resident_host{};  // pinned staging
+    // Hybrid decode handshake (see CpuMailbox).
+    CpuMailbox* box{};             // host address; mapped
+    CpuMailbox* box_device{};
+    unsigned* seq{};
+    int* cpu{};
+    int* failed{};
+    int* failed_host{};
+    bool hybrid{};
+    MoeExpert* selected{};
+    std::vector<MoeExpert> mapped;
+    std::array<std::vector<std::byte*>, 2> slot_base;
+    std::array<std::size_t, 2> record_bytes{};
+    std::vector<std::int8_t> active;
+    struct Copy {
+        int key;
+        MoeExpert entry;
+    };
+    std::vector<Copy> in_flight;
+    cudaStream_t copy_stream{};
+    cudaEvent_t copy_done{};
+    cudaEvent_t table_ready{};
+    bool copying{};
+    bool table_dirty{};
+    bool grouped{};
+    MoeGroup* groups{};    // [128] per visit, expert order
+    int* route_list{};     // [chunk * top-k]
     int* route_log{};  // [visit][chunk][top-k]; moe.ids points into it per visit
     std::vector<std::int32_t> routes;
     int route_tokens{};
@@ -104,6 +219,13 @@ struct RuntimeDevice::State {
         return true;
     }
 
+    bool upload_table(std::string& error) {
+        table_dirty = false;
+        return ok(cudaMemcpyAsync(table, table_host, kTableEntries * sizeof(MoeExpert), cudaMemcpyHostToDevice,
+                                  stream), "upload expert table", error) &&
+               ok(cudaMemcpyAsync(resident, resident_host, kTableEntries, cudaMemcpyHostToDevice, stream),
+                  "upload residency table", error);
+    }
     bool copy(float* dst, const float* src, int n, std::string& error) const {
         return ok(cudaMemcpyAsync(dst, src, static_cast<std::size_t>(n) * sizeof(float),
                                   cudaMemcpyDeviceToDevice, stream), "copy residual stream", error);
@@ -163,6 +285,29 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
         !s->alloc(m.down, routes * kHidden, error)) return false;
     for (auto& block : s->blocks) if (!s->alloc(block, elements, error)) return false;
     m.ids = s->route_log;
+    s->grouped = options.grouped_prefill;
+    if (!s->alloc(s->table, kTableEntries, error) || !s->alloc(s->selected, routes, error) ||
+        !s->alloc(s->resident, kTableEntries, error) || !s->alloc(s->seq, 1, error) ||
+        !s->alloc(s->groups, kMoeExperts, error) || !s->alloc(s->route_list, routes, error) ||
+        !s->alloc(s->cpu, 1 + kMoeTop, error) || !s->alloc(s->failed, 1, error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
+            "allocate residency table", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
+            "allocate status word", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->box), sizeof(CpuMailbox), cudaHostAllocMapped),
+            "allocate CPU mailbox", error) ||
+        !ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->box_device), s->box, 0), "map CPU mailbox", error) ||
+        !ok(cudaMemset(s->seq, 0, sizeof(unsigned)), "clear mailbox sequence", error) ||
+        !ok(cudaMemset(s->failed, 0, sizeof(int)), "clear status word", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->table_host), kTableEntries * sizeof(MoeExpert),
+                          cudaHostAllocDefault), "allocate expert table", error) ||
+        !ok(cudaStreamCreateWithFlags(&s->copy_stream, cudaStreamNonBlocking), "create copy stream", error) ||
+        !ok(cudaEventCreateWithFlags(&s->copy_done, cudaEventDisableTiming), "create copy event", error) ||
+        !ok(cudaEventCreateWithFlags(&s->table_ready, cudaEventDisableTiming), "create table event", error)) {
+        return false;
+    }
+    s->events.push_back(s->copy_done);
+    s->events.push_back(s->table_ready);
     if (s->profiling) {
         if (!s->event(s->begin, error) || !s->event(s->end, error)) return false;
         for (auto& ev : s->visit_events) {
@@ -192,6 +337,145 @@ void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool map
     return dest;
 }
 
+bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOptions& options,
+                                     std::array<std::size_t, 2>& slots, std::string& error) {
+    auto& s = *state_;
+    slots = {0, 0};
+    s.mapped.assign(kTableEntries, MoeExpert{});
+    s.active.assign(kTableEntries, 0);
+    std::array<std::size_t, 2> traffic{};
+    for (int p = 0; p < kLayers; ++p) {
+        const auto& l = w.layer[p];
+        const int cls = l.experts.format == MoeExpertFormat::Nvfp4 ? 0 : 1;
+        std::vector<float> gu(kMoeExperts, 1.0F), dn(kMoeExperts, 1.0F);
+        if (cls == 0 && (!ok(cudaMemcpy(gu.data(), l.experts.gate_up_scales, sizeof(float) * kMoeExperts,
+                                        cudaMemcpyDeviceToHost), "read expert scales", error) ||
+                         !ok(cudaMemcpy(dn.data(), l.experts.down_scales, sizeof(float) * kMoeExperts,
+                                        cudaMemcpyDeviceToHost), "read expert scales", error))) return false;
+        const auto record = l.gate_up_bytes + l.down_bytes;
+        if (s.record_bytes[cls] != 0 && s.record_bytes[cls] != record) {
+            error = "Inkling 2: expert record sizes differ within a format";
+            return false;
+        }
+        s.record_bytes[cls] = record;
+        int visits = 0;
+        for (const int phys : w.physical) visits += phys == p;
+        traffic[cls] += static_cast<std::size_t>(visits) * record;
+        for (int e = 0; e < kMoeExperts; ++e) {
+            s.mapped[p * kMoeExperts + e] = {static_cast<const std::byte*>(l.experts.gate_up) + e * l.gate_up_bytes,
+                                             static_cast<const std::byte*>(l.experts.down) + e * l.down_bytes,
+                                             gu[e], dn[e]};
+        }
+    }
+    std::copy(s.mapped.begin(), s.mapped.end(), s.table_host);
+    std::memset(s.resident_host, 0, kTableEntries);
+    std::memset(s.box, 0, sizeof(CpuMailbox));
+    s.table_dirty = true;
+    std::size_t free{}, capacity{};
+    if (!ok(cudaMemGetInfo(&free, &capacity), "read free VRAM", error)) return false;
+    const double headroom = options.vram_headroom_gib * 1073741824.0;
+    double budget = static_cast<double>(free) - headroom;
+    if (options.expert_cache_gib >= 0.0) budget = std::min(budget, options.expert_cache_gib * 1073741824.0);
+    if (budget < 0.0) budget = 0.0;
+    // Split by each class's share of a token's expert bytes.
+    const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
+    std::array<std::size_t, 2> want{
+        static_cast<std::size_t>(budget * (1.0 - share1) / static_cast<double>(s.record_bytes[0])),
+        static_cast<std::size_t>(budget * share1 / static_cast<double>(s.record_bytes[1]))};
+    for (int cls = 0; cls < 2; ++cls) {
+        want[cls] = std::min<std::size_t>(want[cls], static_cast<std::size_t>(kTableEntries));
+        // Allocate in chunks so a fragmented heap still yields most slots.
+        constexpr std::size_t kChunkSlots = 32;
+        for (std::size_t done = 0; done < want[cls];) {
+            const auto n = std::min(kChunkSlots, want[cls] - done);
+            std::byte* base{};
+            if (cudaMalloc(&base, n * s.record_bytes[cls]) != cudaSuccess) {
+                (void)cudaGetLastError();
+                break;
+            }
+            s.vram.push_back(base);
+            s.totals.vram_bytes += n * s.record_bytes[cls];
+            s.totals.expert_cache_bytes += n * s.record_bytes[cls];
+            for (std::size_t i = 0; i < n; ++i) s.slot_base[cls].push_back(base + i * s.record_bytes[cls]);
+            done += n;
+        }
+        slots[cls] = s.slot_base[cls].size();
+    }
+    s.totals.expert_cache_slots = slots[0] + slots[1];
+    return true;
+}
+
+bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
+    auto& s = *state_;
+    idle = !s.copying;
+    if (idle) return true;
+    const auto status = cudaEventQuery(s.copy_done);
+    if (status == cudaErrorNotReady) return true;
+    // The staging table may still be the source of the victims' upload.
+    if (!ok(status, "wait for expert copies", error) ||
+        !ok(cudaEventSynchronize(s.table_ready), "wait for expert table", error)) return false;
+    idle = true;
+    for (const auto& c : s.in_flight) {
+        s.table_host[c.key] = c.entry;
+        s.resident_host[c.key] = 1;
+        s.active[c.key] = 1;
+    }
+    s.in_flight.clear();
+    s.copying = false;
+    s.table_dirty = true;
+    return true;
+}
+
+bool RuntimeDevice::promote(const RuntimeWeights& w, std::span<const ExpertPromotion> promotions,
+                            std::string& error) {
+    auto& s = *state_;
+    if (promotions.empty()) return true;
+    if (s.copying) {
+        error = "Inkling 2: expert promotion while copies are in flight";
+        return false;
+    }
+    // Victims fall back to their mapped copy before the slot is overwritten:
+    // the table upload is stream-ordered after the last forward and before
+    // the copies, which wait for it.
+    for (const auto& p : promotions) {
+        if (p.victim_layer >= 0) {
+            const int victim = p.victim_layer * kMoeExperts + static_cast<int>(p.victim_expert);
+            s.table_host[victim] = s.mapped[victim];
+            s.resident_host[victim] = 0;
+            s.active[victim] = 0;
+        }
+    }
+    if (!s.upload_table(error) ||
+        !ok(cudaEventRecord(s.table_ready, s.stream), "order expert table", error) ||
+        !ok(cudaStreamWaitEvent(s.copy_stream, s.table_ready, 0), "order expert copies", error)) return false;
+    s.table_dirty = false;
+    for (const auto& p : promotions) {
+        const int key = p.layer * kMoeExperts + static_cast<int>(p.expert);
+        const auto& l = w.layer[p.layer];
+        std::byte* slot = s.slot_base[p.record_class][p.slot];
+        const auto& src = s.mapped[key];
+        if (!ok(cudaMemcpyAsync(slot, src.gate_up, l.gate_up_bytes, cudaMemcpyDefault, s.copy_stream),
+                "copy expert", error) ||
+            !ok(cudaMemcpyAsync(slot + l.gate_up_bytes, src.down, l.down_bytes, cudaMemcpyDefault, s.copy_stream),
+                "copy expert", error)) return false;
+        s.in_flight.push_back({key, {slot, slot + l.gate_up_bytes, src.gate_up_scale, src.down_scale}});
+        s.totals.promotions += 1;
+        s.totals.promoted_bytes += l.gate_up_bytes + l.down_bytes;
+    }
+    s.copying = true;
+    return ok(cudaEventRecord(s.copy_done, s.copy_stream), "record expert copies", error);
+}
+
+CpuMailbox* RuntimeDevice::mailbox() noexcept { return state_->box; }
+std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return state_->mapped; }
+void RuntimeDevice::set_hybrid(bool enabled) noexcept { state_->hybrid = enabled; }
+
+bool RuntimeDevice::vram_resident(int layer, int expert) const noexcept {
+    const auto& s = *state_;
+    const int key = layer * kMoeExperts + expert;
+    return key >= 0 && key < static_cast<int>(s.active.size()) && s.active[key] != 0;
+}
+
 bool RuntimeDevice::reset(std::string& error) {
     auto& s = *state_;
     return ok(cudaSetDevice(s.device), "select device", error) &&
@@ -206,9 +490,12 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
     auto& s = *state_;
     const int tokens = static_cast<int>(ids.size());
     const int size = tokens * kHidden;
-    if (!ok(cudaSetDevice(s.device), "select device", error) || !s.mark(s.begin, error) ||
+    bool idle{};
+    if (!ok(cudaSetDevice(s.device), "select device", error) || !promotions_idle(idle, error) ||
+        !s.mark(s.begin, error) ||
         !ok(cudaMemcpyAsync(s.ids, ids.data(), ids.size_bytes(), cudaMemcpyHostToDevice, s.stream),
             "upload token IDs", error)) return false;
+    if (s.table_dirty && !s.upload_table(error)) return false;
     float* cur = s.current;
     float* branch = s.other;
     embed_rows<<<tokens, kReduction, 0, s.stream>>>(static_cast<const GgmlBlockQ8_0*>(w.embedding), s.ids, cur);
@@ -287,11 +574,39 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         rms_rows<<<tokens, kReduction, 0, s.stream>>>(ffn, l.ffn_norm, s.attn_inputs, w.eps);
         MoeWorkspace moe = s.moe;
         moe.ids = s.route_log + v * s.chunk * kMoeTop;
+        MoeExpertAccess experts = l.experts;
+        experts.selected = s.selected;
         if (!s.mark(ev.moe_begin, error) ||
-            !moe_route(l.router, s.attn_inputs, tokens, moe, {}, s.stream, error) ||
-            !s.mark(ev.project_begin, error) ||
-            !moe_project(l.experts, s.attn_inputs, tokens, w.beta, w.linear_beta, moe, {}, s.stream, error) ||
-            !s.mark(ev.project_end, error) ||
+            !moe_route(l.router, s.attn_inputs, tokens, moe, {}, s.stream, error)) {
+            error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
+            return false;
+        }
+        const bool hybrid = s.hybrid && tokens == 1;
+        const bool grouped = s.grouped && tokens > 1;
+        if (grouped) {
+            if (!s.mark(ev.project_begin, error) ||
+                !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream, error) ||
+                !moe_project_grouped(l.experts.format, s.groups, kMoeExperts, tokens, s.route_list, s.attn_inputs,
+                                     tokens, w.beta, w.linear_beta, moe, s.stream, error)) {
+                error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
+                return false;
+            }
+        } else if (hybrid) {
+            resolve_hybrid<<<1, 256, 0, s.stream>>>(s.table + p * kMoeExperts, s.resident + p * kMoeExperts,
+                                                    moe.ids, p, s.attn_inputs, s.selected, s.box_device, s.seq, s.cpu);
+        } else {
+            resolve_routes<<<(tokens * kMoeTop + 255) / 256, 256, 0, s.stream>>>(
+                s.table + p * kMoeExperts, moe.ids, tokens * kMoeTop, s.selected);
+        }
+        if (!grouped && (!s.mark(ev.project_begin, error) ||
+            !moe_project(experts, s.attn_inputs, tokens, w.beta, w.linear_beta, moe, {}, s.stream, error))) {
+            error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
+            return false;
+        }
+        if (hybrid) {
+            gather_cpu<<<kMoeTop, 256, 0, s.stream>>>(s.box_device, s.cpu, s.seq, moe.down, s.failed);
+        }
+        if (!s.mark(ev.project_end, error) ||
             !moe_combine(l.ffn_conv, s.ffn_history + v * (kMoeConvTaps - 1) * kHidden,
                          branch, tokens, moe, {}, s.stream, error) || !s.mark(ev.moe_end, error)) {
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
@@ -316,15 +631,21 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         if (!ok(cudaMemcpyAsync(logits.data(), s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
                                s.stream), "read logits", error)) return false;
     }
-    if (s.recording) {
+    {
         s.routes.resize(static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
         s.route_tokens = tokens;
         if (!ok(cudaMemcpy2DAsync(s.routes.data(), tokens * kMoeTop * sizeof(int), s.route_log,
                                   s.chunk * kMoeTop * sizeof(int), tokens * kMoeTop * sizeof(int),
                                   kAttentionVisits, cudaMemcpyDeviceToHost, s.stream), "read routes", error)) return false;
     }
+    if (s.hybrid && (!ok(cudaMemcpyAsync(s.failed_host, s.failed, sizeof(int), cudaMemcpyDeviceToHost, s.stream),
+                         "read CPU handshake status", error))) return false;
     if (!ok(cudaPeekAtLastError(), "launch forward", error) || !s.mark(s.end, error) ||
         !ok(cudaStreamSynchronize(s.stream), "wait for forward", error)) return false;
+    if (s.hybrid && *s.failed_host != 0) {
+        error = "Inkling 2: CPU expert workers did not answer";
+        return false;
+    }
     if (s.profiling) {
         if (!s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
         for (const auto& ev : s.visit_events) {
@@ -344,6 +665,7 @@ std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noex
 void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
     t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = 0.0;
+    t.promotions = t.promoted_bytes = 0;
 }
 
 }  // namespace strata::inkling2

@@ -17,6 +17,21 @@ void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& er
     unavailable(error);
     return nullptr;
 }
+bool RuntimeDevice::configure_experts(const RuntimeWeights&, const RuntimeOptions&, std::array<std::size_t, 2>&,
+                                     std::string& error) {
+    return unavailable(error);
+}
+bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
+    idle = false;
+    return unavailable(error);
+}
+bool RuntimeDevice::promote(const RuntimeWeights&, std::span<const ExpertPromotion>, std::string& error) {
+    return unavailable(error);
+}
+bool RuntimeDevice::vram_resident(int, int) const noexcept { return false; }
+CpuMailbox* RuntimeDevice::mailbox() noexcept { return nullptr; }
+std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return {}; }
+void RuntimeDevice::set_hybrid(bool) noexcept {}
 bool RuntimeDevice::reset(std::string& error) { return unavailable(error); }
 bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uint32_t>,
                             std::span<float>, const ResidualTrace&, std::string& error) {

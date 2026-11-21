@@ -1,10 +1,14 @@
 #include "strata/models/inkling2/inkling2_runtime.hpp"
 
+#include "inkling2_cpu_workers.hpp"
 #include "inkling2_runtime_device.hpp"
+#include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -161,6 +165,8 @@ bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
                     static_cast<float>(c.expert_weights_scale)};
         w.experts.gate_up = save(prefix + "ffn_gate_up_exps.weight", true);
         w.experts.down = save(prefix + "ffn_down_exps.weight", true);
+        if (const auto* t = checkpoint.find(prefix + "ffn_gate_up_exps.weight")) w.gate_up_bytes = t->bytes / c.expert_count;
+        if (const auto* t = checkpoint.find(prefix + "ffn_down_exps.weight")) w.down_bytes = t->bytes / c.expert_count;
         if (c.expert_quant[p] == Inkling2ExpertQuant::Nvfp4) {
             w.experts.format = MoeExpertFormat::Nvfp4;
             w.experts.gate_up_scales = f("ffn_gate_up_exps.scale");
@@ -180,12 +186,90 @@ bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
     return error.empty();
 }
 
+// Operator overrides of the expert-cache options (docs/models/inkling2.md).
+bool apply_environment(RuntimeOptions& o, std::string& error) {
+    auto number = [&](const char* name, double& value, double lo, double hi) {
+        const char* text = std::getenv(name);
+        if (!text || !*text) return true;
+        char* end{};
+        const double parsed = std::strtod(text, &end);
+        if (end == text || *end != '\0' || !(parsed >= lo && parsed <= hi)) {
+            error = std::string(name) + " must be a number in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
+            return false;
+        }
+        value = parsed;
+        return true;
+    };
+    auto flag = [&](const char* name, bool& value) {
+        double v = value ? 1.0 : 0.0;
+        if (!number(name, v, 0.0, 1.0)) return false;
+        value = v != 0.0;
+        return true;
+    };
+    auto count = [&](const char* name, std::uint32_t& value, double hi) {
+        double v = value;
+        if (!number(name, v, 0.0, hi)) return false;
+        value = static_cast<std::uint32_t>(v);
+        return true;
+    };
+    return number("STRATA_INKLING2_VRAM_HEADROOM_GIB", o.vram_headroom_gib, 0.0, 64.0) &&
+           number("STRATA_INKLING2_EXPERT_CACHE_GIB", o.expert_cache_gib, -1.0, 1024.0) &&
+           count("STRATA_INKLING2_PROMOTE_DECODE", o.decode_promotions, 4096) &&
+           count("STRATA_INKLING2_PROMOTE_PREFILL", o.prefill_promotions, 4096) &&
+           number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
+           count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
+           flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill);
+}
+
+std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
+    std::vector<ExpertLayerSpec> layers(w.layer.size());
+    for (std::size_t p = 0; p < layers.size(); ++p) {
+        std::uint32_t passes = 0;
+        for (const int phys : w.physical) passes += phys == static_cast<int>(p);
+        layers[p] = {static_cast<std::uint32_t>(kMoeExperts), static_cast<std::uint32_t>(kMoeTop),
+                     w.layer[p].experts.format == MoeExpertFormat::Nvfp4 ? 0U : 1U, passes};
+    }
+    return layers;
+}
+
 }  // namespace
 
 struct Inkling2Runtime::State {
+    // Declared after `device`: the workers are joined before the device
+    // frees the mailbox and records they read.
     RuntimeDevice device;
+    CpuExpertWorkers workers;
     RuntimeWeights weights{};
     RuntimeOptions options;
+    ExpertFrequencyCache cache;
+    std::vector<ExpertPromotion> promotions;
+    std::uint64_t expert_uses{};
+    std::uint64_t expert_vram_uses{};
+    // Count the chunk's routed uses, then plan the next promotions if the
+    // previous batch has landed. Residency only changes between forwards.
+    bool update_residency(std::string& error) {
+        auto& s = *this;
+        int tokens = 0;
+        const auto routes = s.device.last_routes(tokens);
+        if (tokens == 0) return true;
+        for (int v = 0; v < kAttentionVisits; ++v) {
+            const int p = s.weights.physical[v];
+            for (int i = 0; i < tokens * kMoeTop; ++i) {
+                const int e = routes[static_cast<std::size_t>(v * tokens * kMoeTop + i)];
+                s.cache.observe(p, static_cast<std::uint32_t>(e));
+                ++s.expert_uses;
+                s.expert_vram_uses += s.device.vram_resident(p, e) ? 1U : 0U;
+            }
+        }
+        s.cache.end_tokens(static_cast<std::uint32_t>(tokens));
+        bool idle{};
+        if (!s.device.promotions_idle(idle, error)) return false;
+        if (!idle) return true;
+        s.promotions.clear();
+        s.cache.plan(tokens == 1 ? s.options.decode_promotions : s.options.prefill_promotions, s.promotions);
+        return s.device.promote(s.weights, s.promotions, error);
+    }
+
     std::vector<float> logits;
     std::uint32_t position{};
     bool failed{};
@@ -214,11 +298,25 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     state->options = options;
     state->options.chunk = std::min(options.chunk, options.context);
     std::string error;
+    if (!apply_environment(state->options, error)) return failure(std::move(error));
+    std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
         !state->device.initialize(state->options, error) ||
-        !load_weights(state->device, checkpoint.value, map, state->weights, error)) {
+        !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
+        !state->device.configure_experts(state->weights, state->options, slots, error)) {
         return failure(std::move(error));
+    }
+    const auto layers = expert_layers(state->weights);
+    if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
+        !configured.ok()) return configured;
+    if (state->options.cpu_threads > 0) {
+        std::vector<MoeExpertFormat> formats;
+        for (const auto& l : state->weights.layer) formats.push_back(l.experts.format);
+        if (!state->workers.start(static_cast<int>(state->options.cpu_threads), state->device.mailbox(),
+                                  state->device.mapped_experts(), formats, state->weights.beta,
+                                  state->weights.linear_beta, error)) return failure(std::move(error));
+        state->device.set_hybrid(true);
     }
     state->logits.resize(c.vocab_size_unpadded);
     state_ = std::move(state);
@@ -253,11 +351,17 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
     // Fail closed if execution (or the optional trace callback) stops partway
     // through a visit: histories have advanced and cannot be rolled back.
     s.failed = true;
+    struct Resume {
+        CpuExpertWorkers& w;
+        explicit Resume(CpuExpertWorkers& workers) : w(workers) { if (w.running()) w.resume(); }
+        ~Resume() { if (w.running()) w.pause(); }
+    } resume(s.workers);
     while (!tokens.empty()) {
         const auto n = std::min(tokens.size(), static_cast<std::size_t>(s.options.chunk));
         const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
         std::string error;
-        if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+        if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error) ||
+            !s.update_residency(error)) {
             return failure(std::move(error));
         }
         s.position += static_cast<std::uint32_t>(n);
@@ -273,8 +377,22 @@ std::span<const float> Inkling2Runtime::logits() const noexcept {
 }
 
 std::uint32_t Inkling2Runtime::position() const noexcept { return state_ ? state_->position : 0; }
-RuntimeProfile Inkling2Runtime::profile() const noexcept { return state_ ? state_->device.profile() : RuntimeProfile{}; }
-void Inkling2Runtime::clear_timings() noexcept { if (state_) state_->device.clear_timings(); }
+RuntimeProfile Inkling2Runtime::profile() const noexcept {
+    if (!state_) return {};
+    auto p = state_->device.profile();
+    p.expert_uses = state_->expert_uses;
+    p.expert_vram_uses = state_->expert_vram_uses;
+    const auto cpu = state_->workers.stats();
+    p.cpu_routes = cpu.routes;
+    p.cpu_ms = cpu.busy_ms;
+    return p;
+}
+void Inkling2Runtime::clear_timings() noexcept {
+    if (!state_) return;
+    state_->device.clear_timings();
+    state_->expert_uses = state_->expert_vram_uses = 0;
+    state_->workers.clear_stats();
+}
 std::span<const std::int32_t> Inkling2Runtime::last_routes(int& tokens) const noexcept {
     tokens = 0;
     return state_ ? state_->device.last_routes(tokens) : std::span<const std::int32_t>{};

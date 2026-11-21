@@ -211,6 +211,7 @@ add_library(strata_models STATIC
     src/models/inkling2/inkling2_chat.cpp
     src/models/inkling2/inkling2_reference.cpp
     src/models/inkling2/inkling2_cpu_experts.cpp
+    src/models/inkling2/inkling2_cpu_workers.cpp
     src/models/deepseek/deepseek_manifest.cpp
     src/models/deepseek/deepseek_kv_cache.cpp
     src/models/deepseek/deepseek_attention_kv.cpp

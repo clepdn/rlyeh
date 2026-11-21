@@ -2,6 +2,7 @@
 
 #include "strata/models/inkling2/inkling2_attention.hpp"
 #include "strata/models/inkling2/inkling2_moe.hpp"
+#include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_runtime.hpp"
 
 #include <array>
@@ -13,6 +14,23 @@
 
 namespace strata::inkling2 {
 
+// Decode handshake between the GPU and the CPU expert workers, in mapped
+// pinned memory. Per MoE visit the GPU writes the routes it did not find in
+// VRAM, the normed input and finally `request` (a fresh sequence number); the
+// workers compute those routes' down projections into `out` (in list order)
+// and release `reply` = request. The GPU waits for the reply before combining.
+struct alignas(64) CpuMailbox {
+    std::uint32_t request;
+    std::uint32_t layer;
+    std::uint32_t count;
+    std::uint32_t reserved;
+    std::int32_t rank[kMoeTop];
+    std::int32_t expert[kMoeTop];
+    alignas(64) float x[kMoeHidden];
+    alignas(64) std::uint32_t reply;
+    alignas(64) float out[kMoeTop][kMoeHidden];
+};
+
 struct ControllerWeights {
     const float* down{};
     const float* gain{};
@@ -23,6 +41,8 @@ struct LayerWeights {
     AttentionWeights attention;
     MoeRouterWeights router;
     MoeExpertAccess experts;
+    std::size_t gate_up_bytes{};  // one expert's matrix, original layout
+    std::size_t down_bytes{};
     std::array<ControllerWeights, 4> control;  // Q, K, V, FFN
     const float* attn_query{};
     const float* ffn_query{};
@@ -65,6 +85,25 @@ public:
     // host allocations through CUDA's mapped addresses, not a staging tier.
     [[nodiscard]] void* save_weight(const void* source, std::size_t bytes, bool mapped,
                                     std::string& error);
+    // After every weight is saved: size and allocate the VRAM expert cache
+    // (record class 0 = NVFP4 blocks, 1 = Q5_K/Q8_0 blocks) and point every
+    // expert at its mapped pinned copy. `slots` receives the slot counts.
+    [[nodiscard]] bool configure_experts(const RuntimeWeights& w, const RuntimeOptions& options,
+                                         std::array<std::size_t, 2>& slots, std::string& error);
+    // idle: no promotion copy is in flight (finished copies are activated).
+    [[nodiscard]] bool promotions_idle(bool& idle, std::string& error);
+    // Between forwards, with promotions_idle(): victims stop being read from
+    // the next forward on; promoted experts are copied on a side stream and
+    // used once their copy has completed.
+    [[nodiscard]] bool promote(const RuntimeWeights& w, std::span<const ExpertPromotion> promotions,
+                               std::string& error);
+    // Hybrid decode: one-token forwards hand non-resident routes to the CPU
+    // workers through mailbox(). mapped_experts() are the pinned records.
+    [[nodiscard]] CpuMailbox* mailbox() noexcept;
+    [[nodiscard]] std::span<const MoeExpert> mapped_experts() const noexcept;
+    void set_hybrid(bool enabled) noexcept;
+    // Whether (layer, expert) is currently read from VRAM.
+    [[nodiscard]] bool vram_resident(int layer, int expert) const noexcept;
     [[nodiscard]] bool reset(std::string& error);
     [[nodiscard]] bool forward(const RuntimeWeights& w, int position,
                                std::span<const std::uint32_t> tokens, std::span<float> logits,
