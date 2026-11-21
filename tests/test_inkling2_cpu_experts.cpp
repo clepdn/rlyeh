@@ -61,6 +61,23 @@ struct Fixture {
         };
         fill(gate_up, nv ? kNvBlockBytes : kGgmlQ5_KBlockBytes, nv ? 4 : 2);
         fill(down, nv ? kNvBlockBytes : kGgmlQ8_0BlockBytes, nv ? 4 : 1);
+        if (nv) {
+            // E2M1 nibble 8 is +0 in the table: make every 5th sub-block all
+            // nibble 8 (and gate row 5 / down row 7 entirely) so zero partials
+            // of either sign reach the accumulators.
+            auto zero_codes = [](std::vector<std::uint8_t>& w, std::size_t begin, std::size_t end, int every) {
+                for (std::size_t b = begin; b < end; b += kNvBlockBytes) {
+                    for (int s = 0; s < 4; ++s) {
+                        if (((b / kNvBlockBytes) * 4 + s) % every == 0) std::memset(&w[b + 4 + s * 8], 0x88, 8);
+                    }
+                }
+            };
+            zero_codes(gate_up, 0, gate_up.size(), 5);
+            zero_codes(down, 0, down.size(), 5);
+            const std::size_t gs = kMoeHidden / 64 * kNvBlockBytes, ds = kMoeIntermediate / 64 * kNvBlockBytes;
+            zero_codes(gate_up, 5 * gs, 6 * gs, 1);
+            zero_codes(down, 7 * ds, 8 * ds, 1);
+        }
         x.resize(kTokens * kMoeHidden);
         for (auto& a : x) a = static_cast<float>(static_cast<int>(rng() % 400001) - 200000) / 131072.0F;
         for (std::size_t i = 13; i < x.size(); i += 211) x[i] = -0.0F;
@@ -153,47 +170,56 @@ TEST_CASE("Inkling2 CPU experts match CUDA projections bit for bit") {
     if (!moe_cuda_available()) SKIP("no CUDA device at SM75 or newer");
     for (const auto format : kFormats) {
         const Fixture f(format);
-        DeviceBuffer<std::uint8_t> gate_up(f.gate_up.size()), down(f.down.size());
-        gate_up.upload(f.gate_up);
-        down.upload(f.down);
-        DeviceBuffer<float> x(f.x.size()), situ_gpu(kTokens * kMoeTop * kMoeIntermediate),
-            down_gpu(kTokens * kMoeTop * kMoeHidden);
-        x.upload(f.x);
-        DeviceBuffer<MoeExpert> selected(kTokens * kMoeTop);
-        const MoeWorkspace w{nullptr, nullptr, nullptr, situ_gpu.get(), down_gpu.get()};
-        MoeExpertAccess access;
-        access.format = format;
-        access.selected = selected.get();
-        // One active route per token, varying its rank so comparisons also
-        // verify the strided [token, route, row] workspace indexing.
-        std::vector<MoeExpert> routes(kTokens * kMoeTop);
-        for (int t = 0; t < kTokens; ++t) {
-            routes[t * kMoeTop + (3 * t + 1) % kMoeTop] =
-                {gate_up.get(), down.get(), f.expert.gate_up_scale, f.expert.down_scale};
-        }
-        selected.upload(routes);
-        for (int m : {1, 3, 8, 16}) {
-            std::string error;
-            if (!moe_project(access, x.get(), m, kBeta, kLinearBeta, w, {}, nullptr, error)) {
-                throw std::runtime_error(error);
+        // Aligned device records take the vector staging paths; offsets of 4
+        // (NVFP4 and Q5_K) and 2 bytes (Q8_0, which needs only 2) take the
+        // word and halfword fallbacks.
+        for (const bool misaligned : {false, true}) {
+            const bool nv = format == MoeExpertFormat::Nvfp4;
+            const std::size_t gate_off = misaligned ? 4 : 0;
+            const std::size_t down_off = misaligned ? (nv ? 4 : 2) : 0;
+            DeviceBuffer<std::uint8_t> gate_up(f.gate_up.size() + 16), down(f.down.size() + 16);
+            cuda_ok(cudaMemcpy(gate_up.get() + gate_off, f.gate_up.data(), f.gate_up.size(), cudaMemcpyHostToDevice));
+            cuda_ok(cudaMemcpy(down.get() + down_off, f.down.data(), f.down.size(), cudaMemcpyHostToDevice));
+            DeviceBuffer<float> x(f.x.size()), situ_gpu(kTokens * kMoeTop * kMoeIntermediate),
+                down_gpu(kTokens * kMoeTop * kMoeHidden);
+            x.upload(f.x);
+            DeviceBuffer<MoeExpert> selected(kTokens * kMoeTop);
+            const MoeWorkspace w{nullptr, nullptr, nullptr, situ_gpu.get(), down_gpu.get()};
+            MoeExpertAccess access;
+            access.format = format;
+            access.selected = selected.get();
+            // One active route per token, varying its rank so comparisons also
+            // verify the strided [token, route, row] workspace indexing.
+            std::vector<MoeExpert> routes(kTokens * kMoeTop);
+            for (int t = 0; t < kTokens; ++t) {
+                routes[t * kMoeTop + (3 * t + 1) % kMoeTop] =
+                    {gate_up.get() + gate_off, down.get() + down_off, f.expert.gate_up_scale, f.expert.down_scale};
             }
-            const auto expected_situ = situ_gpu.download(m * kMoeTop * kMoeIntermediate);
-            const auto expected_down = down_gpu.download(m * kMoeTop * kMoeHidden);
-            for (const auto backend : {CpuExpertBackend::Scalar, CpuExpertBackend::Avx512}) {
-                if (backend == CpuExpertBackend::Avx512 && !cpu_expert_avx512_available()) continue;
-                std::vector<float> situ(m * kMoeIntermediate), out(m * kMoeHidden);
-                cpu_expert_gate_up(f.expert, f.x.data(), m, kBeta, kLinearBeta, situ.data(),
-                                   0, kMoeIntermediate, backend);
-                cpu_expert_down(f.expert, situ.data(), m, out.data(), 0, kMoeHidden, backend);
-                for (int t = 0; t < m; ++t) {
-                    const int route = t * kMoeTop + (3 * t + 1) % kMoeTop;
-                    const auto label = std::string(format == MoeExpertFormat::Nvfp4 ? "NVFP4" : "Q5_K/Q8_0") +
-                        (backend == CpuExpertBackend::Scalar ? " scalar" : " AVX-512") +
-                        " m=" + std::to_string(m) + " token " + std::to_string(t);
-                    check_bits(situ.data() + t * kMoeIntermediate, expected_situ.data() + route * kMoeIntermediate,
-                               kMoeIntermediate, label + " SiTU");
-                    check_bits(out.data() + t * kMoeHidden, expected_down.data() + route * kMoeHidden,
-                               kMoeHidden, label + " down");
+            selected.upload(routes);
+            for (int m : {1, 3, 8, 16}) {
+                std::string error;
+                if (!moe_project(access, x.get(), m, kBeta, kLinearBeta, w, {}, nullptr, error)) {
+                    throw std::runtime_error(error);
+                }
+                const auto expected_situ = situ_gpu.download(m * kMoeTop * kMoeIntermediate);
+                const auto expected_down = down_gpu.download(m * kMoeTop * kMoeHidden);
+                for (const auto backend : {CpuExpertBackend::Scalar, CpuExpertBackend::Avx512}) {
+                    if (backend == CpuExpertBackend::Avx512 && !cpu_expert_avx512_available()) continue;
+                    std::vector<float> situ(m * kMoeIntermediate), out(m * kMoeHidden);
+                    cpu_expert_gate_up(f.expert, f.x.data(), m, kBeta, kLinearBeta, situ.data(),
+                                       0, kMoeIntermediate, backend);
+                    cpu_expert_down(f.expert, situ.data(), m, out.data(), 0, kMoeHidden, backend);
+                    for (int t = 0; t < m; ++t) {
+                        const int route = t * kMoeTop + (3 * t + 1) % kMoeTop;
+                        const auto label = std::string(format == MoeExpertFormat::Nvfp4 ? "NVFP4" : "Q5_K/Q8_0") +
+                            (backend == CpuExpertBackend::Scalar ? " scalar" : " AVX-512") +
+                            (misaligned ? " misaligned" : "") +
+                            " m=" + std::to_string(m) + " token " + std::to_string(t);
+                        check_bits(situ.data() + t * kMoeIntermediate, expected_situ.data() + route * kMoeIntermediate,
+                                   kMoeIntermediate, label + " SiTU");
+                        check_bits(out.data() + t * kMoeHidden, expected_down.data() + route * kMoeHidden,
+                                   kMoeHidden, label + " down");
+                    }
                 }
             }
         }
