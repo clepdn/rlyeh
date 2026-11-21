@@ -270,6 +270,43 @@ else()
     target_sources(strata_models PRIVATE src/models/flint/flint_device_stub.cpp)
 endif()
 
+# Inkling 2 needs Turing kernels independently of the shared CUDA backend.
+option(STRATA_ENABLE_INKLING2_CUDA "Build the Inkling 2 CUDA kernels" ON)
+set(STRATA_INKLING2_CUDA_ARCHITECTURES "75" CACHE STRING
+    "CUDA architectures for the Inkling 2 kernels")
+if(STRATA_ENABLE_INKLING2_CUDA AND NOT CMAKE_CUDA_COMPILER)
+    check_language(CUDA)
+endif()
+if(STRATA_ENABLE_INKLING2_CUDA AND CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "")
+    set(CMAKE_CUDA_IMPLICIT_LINK_LIBRARIES "")
+    find_package(CUDAToolkit REQUIRED)
+    find_package(Threads REQUIRED)
+    set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
+    set(STRATA_HAS_INKLING2_CUDA ON)
+else()
+    set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe_stub.cpp)
+    set(STRATA_HAS_INKLING2_CUDA OFF)
+endif()
+add_library(strata_inkling2_device STATIC
+    ${STRATA_INKLING2_MOE_SOURCE}
+)
+target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(STRATA_HAS_INKLING2_CUDA)
+    set_target_properties(strata_inkling2_device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_RUNTIME_LIBRARY None
+        POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(strata_inkling2_device PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+    target_link_libraries(strata_inkling2_device PUBLIC
+        "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata_inkling2_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
+endif()
+target_link_libraries(strata_models PUBLIC strata_inkling2_device)
+
 add_library(strata_app STATIC
     src/app/runtime.cpp
     src/app/openai_protocol.cpp
