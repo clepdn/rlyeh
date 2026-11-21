@@ -165,9 +165,6 @@ struct RuntimeDevice::State {
     float* bank_first{};
     float* bank_last{};
     float* attn_inputs{};
-    float* msg_a{};
-    float* msg_kv{};
-    float* controllers{};
     float* rank{};
     float* ffn_history{};
     MoeWorkspace moe;
@@ -305,8 +302,7 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
     if (!s->alloc(s->ids, chunk, error) || !s->alloc(s->current, elements, error) ||
         !s->alloc(s->other, elements, error) || !s->alloc(s->bank_first, elements, error) ||
         !s->alloc(s->bank_last, elements, error) ||
-        !s->alloc(s->attn_inputs, 3 * elements, error) || !s->alloc(s->msg_a, 2 * elements, error) ||
-        !s->alloc(s->msg_kv, 2 * elements, error) || !s->alloc(s->controllers, 3 * elements, error) ||
+        !s->alloc(s->attn_inputs, 3 * elements, error) ||
         !s->alloc(s->rank, 3 * chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
         !s->alloc(s->ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden, error) ||
         !s->alloc(m.logits, chunk * kMoeExperts, error) ||
@@ -561,6 +557,14 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
     const MixInputs bank{{s.bank_first, s.bank_last}, 2};
+    // These seven token-major spans are live only before expert projection
+    // in each visit. The same stream then reuses their storage for routed down
+    // projections; even the last message is consumed by the FFN controller
+    // and normalization before any expert writes moe.down.
+    static_assert(kMoeTop >= 7 && kMoeHidden == kHidden);
+    float* const msg_a = s.moe.down;
+    float* const msg_kv = msg_a + 2 * s.stride;
+    float* const controllers = msg_kv + 2 * s.stride;
     auto mix_current = [&](const float* queries, int rows, float* out, int n, const float* norm = nullptr) {
         MixInputs mix{};
         // Match the reference order: latest saved block first, current last.
@@ -597,14 +601,14 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         }
         if (messages) {
             const int offset = 2 * (p - w.core_begin) * kHidden;
-            s.mix2(bank, w.loop_query + offset, s.msg_a, w.loop_kv_query + offset, s.msg_kv, 2, tokens, w.eps);
+            s.mix2(bank, w.loop_query + offset, msg_a, w.loop_kv_query + offset, msg_kv, 2, tokens, w.eps);
             ControlProblems c{};
             const ControllerWeights* cw = l.control.data();
-            c.p[0] = {q, s.msg_a, cw[0].down, cw[0].gain, cw[0].forget, s.controllers};
-            c.p[1] = {k, s.msg_kv, cw[1].down, cw[1].gain, cw[1].forget, s.controllers + s.stride};
-            c.p[2] = {val, s.msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget, s.controllers + 2 * s.stride};
+            c.p[0] = {q, msg_a, cw[0].down, cw[0].gain, cw[0].forget, controllers};
+            c.p[1] = {k, msg_kv, cw[1].down, cw[1].gain, cw[1].forget, controllers + s.stride};
+            c.p[2] = {val, msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget, controllers + 2 * s.stride};
             s.control3(c, 3, tokens, w.eps);
-            q = s.controllers;
+            q = controllers;
             k = q + s.stride;
             val = k + s.stride;
         }
@@ -625,8 +629,8 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         if (!s.trace(trace, ResidualStage::Attention, v, position, cur, size, error)) return false;
         if (messages) {
             mix_current(l.ffn_query, 1, s.attn_inputs, tokens);
-            s.control(l.control[3], s.attn_inputs, s.msg_a + s.stride, s.controllers, tokens, w.eps);
-            rms_rows<<<tokens, kReduction, 0, s.stream>>>(s.controllers, l.ffn_norm, s.attn_inputs, w.eps);
+            s.control(l.control[3], s.attn_inputs, msg_a + s.stride, controllers, tokens, w.eps);
+            rms_rows<<<tokens, kReduction, 0, s.stream>>>(controllers, l.ffn_norm, s.attn_inputs, w.eps);
         } else {
             mix_current(l.ffn_query, 1, s.attn_inputs, tokens, l.ffn_norm);  // fused rms_rows
         }
