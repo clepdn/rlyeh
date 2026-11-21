@@ -32,6 +32,8 @@ struct RuntimeOptions {
     // Multi-token forwards group routes by expert so each expert is read
     // once per visit (same bits as the per-route projection).
     bool grouped_prefill{true};
+    // Fill the VRAM cache at load, whole layers by passes per token.
+    bool preload_experts{true};
 };
 
 struct RuntimeProfile {
@@ -40,8 +42,11 @@ struct RuntimeProfile {
     double moe_ms{};          // includes mapped expert reads over PCIe
     double projection_ms{};   // subset of MoE; includes mapped expert reads
     double gather_ms{};       // subset of projection: waiting for and gathering CPU routes
+    double pre_attention_ms{};// stream mixes and loop controllers before attention
+    double pre_moe_ms{};      // residual update, FFN mix and norm before the router
     std::uint64_t vram_bytes{};
     std::uint64_t pinned_expert_bytes{};
+    std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
     std::uint64_t expert_cache_slots{};
     std::uint64_t expert_uses{};          // routed (visit, token, rank) uses

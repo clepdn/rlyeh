@@ -96,19 +96,21 @@ bool supports_cuda_profile(const Inkling2Config& c) {
 bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
                   const ReadOnlyMap& map, RuntimeWeights& weights, std::string& error) {
     const auto& c = checkpoint.config;
-    auto save = [&](std::string_view name, bool host = false) -> const void* {
+    auto save = [&](std::string_view name, bool host = false, bool expert = true) -> const void* {
         if (!error.empty()) return nullptr;
         const auto* tensor = checkpoint.find(name);
         if (!tensor) {
             error = "Inkling 2: missing validated tensor " + std::string(name);
             return nullptr;
         }
-        const auto* ptr = device.save_weight(map.at(tensor->absolute_offset), tensor->bytes, host, error);
+        const auto* ptr = device.save_weight(map.at(tensor->absolute_offset), tensor->bytes, host, error, expert);
         if (!ptr) error = tensor->name + ": " + error;
         return ptr;
     };
     auto f32 = [&](std::string_view name) { return static_cast<const float*>(save(name)); };
-    weights.embedding = save("token_embd.weight");
+    // Decode reads one embedding row per token: keep the table (~0.5 GB) in
+    // mapped pinned RAM and give the VRAM to the expert cache.
+    weights.embedding = save("token_embd.weight", true, false);
     weights.output = save("output.weight");
     weights.embedding_norm = f32("token_embd_norm.weight");
     weights.output_norm = f32("output_norm.weight");
@@ -218,7 +220,8 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            count("STRATA_INKLING2_PROMOTE_PREFILL", o.prefill_promotions, 4096) &&
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
-           flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill);
+           flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
+           flag("STRATA_INKLING2_PRELOAD", o.preload_experts);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
@@ -245,6 +248,7 @@ struct Inkling2Runtime::State {
     std::vector<ExpertPromotion> promotions;
     std::uint64_t expert_uses{};
     std::uint64_t expert_vram_uses{};
+    std::vector<double> token_weight;
     // Count the chunk's routed uses, then plan the next promotions if the
     // previous batch has landed. Residency only changes between forwards.
     bool update_residency(std::string& error) {
@@ -252,16 +256,21 @@ struct Inkling2Runtime::State {
         int tokens = 0;
         const auto routes = s.device.last_routes(tokens);
         if (tokens == 0) return true;
+        // Decay first, then weigh token t of the chunk as if it had been
+        // observed in order: decay^(tokens - 1 - t).
+        s.cache.end_tokens(static_cast<std::uint32_t>(tokens));
+        token_weight.resize(static_cast<std::size_t>(tokens));
+        double weight = 1.0;
+        for (int t = tokens - 1; t >= 0; --t, weight *= s.options.cache_decay) token_weight[static_cast<std::size_t>(t)] = weight;
         for (int v = 0; v < kAttentionVisits; ++v) {
             const int p = s.weights.physical[v];
             for (int i = 0; i < tokens * kMoeTop; ++i) {
                 const int e = routes[static_cast<std::size_t>(v * tokens * kMoeTop + i)];
-                s.cache.observe(p, static_cast<std::uint32_t>(e));
+                s.cache.observe(p, static_cast<std::uint32_t>(e), token_weight[static_cast<std::size_t>(i / kMoeTop)]);
                 ++s.expert_uses;
                 s.expert_vram_uses += s.device.vram_resident(p, e) ? 1U : 0U;
             }
         }
-        s.cache.end_tokens(static_cast<std::uint32_t>(tokens));
         bool idle{};
         if (!s.device.promotions_idle(idle, error)) return false;
         if (!idle) return true;
@@ -310,6 +319,24 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     const auto layers = expert_layers(state->weights);
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
         !configured.ok()) return configured;
+    if (state->options.preload_experts && slots[0] + slots[1] > 0) {
+        // Startup prior: a looped layer is read once per pass, so fill the
+        // arena with whole layers in order of passes per token. The tiny
+        // weight lets the first real uses override it.
+        for (std::size_t p = 0; p < layers.size(); ++p) {
+            for (std::uint32_t e = 0; e < layers[p].experts; ++e) {
+                state->cache.observe(static_cast<int>(p), e, 1e-6 * layers[p].passes_per_token);
+            }
+        }
+        state->promotions.clear();
+        state->cache.plan(slots[0] + slots[1], state->promotions);
+        bool idle{};
+        if (!state->device.promote(state->weights, state->promotions, error) ||
+            !state->device.wait_promotions(error) || !state->device.promotions_idle(idle, error)) {
+            return failure(std::move(error));
+        }
+        state->cache.clear_stats();
+    }
     if (state->options.cpu_threads > 0) {
         std::vector<MoeExpertFormat> formats;
         for (const auto& l : state->weights.layer) formats.push_back(l.experts.format);

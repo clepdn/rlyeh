@@ -84,7 +84,7 @@ public:
     // Weight bytes stay in their original GGUF representation. S5 reads the
     // host allocations through CUDA's mapped addresses, not a staging tier.
     [[nodiscard]] void* save_weight(const void* source, std::size_t bytes, bool mapped,
-                                    std::string& error);
+                                    std::string& error, bool expert = true);
     // After every weight is saved: size and allocate the VRAM expert cache
     // (record class 0 = NVFP4 blocks, 1 = Q5_K/Q8_0 blocks) and point every
     // expert at its mapped pinned copy. `slots` receives the slot counts.
@@ -102,6 +102,8 @@ public:
     [[nodiscard]] CpuMailbox* mailbox() noexcept;
     [[nodiscard]] std::span<const MoeExpert> mapped_experts() const noexcept;
     void set_hybrid(bool enabled) noexcept;
+    // Blocks until the promotion copies in flight have completed.
+    [[nodiscard]] bool wait_promotions(std::string& error);
     // Whether (layer, expert) is currently read from VRAM.
     [[nodiscard]] bool vram_resident(int layer, int expert) const noexcept;
     [[nodiscard]] bool reset(std::string& error);

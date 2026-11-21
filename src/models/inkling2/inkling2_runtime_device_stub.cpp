@@ -13,7 +13,7 @@ bool unavailable(std::string& error) {
 }
 }  // namespace
 bool RuntimeDevice::initialize(const RuntimeOptions&, std::string& error) { return unavailable(error); }
-void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error) {
+void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error, bool) {
     unavailable(error);
     return nullptr;
 }
@@ -29,6 +29,7 @@ bool RuntimeDevice::promote(const RuntimeWeights&, std::span<const ExpertPromoti
     return unavailable(error);
 }
 bool RuntimeDevice::vram_resident(int, int) const noexcept { return false; }
+bool RuntimeDevice::wait_promotions(std::string& error) { return unavailable(error); }
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return nullptr; }
 std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return {}; }
 void RuntimeDevice::set_hybrid(bool) noexcept {}

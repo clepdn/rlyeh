@@ -104,6 +104,7 @@ struct VisitEvents {
     cudaEvent_t project_end{};
     cudaEvent_t moe_end{};
     cudaEvent_t gather_begin{};
+    cudaEvent_t visit_begin{};
 };
 
 }  // namespace
@@ -325,14 +326,15 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
             if (!s->event(ev.attention_begin, error) || !s->event(ev.attention_end, error) ||
                 !s->event(ev.moe_begin, error) || !s->event(ev.project_begin, error) ||
                 !s->event(ev.project_end, error) || !s->event(ev.moe_end, error) ||
-                !s->event(ev.gather_begin, error)) return false;
+                !s->event(ev.gather_begin, error) || !s->event(ev.visit_begin, error)) return false;
         }
     }
     state_ = std::move(s);
     return reset(error);
 }
 
-void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool mapped, std::string& error) {
+void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool mapped, std::string& error,
+                                bool expert) {
     auto& s = *state_;
     if (mapped) {
         s.pinned.push_back(nullptr);
@@ -340,7 +342,7 @@ void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool map
         void* address{};
         if (!ok(cudaHostGetDevicePointer(&address, s.pinned.back(), 0), "map expert address", error)) return nullptr;
         std::memcpy(s.pinned.back(), source, bytes);
-        s.totals.pinned_expert_bytes += bytes;
+        (expert ? s.totals.pinned_expert_bytes : s.totals.pinned_other_bytes) += bytes;
         return address;
     }
     std::byte* dest{};
@@ -478,6 +480,11 @@ bool RuntimeDevice::promote(const RuntimeWeights& w, std::span<const ExpertPromo
     return ok(cudaEventRecord(s.copy_done, s.copy_stream), "record expert copies", error);
 }
 
+bool RuntimeDevice::wait_promotions(std::string& error) {
+    auto& s = *state_;
+    return !s.copying || ok(cudaEventSynchronize(s.copy_done), "wait for expert copies", error);
+}
+
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return state_->box; }
 std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return state_->mapped; }
 void RuntimeDevice::set_hybrid(bool enabled) noexcept { state_->hybrid = enabled; }
@@ -533,6 +540,7 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         const int p = w.physical[v];
         const auto& l = w.layer[p];
         const auto& ev = s.visit_events[v];
+        if (!s.mark(ev.visit_begin, error)) return false;
         const bool messages = v >= w.core_begin + core_length && v < core_limit;
         if (messages && p == w.core_begin) {
             // E and the prelude stream B0 stay in slots 0,1. Snapshot B1
@@ -664,7 +672,9 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
             if (!s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error) ||
                 !s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
                 !s.sum(s.totals.projection_ms, ev.project_begin, ev.project_end, error) ||
-                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error)) return false;
+                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error) ||
+                !s.sum(s.totals.pre_attention_ms, ev.visit_begin, ev.attention_begin, error) ||
+                !s.sum(s.totals.pre_moe_ms, ev.attention_end, ev.moe_begin, error)) return false;
         }
     }
     return true;
@@ -677,7 +687,7 @@ std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noex
 }
 void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
-    t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = 0.0;
+    t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = t.pre_attention_ms = t.pre_moe_ms = 0.0;
     t.promotions = t.promoted_bytes = 0;
 }
 
