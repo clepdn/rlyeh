@@ -255,7 +255,7 @@ TEST_CASE("GGUF rejects non-power-of-two alignment and unknown tensor types") {
     {
         GgufBuilder builder;
         builder.u32_key("general.alignment", 32U);
-        builder.tensor("w", {64}, 2, 16);
+        builder.tensor("w", {64}, 0xFFFFFFFFU, 16);
         const auto file = builder.build();
         const auto result = strata::parse_gguf_metadata(file, file.size());
         REQUIRE(!result.ok());
