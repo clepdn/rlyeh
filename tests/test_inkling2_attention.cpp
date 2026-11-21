@@ -407,7 +407,7 @@ void check_wrap_and_split() {
         std::vector<float> keys, values;
         for (int pos = 0; pos < total;) {
             const int n = pos < 1021 ? std::min(batch, 1021 - pos) : pos == 1021 ? 8 :
-                          pos < 1149 ? std::min(batch, 1149 - pos) : pos == 1149 ? 8 : 1;
+                          pos < 1149 ? std::min(batch, 1149 - pos) : pos == 1149 ? 9 : 1;
             std::vector<float> x(static_cast<std::size_t>(emb * n));
             for (int j = 0; j < n; ++j) {
                 for (int c = 0; c < emb; ++c) {
