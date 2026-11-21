@@ -33,9 +33,11 @@ endif()
 if(STRATA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     enable_language(CUDA)
     set(STRATA_CUDA_SOURCE kernels/cuda/backend.cu)
+    set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cuda/ggml_quant_device.cu)
     set(STRATA_HAS_CUDA ON)
 else()
     set(STRATA_CUDA_SOURCE src/platform/cuda_backend_stub.cpp)
+    set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cpu/ggml_quant_device.cpp)
     set(STRATA_HAS_CUDA OFF)
 endif()
 
@@ -100,9 +102,20 @@ add_library(strata_kernels STATIC
     kernels/cpu/q4_reference.cpp
     kernels/cpu/glm_int4.cpp
     kernels/cpu/attention_reference.cpp
+    kernels/cpu/ggml_half.cpp
+    kernels/cpu/ggml_q8_0.cpp
+    kernels/cpu/ggml_q5_k.cpp
+    ${STRATA_GGML_QUANT_DEVICE_SOURCE}
 )
 target_include_directories(strata_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_kernels PUBLIC strata_device)
+# Q5_K decode uses the same separately rounded weight expression as ggml.
+set_source_files_properties(kernels/cpu/ggml_q5_k.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+if(STRATA_HAS_CUDA)
+    # Only this target needs Turing code; leave the shared backend and Marlin unchanged.
+    set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY None)
+endif()
 
 add_library(strata_engine STATIC
     src/engine/chat_protocol.cpp
@@ -327,6 +340,7 @@ target_link_libraries(strata-glm53-attnbench PRIVATE strata_core)
 if(STRATA_HAS_CUDA)
     find_package(CUDAToolkit REQUIRED)
     target_link_libraries(strata_device PUBLIC CUDA::cublas)
+    target_link_libraries(strata_kernels PUBLIC CUDA::cudart)
 
     if(STRATA_ENABLE_NCCL)
         # NCCL is rarely installed system-wide. In practice it arrives with the
@@ -493,6 +507,7 @@ if(BUILD_TESTING)
         tests/test_flint_cpu_experts.cpp
         tests/test_flint_gguf.cpp
         tests/test_gguf.cpp
+        tests/test_ggml_quant.cpp
         tests/test_deepseek_manifest.cpp
         tests/test_deepseek_rank_shard.cpp
         tests/test_deepseek_rank_local_topology.cpp
@@ -517,6 +532,7 @@ if(BUILD_TESTING)
         tests/test_tokenizer.cpp
         tests/test_worker_pool.cpp
     )
+    set_source_files_properties(tests/test_ggml_quant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
     target_link_libraries(strata-tests PRIVATE strata_core)
     target_compile_definitions(strata-tests PRIVATE
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
