@@ -1,3 +1,77 @@
+constexpr int kDecodeRowsPerBlock = kThreads / 32;
+
+struct Q8Job {
+    const void* weights;
+    const float* input;
+    float* output;
+};
+
+// Same lane partition and fmaf/warp_sum order as q8_row_partial<1> in
+// ggml_quant_row.cuh: lane l accumulates blocks l/8, l/8+4, ... at offset
+// (l%8)*4, in increasing block order, then the identical warp_sum tree.
+template <int Columns>
+__device__ __forceinline__ float decode_q8_dot(const GgmlBlockQ8_0* w, const float* x, int lane) {
+    constexpr int blocks = Columns / 32;
+    const int off = (lane & 7) * 4;
+    float acc = 0;
+#pragma unroll 6
+    for (int b = lane / 8; b < blocks; b += 4) {
+        const auto& block = w[b];
+        const float d = __half2float(__ushort_as_half(__ldcs(&block.d)));
+        // Native Q8_0 only guarantees two-byte alignment (34-byte blocks).
+        const auto* q = reinterpret_cast<const std::uint16_t*>(block.qs + off);
+        const unsigned lo = __ldcs(q);
+        const unsigned hi = __ldcs(q + 1);
+        const auto a = __ldg(reinterpret_cast<const float4*>(x + b * 32 + off));
+        acc = fmaf(static_cast<float>(static_cast<std::int8_t>(lo)) * d, a.x, acc);
+        acc = fmaf(static_cast<float>(static_cast<std::int8_t>(lo >> 8)) * d, a.y, acc);
+        acc = fmaf(static_cast<float>(static_cast<std::int8_t>(hi)) * d, a.z, acc);
+        acc = fmaf(static_cast<float>(static_cast<std::int8_t>(hi >> 8)) * d, a.w, acc);
+    }
+    return warp_sum(acc);
+}
+
+template <int Columns>
+__device__ __forceinline__ float decode_q8_row(const void* weights, const float* x, int row, int lane) {
+    const auto* w = static_cast<const GgmlBlockQ8_0*>(weights) + static_cast<std::size_t>(row) * (Columns / 32);
+    return decode_q8_dot<Columns>(w, x, lane);
+}
+
+// CTA ranges are assigned to matrices, so no warp divergence between jobs.
+// Q, relative and gate always use the Q norm; K/V may have distinct inputs.
+constexpr int kDecodeQ8Rows = 2 * kQ + 2 * kKv + kHeads * kRel;
+
+__global__ void decode_input_project(Q8Job q, Q8Job k, Q8Job v, Q8Job rel, Q8Job gate,
+                                     Bf16Job sink, Bf16Job k_dyn, Bf16Job v_dyn) {
+    int row = blockIdx.x * kDecodeRowsPerBlock + threadIdx.x / 32;
+    if (row >= kDecodeQ8Rows) {
+        row -= kDecodeQ8Rows;
+        if (row < kHeads) bf16_project_row(sink, row, 0);
+        else if (row < kHeads + kDyn) bf16_project_row(k_dyn, row - kHeads, 0);
+        else bf16_project_row(v_dyn, row - kHeads - kDyn, 0);
+        return;
+    }
+    Q8Job job;
+    if (row < kQ) job = q;
+    else if ((row -= kQ) < kKv) job = k;
+    else if ((row -= kKv) < kKv) job = v;
+    else if ((row -= kKv) < kHeads * kRel) job = rel;
+    else {
+        row -= kHeads * kRel;
+        job = gate;
+    }
+    const int lane = threadIdx.x & 31;
+    const float value = decode_q8_row<kEmb>(job.weights, job.input, row, lane);
+    if (lane == 0) job.output[row] = value;
+}
+
+__global__ void decode_output_project(const void* weights, const float* input, float* output) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kDecodeRowsPerBlock + threadIdx.x / 32;
+    const float value = decode_q8_row<kQ>(weights, input, row, lane);
+    if (lane == 0) output[row] = value;
+}
+
 // Wider prefill uses a tiled GEMM; weights remain in their native Q8_0
 // format and are dequantized into FP32 shared memory for each K tile. No
 // extra rounding of the FP32 activations, or persistent widened weights.

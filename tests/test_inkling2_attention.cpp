@@ -16,10 +16,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -443,6 +445,150 @@ void check_wrap_and_split() {
     gpu(cudaStreamSynchronize(stream.handle));
 }
 
+
+// Random native-format weights for the decode equivalence test. Each
+// projection gets its own matrix so a swapped operand cannot go unnoticed.
+struct RandomWeights {
+    std::vector<std::unique_ptr<DeviceBytes>> storage;
+    std::uint64_t seed;
+    bool misalign; // place Q8_0 matrices at a 2-byte (not 16-byte) offset
+    RandomWeights(std::uint64_t s, bool m) : seed(s), misalign(m) {}
+
+    std::uint32_t next() {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::uint32_t>(seed >> 33);
+    }
+    float uniform(float lo, float hi) { return lo + (hi - lo) * static_cast<float>(next() % 1000003) / 1000003.0F; }
+
+    template <typename T>
+    const T* upload(const std::vector<T>& host, std::size_t offset = 0) {
+        storage.push_back(std::make_unique<DeviceBytes>(host.size() * sizeof(T) + offset));
+        auto* dst = static_cast<std::byte*>(storage.back()->pointer) + offset;
+        gpu(cudaMemcpy(dst, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return reinterpret_cast<const T*>(dst);
+    }
+    const void* q8(int rows, int columns) {
+        std::vector<strata::GgmlBlockQ8_0> w(static_cast<std::size_t>(rows) * columns / 32);
+        for (auto& b : w) {
+            b.d = strata::ggml_f32_to_fp16(uniform(0.0005F, 0.004F));
+            for (auto& q : b.qs) q = static_cast<std::int8_t>(static_cast<int>(next() % 255) - 127);
+        }
+        return upload(w, misalign ? 2 : 0);
+    }
+    const float* floats(std::size_t n, float lo, float hi) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = uniform(lo, hi);
+        return upload(v);
+    }
+    const std::uint16_t* bf16(std::size_t n, float scale) {
+        std::vector<std::uint16_t> v(n);
+        for (auto& x : v) {
+            const float f = uniform(-scale, scale);
+            std::uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            x = static_cast<std::uint16_t>(bits >> 16);
+        }
+        return upload(v);
+    }
+    AttentionWeights block(bool full) {
+        AttentionWeights w;
+        w.q_norm = floats(emb, 0.5F, 1.5F);
+        w.k_norm = full ? floats(emb, 0.5F, 1.5F) : w.q_norm;
+        w.v_norm = full ? floats(emb, 0.5F, 1.5F) : w.q_norm;
+        w.q = q8(q_width, emb);
+        w.k = q8(kv_width, emb);
+        w.v = q8(kv_width, emb);
+        w.rel = q8(heads * rel, emb);
+        w.gate = q8(q_width, emb);
+        w.output = q8(emb, q_width);
+        w.sink = bf16(static_cast<std::size_t>(heads) * emb, 0.05F);
+        w.k_dynamic = full ? bf16(32U * emb, 0.05F) : nullptr;
+        w.v_dynamic = full ? bf16(32U * emb, 0.05F) : nullptr;
+        w.k_conv = floats(4U * kv_width, -0.6F, 0.6F);
+        w.v_conv = floats(4U * kv_width, -0.6F, 0.6F);
+        w.post_conv = floats(4U * emb, -0.6F, 0.6F);
+        w.q_clip = floats(static_cast<std::size_t>(q_width), 0.5F, 2.0F);
+        w.rel_clip = floats(static_cast<std::size_t>(heads) * rel, 0.5F, 2.0F);
+        w.rel_bias = floats(static_cast<std::size_t>(extent) * rel, -0.5F, 0.5F);
+        return w;
+    }
+};
+
+template <typename T>
+std::vector<T> download_raw(const T* device, std::size_t count, cudaStream_t stream) {
+    std::vector<T> result(count);
+    gpu(cudaMemcpyAsync(result.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost, stream));
+    gpu(cudaStreamSynchronize(stream));
+    return result;
+}
+
+template <typename T>
+void require_same(const T* a, const T* b, std::size_t count, cudaStream_t stream, const std::string& what) {
+    const auto x = download_raw(a, count, stream);
+    const auto y = download_raw(b, count, stream);
+    if (std::memcmp(x.data(), y.data(), count * sizeof(T)) != 0) {
+        std::size_t i = 0;
+        while (std::memcmp(&x[i], &y[i], sizeof(T)) == 0) ++i;
+        throw std::runtime_error("decode mismatch in " + what + " at element " + std::to_string(i));
+    }
+}
+
+// Runs the optimized one-token path against the retained reference path
+// (the original launch sequence) and compares every traced output, the
+// attention output, the visible KV ring, and conv history bit for bit.
+void check_decode_bit_exact(int context, int max_chunk, int prefill, const std::vector<int>& visits,
+                            const std::vector<std::pair<int, int>>& decode_ranges, bool misalign = false) {
+    const Stream stream;
+    RandomWeights random(0x1234abcdULL + static_cast<std::uint64_t>(context), misalign);
+    Inkling2Attention fast;
+    Inkling2Attention slow(AttentionDecodePath::Reference);
+    std::string error;
+    require_ok(fast.initialize(context, max_chunk, stream.handle, error), error);
+    require_ok(slow.initialize(context, max_chunk, stream.handle, error), error);
+    DeviceBytes input(3U * emb * static_cast<std::size_t>(max_chunk) * sizeof(float));
+    DeviceBytes out_fast(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    DeviceBytes out_slow(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    for (const int visit : visits) {
+        const bool full = (visit + 1) % 6 == 0;
+        const auto w = random.block(full);
+        int pos = 0;
+        const auto step = [&](int n, bool compare) {
+            std::vector<float> x(3U * emb * n);
+            for (auto& v : x) v = random.uniform(-2.0F, 2.0F);
+            gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, stream.handle));
+            const float* xq = input.floats();
+            const float* xk = full ? xq + static_cast<std::size_t>(emb) * n : xq;
+            const float* xv = full ? xk + static_cast<std::size_t>(emb) * n : xq;
+            AttentionTrace a, b;
+            require_ok(fast.forward(visit, pos, n, w, {xq, xk, xv}, out_fast.floats(), error, &a), error);
+            require_ok(slow.forward(visit, pos, n, w, {xq, xk, xv}, out_slow.floats(), error, &b), error);
+            if (compare) {
+                const auto at = "visit " + std::to_string(visit) + " position " + std::to_string(pos) + ": ";
+                require_same(a.q, b.q, q_width * static_cast<std::size_t>(n), stream.handle, at + "q");
+                require_same(a.k, b.k, kv_width * static_cast<std::size_t>(n), stream.handle, at + "k");
+                require_same(a.v, b.v, kv_width * static_cast<std::size_t>(n), stream.handle, at + "v");
+                require_same(a.rel, b.rel, heads * rel * static_cast<std::size_t>(n), stream.handle, at + "rel");
+                require_same(a.bias, b.bias, heads * table_width * static_cast<std::size_t>(n), stream.handle, at + "bias");
+                require_same(a.value_mix, b.value_mix, q_width * static_cast<std::size_t>(n), stream.handle, at + "mix");
+                require_same(static_cast<const float*>(out_fast.floats()), static_cast<const float*>(out_slow.floats()),
+                             emb * static_cast<std::size_t>(n), stream.handle, at + "output");
+                require_same(a.history, b.history, 3U * (2 * kv_width + emb), stream.handle, at + "history");
+                REQUIRE(a.cache_slots == b.cache_slots);
+                // Compare the slots written so far (the rest are undefined).
+                const auto written = static_cast<std::size_t>(std::min(pos + n, a.cache_slots)) * kv_width;
+                require_same(a.keys, b.keys, written, stream.handle, at + "keys");
+                require_same(a.values, b.values, written, stream.handle, at + "values");
+            }
+            pos += n;
+        };
+        if (prefill > 0) step(std::min(prefill, max_chunk), true);
+        for (const auto& [begin, end] : decode_ranges) {
+            while (pos < begin) step(std::min(max_chunk, begin - pos), false);
+            while (pos < end) step(1, true);
+        }
+    }
+}
+
 }  // namespace
 #endif
 
@@ -471,6 +617,21 @@ TEST_CASE("Inkling 2 CUDA attention: cache wrap, visits, sink and split merge ma
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
     check_wrap_and_split();
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: one-token decode is bit-identical to the reference path") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    // Sliding ring: 1024 + 32 - 1 = 1055 slots. Decode every token across
+    // the 1024-key window edge and the ring wrap; visits 5 and 11 are full.
+    check_decode_bit_exact(1200, 32, 7, {0, 5, 7, 11}, {{7, 80}, {1000, 1070}, {1180, 1200}});
+    // Full visits past 8192 positions (tau > 1) and long split counts.
+    check_decode_bit_exact(8400, 512, 0, {23, 6}, {{0, 3}, {8185, 8200}});
+    // Native Q8_0 tensors need only 2-byte alignment; exercise that path too.
+    check_decode_bit_exact(1100, 64, 3, {4, 5}, {{3, 40}, {1020, 1030}, {1080, 1100}}, true);
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif

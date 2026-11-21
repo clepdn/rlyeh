@@ -45,11 +45,8 @@ struct Bf16Job {
     int rows;
 };
 
-__global__ void bf16_project(Bf16Job sink, Bf16Job k, Bf16Job v) {
-    const Bf16Job job = blockIdx.z == 0 ? sink : blockIdx.z == 1 ? k : v;
-    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+__device__ __forceinline__ void bf16_project_row(Bf16Job job, int row, int t) {
     if (row >= job.rows) return;
-    const int t = blockIdx.y;
     const int lane = threadIdx.x % 32;
     const auto* w = job.weight + row * kEmb;
     const auto* x = job.input + static_cast<std::size_t>(t) * kEmb;
@@ -59,6 +56,11 @@ __global__ void bf16_project(Bf16Job sink, Bf16Job k, Bf16Job v) {
     }
     acc = warp_sum(acc);
     if (lane == 0) job.output[static_cast<std::size_t>(t) * job.rows + row] = acc;
+}
+
+__global__ void bf16_project(Bf16Job sink, Bf16Job k, Bf16Job v) {
+    const Bf16Job job = blockIdx.z == 0 ? sink : blockIdx.z == 1 ? k : v;
+    bf16_project_row(job, blockIdx.x * 4 + threadIdx.x / 32, blockIdx.y);
 }
 
 // The old state is immutable until all token blocks have read it. The range
@@ -83,14 +85,11 @@ __device__ float convolve(const float* x, const float* state, const float* taps,
     return (samples[3] + y) * (dyn ? 1.0F / 3.0F : 0.4472135954999579F);
 }
 
-__global__ void prepare_kv(const float* k0, const float* v0, const float* history,
-                           const float* k_conv, const float* v_conv,
-                           const float* k_dyn, const float* v_dyn,
-                           float* k, float* v, __half* keys, __half* values,
-                           int start, int slots) {
-    const int head = blockIdx.x;
-    const int t = blockIdx.y;
-    const bool is_v = blockIdx.z != 0;
+__device__ __forceinline__ void prepare_kv_head(const float* k0, const float* v0, const float* history,
+                                                const float* k_conv, const float* v_conv,
+                                                const float* k_dyn, const float* v_dyn,
+                                                float* k, float* v, __half* keys, __half* values,
+                                                int start, int slots, int head, int t, bool is_v) {
     const int c = head * kDim + threadIdx.x;
     const auto* dyn = is_v ? v_dyn : k_dyn;
     const float a = convolve(is_v ? v0 : k0, history + (is_v ? 3 * kKv : 0),
@@ -104,11 +103,19 @@ __global__ void prepare_kv(const float* k0, const float* v0, const float* histor
     (is_v ? values : keys)[slot * kKv + c] = __float2half_rn(a * scale);
 }
 
-__global__ void prepare_q_bias(float* q, float* rel, const float* sink,
-                               const float* q_clip, const float* rel_clip,
-                               const float* rel_bias, float* bias, int start, bool full) {
-    const int h = blockIdx.x;
-    const int t = blockIdx.y;
+__global__ void prepare_kv(const float* k0, const float* v0, const float* history,
+                           const float* k_conv, const float* v_conv,
+                           const float* k_dyn, const float* v_dyn,
+                           float* k, float* v, __half* keys, __half* values,
+                           int start, int slots) {
+    prepare_kv_head(k0, v0, history, k_conv, v_conv, k_dyn, v_dyn, k, v, keys, values,
+                    start, slots, blockIdx.x, blockIdx.y, blockIdx.z != 0);
+}
+
+__device__ __forceinline__ void prepare_q_head(float* q, float* rel, const float* sink,
+                                               const float* q_clip, const float* rel_clip,
+                                               const float* rel_bias, float* bias, int start, bool full,
+                                               int h, int t) {
     const int d = threadIdx.x;
     const auto row = static_cast<std::size_t>(t) * kHeads + h;
     const float tau = full ? 1.0F + 0.1F * logf(fmaxf(1.0F, (start + t + 1) / 8192.0F)) : 1.0F;
@@ -138,6 +145,45 @@ __global__ void prepare_q_bias(float* q, float* rel, const float* sink,
     if (d == 0) bias[row * kTable + kExtent] = neg_sink;
 }
 
+__global__ void prepare_q_bias(float* q, float* rel, const float* sink,
+                               const float* q_clip, const float* rel_clip,
+                               const float* rel_bias, float* bias, int start, bool full) {
+    prepare_q_head(q, rel, sink, q_clip, rel_clip, rel_bias, bias, start, full, blockIdx.x, blockIdx.y);
+}
+
+// One-token history update for a channel whose old taps this thread alone
+// has read: the same values save_history stores for tokens == 1.
+__device__ __forceinline__ void shift_history(float* state, float x) {
+    const float a = state[1];
+    const float b = state[2];
+    state[0] = a;
+    state[1] = b;
+    state[2] = x;
+}
+
+// Decode: prepare_kv (blocks 0..15, K heads then V heads), prepare_q_bias
+// (blocks 16..39) and the K/V part of save_history in one launch. The
+// position comes from device memory so the launch is position-independent.
+__global__ void decode_prepare(const float* k0, const float* v0, float* history,
+                               const float* k_conv, const float* v_conv,
+                               const float* k_dyn, const float* v_dyn,
+                               float* k, float* v, __half* keys, __half* values,
+                               float* q, float* rel, const float* sink,
+                               const float* q_clip, const float* rel_clip, const float* rel_bias,
+                               float* bias, const int* position, int slots, bool full) {
+    const int start = *position;
+    if (blockIdx.x >= 2 * kKvHeads) {
+        prepare_q_head(q, rel, sink, q_clip, rel_clip, rel_bias, bias, start, full, blockIdx.x - 2 * kKvHeads, 0);
+        return;
+    }
+    const int head = blockIdx.x % kKvHeads;
+    const bool is_v = blockIdx.x >= kKvHeads;
+    prepare_kv_head(k0, v0, history, k_conv, v_conv, k_dyn, v_dyn, k, v, keys, values,
+                    start, slots, head, 0, is_v);
+    const int c = head * kDim + threadIdx.x;
+    shift_history(history + (is_v ? 3 * kKv : 0) + 3 * c, (is_v ? v0 : k0)[c]);
+}
+
 __global__ void post_convolve(const float* x, const float* history, const float* taps, float* out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
@@ -145,9 +191,21 @@ __global__ void post_convolve(const float* x, const float* history, const float*
         convolve(x, history + 6 * kKv, taps, nullptr, kEmb, t, c);
 }
 
+// Decode: post_convolve plus the post-projection part of save_history; the
+// last kernel of a visit also advances the device position.
+__global__ void decode_post(const float* post0, float* history, const float* taps, float* out, int* position) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c == 0) ++*position;
+    if (c >= kEmb) return;
+    float* state = history + 6 * kKv;
+    out[c] = convolve(post0, state, taps, nullptr, kEmb, 0, c);
+    shift_history(state + 3 * c, post0[c]);
+}
+
 __global__ void save_history(float* history, const float* k0, const float* v0,
-                             const float* post0, int tokens) {
+                             const float* post0, int tokens, int* position) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0) *position += tokens;
     if (i >= kConvChannels) return;
     const int c = i < 2 * kKv ? i % kKv : i - 2 * kKv;
     const int channels = i < 2 * kKv ? kKv : kEmb;
