@@ -20,6 +20,22 @@ namespace {
 
 using detail::JsonCursor;
 
+// Names for the loader's contract mismatch error, kept in sync with the enum.
+[[nodiscard]] std::string_view tokenizer_contract_name(TokenizerContract contract) {
+    switch (contract) {
+        case TokenizerContract::Glm52: return "GLM-5.2";
+        case TokenizerContract::DeepSeekV4: return "DeepSeek-V4";
+        case TokenizerContract::Gemma4: return "Gemma-4";
+        case TokenizerContract::KimiK3: return "Kimi-K3";
+        case TokenizerContract::Laguna: return "Laguna";
+        case TokenizerContract::Inkling: return "Inkling";
+        case TokenizerContract::Qwen4Exp: return "Qwen4-Exp";
+        case TokenizerContract::Flint: return "Flint";
+        case TokenizerContract::Inkling2: return "Inkling-2";
+    }
+    return "unknown";
+}
+
 [[nodiscard]] std::string utf8(std::uint32_t codepoint) {
     std::string output;
     if (codepoint < 0x80U) {
@@ -1131,24 +1147,41 @@ void pretokenize_laguna_chunk(std::string_view text,
 //   |\p{N}{1,3}
 //   | ?[^\s\p{L}\p{N}]+[\r\n/]*
 //   |\s*[\r\n]+ |\s+(?!\S) |\s+
-// where Upper is Lu|Lt|Lm|Lo|M and Lower is Ll|Lm|Lo|M. Two properties
+// Inkling v1 uses Upper=Lu|Lt|Lm|Lo|M and Lower=Ll|Lm|Lo|M. The
+// Inkling 2 GGUF maps to LLAMA_VOCAB_PRE_TYPE_GPT4O in llama.cpp (29b52d398):
+// Upper is (?=[\p{L}\p{M}])[^a-z], Lower is (?=[\p{L}\p{M}])[^A-Z].
+// In particular every non-ASCII letter is in both classes. Two properties
 // distinguish it from the Laguna pattern: digits group in runs of up to three
 // rather than one at a time, and the punctuation tail absorbs '/' alongside
 // line breaks.
 [[nodiscard]] ParseResult<std::vector<std::string>> pretokenize_inkling(
-    std::string_view text, const std::vector<Rune>& runes) {
+    std::string_view text, const std::vector<Rune>& runes, bool gguf_gpt4o) {
     ParseResult<std::vector<std::string>> result;
+    // Unicode 15.1's CJK Extension I is the only difference between
+    // llama.cpp's Letter/Mark tables and the Unicode 15.0 ranges reused here.
+    const auto extension_i = [gguf_gpt4o](std::uint32_t cp) {
+        return gguf_gpt4o && cp >= 0x2EBF0U && cp <= 0x2EE5DU;
+    };
+    const auto letter_or_mark = [&](std::uint32_t cp) {
+        return detail::inkling_upper_letter(cp) || detail::inkling_lower_letter(cp) ||
+               extension_i(cp);
+    };
     const auto upper = [&](std::size_t index) {
-        return index < runes.size() &&
-               detail::inkling_upper_letter(runes[index].codepoint);
+        if (index >= runes.size()) return false;
+        const auto cp = runes[index].codepoint;
+        return gguf_gpt4o ? !(cp >= 'a' && cp <= 'z') && letter_or_mark(cp)
+                          : detail::inkling_upper_letter(cp);
     };
     const auto lower = [&](std::size_t index) {
-        return index < runes.size() &&
-               detail::inkling_lower_letter(runes[index].codepoint);
+        if (index >= runes.size()) return false;
+        const auto cp = runes[index].codepoint;
+        return gguf_gpt4o ? !(cp >= 'A' && cp <= 'Z') && letter_or_mark(cp)
+                          : detail::inkling_lower_letter(cp);
     };
     const auto letter = [&](std::size_t index) {
-        return index < runes.size() &&
-               detail::laguna_letter(runes[index].codepoint);
+        if (index >= runes.size()) return false;
+        const auto cp = runes[index].codepoint;
+        return detail::laguna_letter(cp) || extension_i(cp);
     };
     const auto number = [&](std::size_t index) {
         return index < runes.size() &&
@@ -1171,15 +1204,23 @@ void pretokenize_laguna_chunk(std::string_view text,
                                                         lower(scan + 1U));
         if (prefixed) ++scan;
         const auto run_start = scan;
-        while (upper(scan) && !lower(scan)) ++scan;
-        const auto after_upper = scan;
-        while (lower(scan)) ++scan;
-        // Caseless letters satisfy both classes, so a run that consumed
-        // nothing under the strict-upper test still advances here.
-        if (scan == run_start) {
-            while (upper(scan) || lower(scan)) ++scan;
+        if (gguf_gpt4o) {
+            // Upper* is greedy. If Lower+ cannot start at its endpoint,
+            // backtrack to the last overlapping rune; if none exists the
+            // second alternative accepts the entire upper-only run.
+            auto last_overlap = runes.size();
+            while (upper(scan)) {
+                if (lower(scan)) last_overlap = scan;
+                ++scan;
+            }
+            if (!lower(scan) && last_overlap != runes.size()) scan = last_overlap;
+            while (lower(scan)) ++scan;
+        } else {
+            // Preserve the Inkling v1 split for existing checkpoints.
+            while (upper(scan) && !lower(scan)) ++scan;
+            while (lower(scan)) ++scan;
         }
-        if (scan > run_start && (after_upper > run_start || scan > run_start)) {
+        if (scan > run_start) {
             scan += inkling_contraction(runes, scan);
             cursor = scan;
             emit_pretoken(text, runes, begin, cursor, result.value);
@@ -1246,7 +1287,7 @@ ParseResult<std::vector<std::string>> pretokenize(
         return pretokenize_laguna(text, runes.value);
     }
     if (contract == TokenizerContract::Inkling) {
-        return pretokenize_inkling(text, runes.value);
+        return pretokenize_inkling(text, runes.value, /*gguf_gpt4o=*/false);
     }
     if (contract == TokenizerContract::KimiK3) {
         return pretokenize_kimi(text, runes.value);
@@ -1256,6 +1297,9 @@ ParseResult<std::vector<std::string>> pretokenize(
     }
     if (contract == TokenizerContract::Flint) {
         return pretokenize_flint(text, runes.value);
+    }
+    if (contract == TokenizerContract::Inkling2) {
+        return pretokenize_inkling(text, runes.value, /*gguf_gpt4o=*/true);
     }
     ParseResult<std::vector<std::string>> result;
     result.value.emplace_back(text);
@@ -1554,10 +1598,13 @@ ParseResult<ModelTokenizer> ModelTokenizer::load(const std::string& path) {
     return result;
 }
 
-ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& metadata) {
+ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_bpe(
+    const GgufMetadata& metadata, TokenizerContract contract,
+    const std::string_view expected_pre, std::uint64_t expected_tokens,
+    std::uint64_t expected_merges) {
     ParseResult<ModelTokenizer> result;
     try {
-        const auto require_string = [&](std::string_view key) -> std::string {
+        const auto require_string = [&](std::string_view key) -> std::string_view {
             const auto* value = metadata.find(key);
             if (value == nullptr) {
                 throw std::runtime_error("GGUF tokenizer is missing " + std::string(key));
@@ -1571,12 +1618,12 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
         };
         if (require_string("tokenizer.ggml.model") != "gpt2") {
             throw std::runtime_error(
-                "GGUF tokenizer model is not gpt2; the Flint contract needs a "
-                "byte-level BPE tokenizer");
+                "GGUF tokenizer model is not gpt2; a byte-level BPE contract "
+                "needs a gpt2 tokenizer");
         }
-        if (require_string("tokenizer.ggml.pre") != "flint") {
-            throw std::runtime_error(
-                "GGUF tokenizer pre-tokenizer is not flint");
+        if (require_string("tokenizer.ggml.pre") != expected_pre) {
+            throw std::runtime_error("GGUF tokenizer pre-tokenizer is not " +
+                                     std::string(expected_pre));
         }
         const auto* tokens_value = metadata.find("tokenizer.ggml.tokens");
         const auto* types_value = metadata.find("tokenizer.ggml.token_type");
@@ -1592,11 +1639,12 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
             throw std::runtime_error(
                 "GGUF tokenizer tokens, token_type and merges must be arrays");
         }
-        if (tokens->size() != 150144U || merges->size() != 149744U) {
+        if (tokens->size() != expected_tokens || merges->size() != expected_merges) {
             throw std::runtime_error(
-                "GGUF tokenizer does not match the Flint contract (tokens " +
-                std::to_string(tokens->size()) + ", merges " +
-                std::to_string(merges->size()) + ")");
+                "GGUF tokenizer does not match the pinned " +
+                std::string(tokenizer_contract_name(contract)) +
+                " contract (tokens " + std::to_string(tokens->size()) +
+                ", merges " + std::to_string(merges->size()) + ")");
         }
         if (types->size() != tokens->size()) {
             throw std::runtime_error("GGUF token token_type count does not match tokens");
@@ -1607,15 +1655,15 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
         // are the literal special tokens that tokenizer.json lists under
         // added_tokens; everything else is a byte-level BPE base piece.
         ModelTokenizer tokenizer;
-        tokenizer.contract_ = TokenizerContract::Flint;
+        tokenizer.contract_ = contract;
         tokenizer.vocabulary_.reserve(tokens->size());
         tokenizer.merge_ranks_.reserve(merges->size());
         tokenizer.id_to_piece_.resize(tokens->size());
-        std::vector<std::pair<std::string, std::uint32_t>> added_tokens;
+        tokenizer.added_id_.assign(tokens->size(), false);
         for (std::size_t id = 0; id < tokens->size(); ++id) {
             const auto* piece = (*tokens)[id].as_string();
             const auto type = (*types)[id].as_int();
-            if (piece == nullptr || !type) {
+            if (piece == nullptr || piece->empty() || !type) {
                 throw std::runtime_error("GGUF tokenizer token " + std::to_string(id) +
                                          " is malformed");
             }
@@ -1634,7 +1682,8 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
                                                  " duplicates a base vocabulary piece");
                     }
                     tokenizer.id_to_piece_[id] = *piece;
-                    added_tokens.emplace_back(*piece, token_id);
+                    tokenizer.added_tokens_.push_back({*piece, token_id, *type == 4});
+                    tokenizer.added_id_[id] = true;
                     break;
                 case 2:  // UNKNOWN
                 case 5:  // UNUSED
@@ -1642,7 +1691,7 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
                     throw std::runtime_error(
                         "GGUF tokenizer token " + std::to_string(id) + " (" + *piece +
                         ") has token_type " + std::to_string(*type) +
-                        "; the Flint byte-level contract uses only NORMAL, CONTROL "
+                        "; byte-level BPE contracts use only NORMAL, CONTROL "
                         "and USER_DEFINED");
                 default:
                     throw std::runtime_error("GGUF tokenizer token " + std::to_string(id) +
@@ -1668,12 +1717,6 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
             }
             ++rank;
         }
-        tokenizer.added_id_.assign(tokenizer.id_to_piece_.size(), false);
-        for (const auto& token : added_tokens) tokenizer.added_id_[token.second] = true;
-        tokenizer.added_tokens_.reserve(added_tokens.size());
-        for (auto& token : added_tokens) {
-            tokenizer.added_tokens_.push_back({std::move(token.first), token.second});
-        }
         std::sort(tokenizer.added_tokens_.begin(), tokenizer.added_tokens_.end(),
                   [](const auto& left, const auto& right) {
                       if (left.content.size() != right.content.size()) {
@@ -1687,6 +1730,12 @@ ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(const GgufMetadata& m
         result.value = ModelTokenizer{};
     }
     return result;
+}
+
+ParseResult<ModelTokenizer> ModelTokenizer::load_gguf_gpt2(
+    const GgufMetadata& metadata) {
+    return load_gguf_bpe(metadata, TokenizerContract::Flint, "flint", 150144U,
+                         149744U);
 }
 
 std::int32_t ModelTokenizer::token_id(std::string_view piece) const noexcept {
@@ -1917,13 +1966,15 @@ ParseResult<std::vector<std::uint32_t>> ModelTokenizer::encode_plain_chunk(
     return result;
 }
 
-ParseResult<std::vector<std::uint32_t>> ModelTokenizer::encode(std::string_view text) const {
+ParseResult<std::vector<std::uint32_t>> ModelTokenizer::encode(
+    std::string_view text, bool parse_special) const {
     ParseResult<std::vector<std::uint32_t>> result;
     std::size_t cursor = 0;
     while (cursor < text.size()) {
         std::size_t hit = text.size();
         const AddedToken* selected = nullptr;
         for (const auto& token : added_tokens_) {
+            if (!parse_special && !token.always_match) continue;
             const auto position = text.find(token.content, cursor);
             if (position < hit || (position == hit && selected != nullptr &&
                                    token.content.size() > selected->content.size())) {
