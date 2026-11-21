@@ -209,6 +209,25 @@ struct RuntimeDevice::State {
     float* logits{};
     std::vector<float> trace_buffer;
 
+    // Shared inventory for planning and allocating the runtime's device buffers.
+    // Attention allocates and accounts for its own visit caches and workspace.
+    template<typename Reserve>
+    bool workspace(std::size_t page, Reserve reserve) {
+        const std::size_t elements = page * kHidden, routes = page * kMoeTop;
+        auto& m = moe;
+        if (!reserve(ids, page) || !reserve(current, elements) || !reserve(other, elements) ||
+            !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
+            !reserve(attn_inputs, 3 * elements) || !reserve(rank, 3 * page * kRank) ||
+            !reserve(logits, 200058) || !reserve(ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden) ||
+            !reserve(m.logits, page * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
+            !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
+            !reserve(m.down, routes * kHidden)) return false;
+        for (auto& block : blocks) if (!reserve(block, elements)) return false;
+        return reserve(table, kTableEntries) && reserve(selected, routes) && reserve(resident, kTableEntries) &&
+               reserve(seq, 1) && reserve(groups, kMoeExperts) && reserve(route_list, routes) &&
+               reserve(cpu, 1 + kMoeTop) && reserve(failed, 1);
+    }
+
     template<typename T>
     bool alloc(T*& out, std::size_t count, std::string& error) {
         vram.push_back(nullptr);
@@ -285,38 +304,61 @@ RuntimeDevice::RuntimeDevice() = default;
 RuntimeDevice::~RuntimeDevice() = default;
 int RuntimeDevice::count() noexcept { return ggml_quant_device_count(); }
 
-bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error) {
+bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error) {
     int major{}, minor{};
     if (!ggml_quant_device_initialize(options.device, major, minor, error)) return false;
-    auto s = std::make_unique<State>(options);
-    if (!ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error)) return false;
-    s->attention = std::make_unique<Inkling2Attention>();
-    std::size_t free_before{}, free_after{}, capacity{};
-    if (!ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) ||
-        !s->attention->initialize(static_cast<int>(options.context), static_cast<int>(options.chunk), s->stream, error) ||
-        !ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) return false;
-    // S4 owns its own KV, attention workspace and attention-conv histories.
-    s->totals.vram_bytes = free_before > free_after ? free_before - free_after : 0;
-    const std::size_t chunk = options.chunk, elements = chunk * kHidden, routes = chunk * kMoeTop;
-    auto& m = s->moe;
-    if (!s->alloc(s->ids, chunk, error) || !s->alloc(s->current, elements, error) ||
-        !s->alloc(s->other, elements, error) || !s->alloc(s->bank_first, elements, error) ||
-        !s->alloc(s->bank_last, elements, error) ||
-        !s->alloc(s->attn_inputs, 3 * elements, error) ||
-        !s->alloc(s->rank, 3 * chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
-        !s->alloc(s->ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden, error) ||
-        !s->alloc(m.logits, chunk * kMoeExperts, error) ||
-        !s->alloc(s->route_log, kAttentionVisits * routes, error) ||
-        !s->alloc(m.weights, routes, error) || !s->alloc(m.situ, routes * kMoeIntermediate, error) ||
-        !s->alloc(m.down, routes * kHidden, error)) return false;
-    for (auto& block : s->blocks) if (!s->alloc(block, elements, error)) return false;
-    m.ids = s->route_log;
+    std::size_t free_start{}, capacity{};
+    if (!ok(cudaMemGetInfo(&free_start, &capacity), "read VRAM capacity", error)) return false;
+    // Exact budget: the context (and its FP16 KV) is fixed by the request; only
+    // the prefill page may shrink. A page is admitted when, after attention's
+    // real allocation, the rest of the workspace, the spine weights and the
+    // configured reserve still fit. The remainder becomes the expert arena.
+    const auto reserve = static_cast<std::uint64_t>(options.vram_headroom_gib * 1073741824.0);
+    std::unique_ptr<State> s;
+    std::string attention_error;
+    for (auto page = options.chunk;; page /= 2) {
+        auto trial = options;
+        trial.chunk = page;
+        s = std::make_unique<State>(trial);
+        std::size_t free_before{}, free_after{};
+        s->attention = std::make_unique<Inkling2Attention>();
+        std::uint64_t workspace = 0;
+        s->workspace(page, [&](auto*&, std::size_t count) { workspace += count * sizeof(float); return true; });
+        if (ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error) &&
+            ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) &&
+            s->attention->initialize(static_cast<int>(options.context), static_cast<int>(page), s->stream,
+                                     attention_error) &&
+            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
+            // workspace() counts float-sized elements; the few int/pointer-width
+            // buffers are no larger than 4 bytes per element, except the table.
+            workspace += kTableEntries * (sizeof(MoeExpert) - sizeof(float));
+            if (free_after >= spine_bytes + workspace + reserve) {
+                s->totals.vram_bytes = free_before - free_after;
+                s->totals.attention_bytes = free_before - free_after;
+                s->totals.full_kv_bytes = 8ULL * options.context * (kAttentionKvHeads * kAttentionHeadSize) * 2 * sizeof(std::uint16_t);
+                options.chunk = page;
+                break;
+            }
+            attention_error = "spine, scratch and reserve do not fit";
+        }
+        if (page <= 1) {
+            error = "Inkling 2: context " + std::to_string(options.context) + " does not fit in " +
+                    std::to_string(free_start >> 20) + " MiB of free VRAM with " +
+                    std::to_string(spine_bytes >> 20) + " MiB spine weights and a " +
+                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error +
+                    "); lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
+            return false;
+        }
+        s.reset();
+    }
+    s->totals.prefill_chunk_tokens = options.chunk;
+    if (!s->workspace(options.chunk, [&](auto*& ptr, std::size_t count) { return s->alloc(ptr, count, error); }))
+        return false;
+    s->totals.workspace_bytes = s->totals.vram_bytes - s->totals.attention_bytes;
+    s->moe.ids = s->route_log;
     s->grouped = options.grouped_prefill;
-    if (!s->alloc(s->table, kTableEntries, error) || !s->alloc(s->selected, routes, error) ||
-        !s->alloc(s->resident, kTableEntries, error) || !s->alloc(s->seq, 1, error) ||
-        !s->alloc(s->groups, kMoeExperts, error) || !s->alloc(s->route_list, routes, error) ||
-        !s->alloc(s->cpu, 1 + kMoeTop, error) || !s->alloc(s->failed, 1, error) ||
-        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
+    const std::size_t routes = static_cast<std::size_t>(options.chunk) * kMoeTop;
+    if (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
             "allocate residency table", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
             "allocate status word", error) ||
@@ -364,6 +406,7 @@ void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool map
     std::byte* dest{};
     if (!s.alloc(dest, bytes, error) ||
         !ok(cudaMemcpy(dest, source, bytes, cudaMemcpyHostToDevice), "upload weight", error)) return nullptr;
+    s.totals.spine_bytes += bytes;
     return dest;
 }
 
@@ -432,6 +475,8 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
         slots[cls] = s.slot_base[cls].size();
     }
     s.totals.expert_cache_slots = slots[0] + slots[1];
+    if (!ok(cudaMemGetInfo(&free, &capacity), "read remaining VRAM", error)) return false;
+    s.totals.free_vram_bytes = free;
     return true;
 }
 

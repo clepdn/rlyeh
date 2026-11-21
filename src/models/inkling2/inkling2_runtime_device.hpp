@@ -80,7 +80,7 @@ public:
     RuntimeDevice& operator=(const RuntimeDevice&) = delete;
 
     [[nodiscard]] static int count() noexcept;
-    [[nodiscard]] bool initialize(const RuntimeOptions& options, std::string& error);
+    [[nodiscard]] bool initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error);
     // Weight bytes stay in their original GGUF representation. S5 reads the
     // host allocations through CUDA's mapped addresses, not a staging tier.
     [[nodiscard]] void* save_weight(const void* source, std::size_t bytes, bool mapped,
