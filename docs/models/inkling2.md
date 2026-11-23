@@ -124,3 +124,63 @@ and verifies that reset followed by partitioned prefill preserves the sequence.
 A separate test compares all 48 residual streams plus the prefill and first
 decode logits against the in-tree FP32 CPU reference with matching FP16 KV,
 without llama.cpp's activation rounding.
+
+For long prompts, set `STRATA_INKLING2_LONG_GOLDENS` to the pinned
+`rlyeh-ref/long` directory as well. The `strata-inkling2-long-gpu-*` CTests
+compare default prefill chunks with 127-token chunks, which wrap the SWA
+ring at different positions. They compare 17 logits rows (prefill plus 16
+teacher-forced decode steps) and sampled attention/FFN residuals at the SWA
+and log-scale transitions and near the end of each prompt.
+
+```sh
+export STRATA_INKLING2_GGUF="$M"
+export STRATA_INKLING2_LONG_GOLDENS="$HOME/code/rlyeh-ref/long"
+flock /tmp/rlyeh-gpu.lock ctest --test-dir build-inkling2 -R 'strata-inkling2-long-gpu-' --output-on-failure
+```
+
+Both programs need the NVIDIA driver library on the loader path; a build with
+`STRATA_ENABLE_CUDA=OFF` links the CUDA runtime statically but still opens
+`libcuda.so.1` at run time, and without it `Inkling2Runtime::device_count()`
+returns 0 and every CUDA case skips. On NixOS that is
+`LD_LIBRARY_PATH=/run/opengl-driver/lib`.
+
+At 3,137 prompt tokens the KV cache is 0.41 GiB, at 10,273 it is 0.63 GiB and
+at 32,801 it is 1.31 GiB; at 128k it is 4.31 GiB, because the eight full
+visits keep every position. On an 8 GiB card that leaves too little for the
+expert arena, so the long-context gates run with
+`STRATA_INKLING2_EXPERT_CACHE_GIB=0`. Residency never changes which experts a
+token uses; it only changes where their weights are read from.
+
+Measured margins against the CPU goldens (SM75, one sequence, cache disabled,
+default 1024-token chunks and 127-token chunks, 17 teacher-forced logits rows):
+
+| Prompt | prefill max abs | decode max abs | residual max rel-L2 | top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| `alice-3k` | 0.69 | 2.18 | 0.118 | 17/17 |
+| `alice-10k` | 0.92 | 1.63 | 0.118 | 17/17 |
+| `alice-32k` | 0.93 | 3.65 | 0.118 | 17/17 |
+
+The 0.118 outlier is `ffn_inp-17` at position 1023, and it is the oracle that
+is the outlier. The in-tree reference reproduces it in both numeric modes
+(0.1180 `LlamaCppCpu`, 0.1184 `Fp32`) against the device's 0.1182, and llama.cpp
+disagrees with *itself* by 0.120 at that node when only its ubatch size changes
+from 128 to 1 (visit 0 still matches to 1e-6), so the spread belongs to the
+oracle's own accumulation, not to this path or to activation rounding.
+Partitions of the same prompt are not always bit-identical once the
+sliding-window ring wraps: positions 1023, 1024, 8191 and 8192 stay exactly
+equal, 3k is bit-identical throughout, and the 10k and 32k runs differ by at
+most 1.6e-3 relative (0.041 absolute in the logits, at 10k in the third loop
+pass, visits 29/46/47) and 9.1e-5 relative at 32k, with the same argmax
+everywhere. That is FP32 accumulation order, not a different set of keys; a
+wrong key or a premature eviction is O(0.1).
+
+The in-tree CPU reference runs one token at a time regardless of the prefill
+partition and takes substantially longer: measured 1.4 s/token with four
+threads and other work on the machine, so the 3k+10k history is about four
+hours per numeric mode. That is why both modes are opt-in. To run its two numeric modes on
+the same 3k and 10k histories, set `STRATA_INKLING2_LONG_CPU=1` and run:
+
+```sh
+STRATA_INKLING2_LONG_CPU=1 nice -n 19 ctest --test-dir build-inkling2 \
+  -R 'strata-inkling2-long-(fp32|llamacpp)$' --output-on-failure
+```
