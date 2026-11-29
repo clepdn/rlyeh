@@ -114,10 +114,16 @@ bool valid_combine(const float* conv, const float* history, const float* out, in
 bool moe_cuda_available() noexcept {
     int device = 0;
     int major = 0, minor = 0;
-    return cudaGetDevice(&device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-           10 * major + minor >= 75;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        return false;
+    }
+#if defined(STRATA_CUDA_ALLOW_PRE_SM75)
+    return 10 * major + minor >= 60;   // validation-only build; see CMakeLists.txt
+#else
+    return 10 * major + minor >= 75;
+#endif
 }
 
 bool moe_route(const MoeRouterWeights& router, const float* x, int tokens, const MoeWorkspace& w,

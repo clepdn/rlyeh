@@ -107,9 +107,15 @@ Inkling2Attention::~Inkling2Attention() { delete state_; }
 bool Inkling2Attention::cuda_available() noexcept {
     int device{};
     cudaDeviceProp props{};
-    return cudaGetDevice(&device) == cudaSuccess &&
-           cudaGetDeviceProperties(&props, device) == cudaSuccess &&
-           (props.major > 7 || (props.major == 7 && props.minor >= 5));
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaGetDeviceProperties(&props, device) != cudaSuccess) return false;
+#if defined(STRATA_CUDA_ALLOW_PRE_SM75)
+    // Validation-only build: the kernels compile for sm_61, so the decode and
+    // prefill paths run on Pascal without tensor cores.
+    return props.major >= 6;
+#else
+    return props.major > 7 || (props.major == 7 && props.minor >= 5);
+#endif
 }
 
 bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std::string& error) {
@@ -118,7 +124,11 @@ bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std
         return false;
     }
     if (!cuda_available()) {
+#if defined(STRATA_CUDA_ALLOW_PRE_SM75)
+        error = "Inkling 2 attention requires an SM60+ device";
+#else
         error = "Inkling 2 attention requires an SM75+ device";
+#endif
         return false;
     }
     std::unique_ptr<State> state(new (std::nothrow) State);
