@@ -251,6 +251,7 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
+           flag("STRATA_INKLING2_SPEC", o.speculation) &&
            flag("STRATA_INKLING2_KV4", o.kv4);
 }
 
@@ -493,7 +494,10 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
         const auto logits = n == tokens.size() ? slot_logits() : std::span<float>{};
         std::string error;
         const bool visit_major = s.plan.visit_major() && n > 1;
-        if (n == 1 && s.workers.running()) {
+        // A one-token step and a short chunk (a speculative verify) both hand
+        // their non-resident expert routes to the CPU workers, so both need them
+        // awake; a wider prefill chunk does not.
+        if (s.workers.running() && n <= static_cast<std::size_t>(kAttentionDecodeRows)) {
             Resume resume(s.workers);
             if (!s.device.forward_sequence(s.weights, slot, static_cast<int>(position), tokens.first(n), logits,
                                            trace, error)) {
@@ -581,6 +585,79 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
         s.slot_logits_valid[slot] = 1;
     }
     s.failed = false;
+    return {};
+}
+
+ValidationResult Inkling2Runtime::verify(std::span<const std::uint32_t> tokens,
+                                         std::span<float> logits) {
+    return verify(0, tokens, logits);
+}
+
+ValidationResult Inkling2Runtime::verify(int slot, std::span<const std::uint32_t> tokens,
+                                         std::span<float> logits) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    auto& position = s.slot_position[static_cast<std::size_t>(slot)];
+    const auto vocab = static_cast<std::size_t>(s.weights.vocab);
+    if (tokens.size() < 2 || tokens.size() > static_cast<std::size_t>(kAttentionDecodeRows) ||
+        logits.size() != tokens.size() * vocab) {
+        return failure("Inkling 2: verify takes 2 to " + std::to_string(kAttentionDecodeRows) +
+                       " tokens and one vocabulary row per token");
+    }
+    if (tokens.size() > s.options.context - position) {
+        return failure("Inkling 2: verify exceeds context capacity");
+    }
+    for (const auto id : tokens) {
+        if (id >= static_cast<std::uint32_t>(s.weights.vocab)) {
+            return failure("Inkling 2: invalid token ID " + std::to_string(id));
+        }
+    }
+    struct Resume {
+        CpuExpertWorkers& w;
+        explicit Resume(CpuExpertWorkers& workers) : w(workers) { if (w.running()) w.resume(); }
+        ~Resume() { if (w.running()) w.pause(); }
+    };
+    s.failed = true;
+    std::string error;
+    const bool ok = s.workers.running()
+        ? [&] {
+              Resume resume(s.workers);
+              return s.device.forward_verify(s.weights, slot, static_cast<int>(position), tokens, logits, error);
+          }()
+        : s.device.forward_verify(s.weights, slot, static_cast<int>(position), tokens, logits, error);
+    if (!ok) return failure(std::move(error));
+    // A verify is a decode step whatever its row count: promote at the decode
+    // budget, exactly as a one-token append does.
+    const auto residency_start = std::chrono::steady_clock::now();
+    if (!s.update_residency(s.options.decode_promotions, error)) return failure(std::move(error));
+    s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
+    position += static_cast<std::uint32_t>(tokens.size());
+    std::copy_n(logits.data() + (tokens.size() - 1) * vocab, vocab,
+                s.logits.data() + static_cast<std::size_t>(slot) * vocab);
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 1;
+    s.failed = false;
+    return {};
+}
+
+ValidationResult Inkling2Runtime::rewind(std::uint32_t position, std::span<const float> logits) {
+    return rewind(0, position, logits);
+}
+
+ValidationResult Inkling2Runtime::rewind(int slot, std::uint32_t position,
+                                         std::span<const float> logits) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    const auto vocab = static_cast<std::size_t>(s.weights.vocab);
+    if (logits.size() != vocab) return failure("Inkling 2: rewind takes one vocabulary row of logits");
+    std::string error;
+    if (!s.device.rewind(slot, static_cast<int>(position), error)) return failure(std::move(error));
+    s.slot_position[static_cast<std::size_t>(slot)] = position;
+    std::copy_n(logits.data(), vocab, s.logits.data() + static_cast<std::size_t>(slot) * vocab);
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 1;
     return {};
 }
 

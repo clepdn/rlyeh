@@ -131,10 +131,16 @@ public:
     // sequence and point into that sequence's own KV ring and history.
     // Async: keep buffers alive and synchronize the stream to check completion.
     // If a launch fails after enqueueing work, reset before reusing the state.
+    // `exact_rows` makes a multi-token call partition its keys the way a
+    // one-token call at each row's own position would (the split shape of
+    // `position + tokens - 1` with one query) and never take the tensor-core
+    // tile, so every row keeps the bits a one-token forward of that row
+    // produces. The speculative verify sets it; prefill does not, because its
+    // rows are not compared against one-token forwards.
     [[nodiscard]] bool forward(int visit, int position, int tokens,
                                const AttentionWeights& weights, AttentionInputs inputs,
                                float* output, std::string& error, AttentionTrace* trace = nullptr,
-                               int sequence = 0);
+                               int sequence = 0, bool exact_rows = false);
 
     // One visit, one token per sequence: row i is the next token of
     // sequences[i] at positions[i], which must equal that sequence's next
@@ -168,6 +174,15 @@ public:
     // 1.6 GiB. A sliding-window visit is a ring whose live slots are the whole
     // ring, so those are copied whole. state_bytes(position) is the exact size
     // for a sequence at `position`, and save/restore require that size.
+    // Move one sequence's position counters back to `position`, which must be at
+    // most where it stands. Everything else the object carries across tokens is
+    // addressed by position (the KV rings and the short-conv ring slots), so the
+    // rows past `position` are never read again and the next forward overwrites
+    // them; nothing else has to be undone. This is what lets a speculative
+    // verify that consumes more positions than it keeps rewind to its accepted
+    // prefix. The counters are advanced by forward()/forward_decode() only.
+    [[nodiscard]] bool rewind(int sequence, int position, std::string& error);
+
     [[nodiscard]] std::size_t state_bytes(int sequence, int position) const noexcept;
     [[nodiscard]] bool save_state(std::span<std::byte> out, int sequence, int position,
                                   std::string& error) const;

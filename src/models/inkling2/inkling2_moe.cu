@@ -25,15 +25,28 @@ static_assert(kMoeIntermediate % kWarps == 0 && kMoeHidden % kThreads == 0);
 #include "inkling2_moe_route.inc.cuh"
 #include "inkling2_moe_project.inc.cuh"
 
-// Channels are independent. Each thread advances its channel's three input
-// samples over exactly the same sequence of tokens for decode and prefill.
-__global__ void combine_conv(const float* conv, float* history, float* out, int tokens,
+// Post-conv history slots per channel: a ring indexed by the absolute position,
+// not a shift register, so a forward never slides it and a speculative verify
+// that keeps fewer positions than it consumed rewinds by moving the position
+// counters alone (docs/models/inkling2-mtp.md, "State rollback"). A slot reads
+// zero before its position is written, which is what a sequence starting at 0
+// sees. kMoeConvHistory > 0 and a power of two.
+__device__ float ring_sample(const float* state, int q) {
+    return q < 0 ? 0.0F : state[q & (kMoeConvHistory - 1)];
+}
+
+// Channels are independent. Each thread walks its channel's three input samples
+// over exactly the same sequence of tokens for decode and prefill.
+__global__ void combine_conv(const float* conv, float* history, float* out, int tokens, int start,
                              MoeWorkspace w, MoeTrace trace) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     conv += row * kMoeConvTaps;
-    history += row * (kMoeConvTaps - 1);
-    float oldest = history[0], prev = history[1], newest = history[2];
+    history += row * kMoeConvHistory;
     for (int t = 0; t < tokens; ++t) {
+        const int q = start + t;
+        const float oldest = ring_sample(history, q - 3);
+        const float prev = ring_sample(history, q - 2);
+        const float newest = ring_sample(history, q - 1);
         const int offset = t * kMoeTop;
         float combined = 0.0F;
 #pragma unroll
@@ -52,28 +65,28 @@ __global__ void combine_conv(const float* conv, float* history, float* out, int 
         s = fmaf(conv[2], newest, s);
         s = fmaf(conv[3], combined, s);
         out[out_idx] = (combined + s) * 0.44721359549995793928F;  // 1/sqrt(5)
-        oldest = prev;
-        prev = newest;
-        newest = combined;
+        history[q & (kMoeConvHistory - 1)] = combined;
     }
-    history[0] = oldest;
-    history[1] = prev;
-    history[2] = newest;
 }
 
 // Batched decode across sequences (moe_combine_rows). Identical arithmetic to
 // combine_conv, but every row loads and stores the taps of its own sequence
-// from an [sequences][hidden][3] table, so no history slides across rows.
+// from an [sequences][hidden][kMoeConvHistory] ring at that sequence's position,
+// so no history slides across rows.
 __global__ void combine_conv_rows(const float* conv, float* history, const int* row_sequence,
-                                  float* out, int tokens, MoeWorkspace w) {
+                                  const int* positions, int position_stride, float* out, int tokens,
+                                  MoeWorkspace w) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= kMoeHidden) return;
     const float* taps = conv + channel * kMoeConvTaps;
     for (int t = 0; t < tokens; ++t) {
-        const std::size_t state_offset =
-            (static_cast<std::size_t>(row_sequence[t]) * kMoeHidden + channel) * (kMoeConvTaps - 1);
+        const auto sequence = static_cast<std::size_t>(row_sequence[t]);
+        const int q = positions[sequence * static_cast<std::size_t>(position_stride)];
+        const std::size_t state_offset = (sequence * kMoeHidden + channel) * kMoeConvHistory;
         float* state = history + state_offset;
-        const float oldest = state[0], prev = state[1], newest = state[2];
+        const float oldest = ring_sample(state, q - 3);
+        const float prev = ring_sample(state, q - 2);
+        const float newest = ring_sample(state, q - 1);
         const int offset = t * kMoeTop;
         float combined = 0.0F;
 #pragma unroll
@@ -86,9 +99,7 @@ __global__ void combine_conv_rows(const float* conv, float* history, const int* 
         s = fmaf(taps[2], newest, s);
         s = fmaf(taps[3], combined, s);
         out[t * kMoeHidden + channel] = (combined + s) * 0.44721359549995793928F;  // 1/sqrt(5)
-        state[0] = prev;
-        state[1] = newest;
-        state[2] = combined;
+        state[q & (kMoeConvHistory - 1)] = combined;
     }
 }
 
@@ -186,30 +197,31 @@ bool moe_project(const MoeExpertAccess& a, const float* x, int tokens, float bet
     return true;
 }
 
-bool moe_combine(const float* conv, float* history, float* out, int tokens, const MoeWorkspace& w,
-                 const MoeTrace& trace, void* stream, std::string& error) {
-    if (!valid_combine(conv, history, out, tokens, w)) {
+bool moe_combine(const float* conv, float* history, float* out, int tokens, int position,
+                 const MoeWorkspace& w, const MoeTrace& trace, void* stream, std::string& error) {
+    if (!valid_combine(conv, history, out, tokens, w) || position < 0) {
         return fail(error, "Inkling 2 MoE: invalid combine arguments");
     }
     combine_conv<<<kMoeHidden / kThreads, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        conv, history, out, tokens, w, trace);
+        conv, history, out, tokens, position, w, trace);
     return launch_status(error, "Inkling 2 MoE combine and post-conv");
 }
 
-bool moe_combine_rows(const float* conv, float* history, const int* row_sequence, float* out,
-                      int tokens, const MoeWorkspace& w, void* stream, std::string& error) {
+bool moe_combine_rows(const float* conv, float* history, const int* row_sequence, const int* positions,
+                      int position_stride, float* out, int tokens, const MoeWorkspace& w, void* stream,
+                      std::string& error) {
     if (!valid_tokens(tokens) || !aligned(conv, 4) || !aligned(history, 4) ||
-        !aligned(row_sequence, 4) || !aligned(out, 4) || !aligned(w.weights, 4) ||
-        !aligned(w.down, 4)) {
+        !aligned(row_sequence, 4) || !aligned(positions, 4) || position_stride < 1 || !aligned(out, 4) ||
+        !aligned(w.weights, 4) || !aligned(w.down, 4)) {
         return fail(error, "Inkling 2 MoE: invalid batched combine arguments");
     }
     combine_conv_rows<<<kMoeHidden / kThreads, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        conv, history, row_sequence, out, tokens, w);
+        conv, history, row_sequence, positions, position_stride, out, tokens, w);
     return launch_status(error, "Inkling 2 MoE batched combine and post-conv");
 }
 
 bool moe_forward(const MoeRouterWeights& router, const MoeExpertAccess& a, const float* x,
-                 const float* conv, float* history, float* out, int tokens, float beta,
+                 const float* conv, float* history, float* out, int tokens, int position, float beta,
                  float linear_beta, const MoeWorkspace& w, const MoeTrace& trace, void* stream,
                  std::string& error) {
     if (!valid_route(router, x, tokens, w) || !valid_project(a, x, tokens, beta, linear_beta, w) ||
@@ -218,7 +230,7 @@ bool moe_forward(const MoeRouterWeights& router, const MoeExpertAccess& a, const
     }
     return moe_route(router, x, tokens, w, trace, stream, error) &&
            moe_project(a, x, tokens, beta, linear_beta, w, trace, stream, error) &&
-           moe_combine(conv, history, out, tokens, w, trace, stream, error);
+           moe_combine(conv, history, out, tokens, position, w, trace, stream, error);
 }
 
 }  // namespace strata::inkling2

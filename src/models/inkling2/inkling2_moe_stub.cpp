@@ -20,11 +20,11 @@ bool moe_project_grouped(MoeExpertFormat, const MoeGroup*, int, int, const int*,
 bool moe_build_groups(const MoeExpert*, const int*, int, MoeGroup*, int*, void*, std::string& error) {
     return unavailable(error);
 }
-bool moe_combine(const float*, float*, float*, int, const MoeWorkspace&, const MoeTrace&, void*,
+bool moe_combine(const float*, float*, float*, int, int, const MoeWorkspace&, const MoeTrace&, void*,
                  std::string& error) { return unavailable(error); }
-bool moe_combine_rows(const float*, float*, const int*, float*, int, const MoeWorkspace&, void*,
-                      std::string& error) { return unavailable(error); }
+bool moe_combine_rows(const float*, float*, const int*, const int*, int, float*, int,
+                      const MoeWorkspace&, void*, std::string& error) { return unavailable(error); }
 bool moe_forward(const MoeRouterWeights&, const MoeExpertAccess&, const float*, const float*,
-                 float*, float*, int, float, float, const MoeWorkspace&, const MoeTrace&, void*,
+                 float*, float*, int, int, float, float, const MoeWorkspace&, const MoeTrace&, void*,
                  std::string& error) { return unavailable(error); }
 }  // namespace strata::inkling2

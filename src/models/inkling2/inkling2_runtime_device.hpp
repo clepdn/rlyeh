@@ -166,6 +166,18 @@ public:
     [[nodiscard]] bool forward_sequence(const RuntimeWeights& w, int sequence, int position,
                                         std::span<const std::uint32_t> tokens, std::span<float> logits,
                                         const ResidualTrace& trace, std::string& error);
+    // The speculative verify step: one contiguous chunk of one sequence with the
+    // target's logits at every row (`tokens * vocabulary` floats, row t at
+    // logits[t * vocabulary]). Otherwise identical to forward_sequence, whose
+    // path it runs, so a row keeps the bits it has in a one-token forward.
+    [[nodiscard]] bool forward_verify(const RuntimeWeights& w, int sequence, int position,
+                                      std::span<const std::uint32_t> tokens, std::span<float> logits,
+                                      std::string& error);
+    // Move one sequence's position counters back to wherever a verify's accepted
+    // prefix ended. Everything else it carries is position-addressed (inkling2
+    // attention rings, KV and the conv-history rings), so the rows past
+    // `position` are never read and the next forward overwrites them.
+    [[nodiscard]] bool rewind(int sequence, int position, std::string& error);
     [[nodiscard]] bool forward_batch(const RuntimeWeights& w, std::span<const int> positions,
                                      std::span<const int> sequences,
                                      std::span<const std::uint32_t> ids, std::span<float> logits,
@@ -178,11 +190,14 @@ private:
     // single-sequence prefill/decode path forward() has always run; Batch = true
     // takes one row per (sequence, position) and runs the attention row form
     // with the per-sequence FFN histories.
+    // `all_rows` publishes one vocabulary row per token instead of only the
+    // last row: the speculative verify reads the target's choice at every
+    // candidate position.
     template <bool Batch>
     [[nodiscard]] bool run_rows(const RuntimeWeights& w, int sequence, int position,
                                 std::span<const std::uint32_t> ids, const int* sequences,
                                 const int* row_positions, std::span<float> logits,
-                                const ResidualTrace& trace, std::string& error);
+                                const ResidualTrace& trace, std::string& error, bool all_rows = false);
 
     struct State;
     std::unique_ptr<State> state_;

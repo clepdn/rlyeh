@@ -68,18 +68,23 @@ __global__ void decode_input_project(Q8Job q, Q8Job k, Q8Job v, Q8Job rel, Q8Job
 // Each projection row owns its convolution channel. Keep the original four
 // fmaf operations and FP32 rounding, but avoid a scratch round-trip and launch.
 __global__ void decode_output_project(const void* weights, const float* input, float* history,
-                                      const float* taps, float* output, int* position) {
+                                      const float* taps, float* output, int* position, int start) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * kDecodeRowsPerBlock + threadIdx.x / 32;
     const float value = decode_q8_row<kQ>(weights, input, row, lane);
     if (lane != 0) return;
-    float* state = history + 6 * kKv + 3 * row;
+    // The ring slot of every position is `q & (kHistorySlots - 1)`, and the
+    // position arrives by value: the counter this kernel advances must not be
+    // read by another block.
+    float* state = history + 2 * kHistorySlots * kKv + kHistorySlots * row;
+    const int q = start;
     float convolution = 0.0F;
 #pragma unroll
-    for (int i = 0; i < 3; ++i) convolution = fmaf(state[i], taps[4 * row + i], convolution);
+    for (int i = 0; i < 3; ++i)
+        convolution = fmaf(state[(q - 3 + i) & (kHistorySlots - 1)], taps[4 * row + i], convolution);
     convolution = fmaf(value, taps[4 * row + 3], convolution);
     output[row] = (value + convolution) * 0.4472135954999579F;
-    shift_history(state, value);
+    store_history(state, q, value);
     // No other block in this kernel reads position. The following visit is
     // ordered after every channel finishes by the caller's stream.
     if (row == 0) ++*position;

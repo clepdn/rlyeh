@@ -55,6 +55,11 @@ struct RuntimeOptions {
     // than the budget is not kept, and the request then only reuses the live
     // sequence by exact extension.
     double snapshot_gib{2.0};
+    // Speculative decoding: propose a block of tokens with the checkpoint's
+    // DSpark drafter (mtp.safetensors, STRATA_INKLING2_MTP) and verify it with
+    // one multi-token forward (docs/models/inkling2-mtp.md). Requires greedy
+    // sampling and one sequence. Reserves the verify step's logits rows.
+    bool speculation{};
     // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard
     // rotated groups (inkling2_attention.hpp: initialize's kv4 flag) instead of
     // exact FP16, in every sequence and in prompt-boundary snapshots too.
@@ -134,6 +139,27 @@ public:
 
     [[nodiscard]] std::span<const float> logits() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
+
+    // --- Speculative verify -----------------------------------------------
+    // One forward of 2 to 8 candidate tokens at the sequence's current position
+    // that reports the logits of every row: row t at logits[t * vocabulary],
+    // `tokens * vocabulary` floats. The logits of the last row become the
+    // sequence's logits, as with append(). A row keeps the arithmetic (and so
+    // the bits) of a one-token forward: the projections take the same matvec
+    // path, the MoE hands its non-resident routes to the same CPU workers, and
+    // only the attention tile differs.
+    [[nodiscard]] ValidationResult verify(std::span<const std::uint32_t> tokens,
+                                          std::span<float> logits);
+    [[nodiscard]] ValidationResult verify(int slot, std::span<const std::uint32_t> tokens,
+                                          std::span<float> logits);
+    // Undo the positions a verify consumed but the accepted prefix does not keep:
+    // the sequence goes back to `position` (<= where it stands), which must be a
+    // position it has consumed, and `logits` (one vocabulary row) becomes the
+    // sequence's logits for it. Everything a sequence carries across tokens is
+    // position-addressed, so nothing else is undone.
+    [[nodiscard]] ValidationResult rewind(std::uint32_t position, std::span<const float> logits);
+    [[nodiscard]] ValidationResult rewind(int slot, std::uint32_t position,
+                                          std::span<const float> logits);
 
     // --- Slots: several independent sequences on one device -----------------
     // A runtime initialized with RuntimeOptions::sequences > 1 holds that many

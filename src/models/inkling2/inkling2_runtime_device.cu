@@ -28,6 +28,18 @@ bool ok(cudaError_t status, const char* action, std::string& error) {
 constexpr int kLayers = 24;
 constexpr int kTableEntries = kLayers * kMoeExperts;
 
+// A hybrid multi-token forward groups the routes it can serve from VRAM and
+// hands the rest to the CPU workers, so the grouped projection needs a table in
+// which a non-resident expert reads as absent: moe_project_grouped skips a group
+// whose matrices are null. The residency of every expert is fixed for the
+// duration of one forward, so this runs once per forward.
+__global__ void mark_hybrid_table(const MoeExpert* table, const std::int8_t* resident, MoeExpert* out,
+                                  int entries) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= entries) return;
+    out[i] = resident[i] ? table[i] : MoeExpert{nullptr, nullptr, 1.0F, 1.0F};
+}
+
 // selected[i] = table[layer][ids[i]]: the VRAM slot or mapped pinned record
 // of every route of one visit.
 __global__ void resolve_routes(const MoeExpert* table, const int* ids, int routes, MoeExpert* selected) {
@@ -128,9 +140,11 @@ struct VisitEvents {
     cudaEvent_t visit_begin{};
 };
 
-// FFN post-conv history of one sequence: three taps per visit.
+// FFN post-conv history of one sequence: one ring of kMoeConvHistory slots per
+// channel and visit (see inkling2_moe.hpp: it is addressed by position, so a
+// verify that keeps fewer positions than it consumed needs no rewinding).
 constexpr std::size_t ffn_history_bytes() noexcept {
-    return sizeof(float) * kAttentionVisits * (kMoeConvTaps - 1) * kHidden;
+    return sizeof(float) * kAttentionVisits * kMoeConvHistory * kHidden;
 }
 
 }  // namespace
@@ -143,7 +157,8 @@ struct RuntimeDevice::State {
           stride(o.chunk * kHidden), route_pitch(rows * kMoeTop),
           sequences(static_cast<int>(o.sequences)),
           max_rows(static_cast<int>(std::min<std::uint32_t>(o.sequences, kAttentionDecodeRows))),
-          ffn_stride(static_cast<int>(o.sequences) * (kMoeConvTaps - 1) * kHidden) {}
+          logit_rows(o.speculation ? kAttentionDecodeRows : max_rows),
+          ffn_stride(static_cast<int>(o.sequences) * kMoeConvHistory * kHidden) {}
     ~State() {
         (void)cudaSetDevice(device);
         if (stream) (void)cudaStreamSynchronize(stream);
@@ -179,6 +194,9 @@ struct RuntimeDevice::State {
     // the widest decode batch it accepts, one row per sequence.
     const int sequences;
     const int max_rows;
+    // Rows of logits the forward can report. The speculative verify needs one
+    // row per candidate (up to kAttentionDecodeRows) for one sequence.
+    const int logit_rows;
     // Floats of FFN post-conv history per logical visit: every sequence's
     // [hidden][taps - 1] taps, sequence-major, so a one-sequence device keeps
     // today's layout and a batched combine finds a sequence's taps at
@@ -206,12 +224,19 @@ struct RuntimeDevice::State {
     float* rank{};
     float* ffn_history{};
     int* row_sequence{};   // [max_rows]: the sequence of each batched decode row
+    // [sequences]: each sequence's next position, uploaded per batched step for
+    // the MoE post-conv ring (docs/models/inkling2-mtp.md, "State rollback").
+    int* seq_positions{};
+    std::vector<int> seq_position_staging;
     MoeWorkspace moe;
     // Expert residency. table[layer * 128 + expert] is read by resolve_routes;
     // table_host is its pinned staging mirror, uploaded before a forward when
     // it changed. mapped[] holds every expert's pinned-RAM entry.
     MoeExpert* table{};
     MoeExpert* table_host{};
+    // Same table with every non-resident expert nulled, for the grouped
+    // projection of a hybrid multi-token forward.
+    MoeExpert* hybrid_table{};
     std::int8_t* resident{};       // device [24 * 128], uploaded with the table
     std::int8_t* resident_host{};  // pinned staging
     // Hybrid decode handshake (see CpuMailbox).
@@ -271,7 +296,7 @@ struct RuntimeDevice::State {
         if (!reserve(ids, rows) || !reserve(current, elements) || !reserve(other, elements) ||
             !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
             !reserve(attn_inputs, 3 * tile) || !reserve(rank, 3 * page * kRank) ||
-            !reserve(logits, static_cast<std::size_t>(max_rows) * 200058) ||
+            !reserve(logits, static_cast<std::size_t>(logit_rows) * 200058) ||
             !reserve(ffn_history, static_cast<std::size_t>(ffn_stride) * kAttentionVisits) ||
             !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
             !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
@@ -280,7 +305,8 @@ struct RuntimeDevice::State {
         // Only the visit-major page path uses these; without a span the
         // chunked path's footprint and arena are exactly what they were.
         if (span > 0 && (!reserve(ffn_input, elements) || !reserve(attn_out, tile))) return false;
-        return reserve(row_sequence, kAttentionDecodeRows) && reserve(table, kTableEntries) &&
+        return reserve(row_sequence, kAttentionDecodeRows) && reserve(seq_positions, sequences) &&
+               reserve(table, kTableEntries) && reserve(hybrid_table, kTableEntries) &&
                reserve(selected, routes) && reserve(resident, kTableEntries) &&
                reserve(seq, 1) && reserve(groups, kMoeExperts) && reserve(route_list, routes) &&
                reserve(cpu, 1 + kMoeMaxRoutes) && reserve(failed, 1);
@@ -427,7 +453,7 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
             "allocate status word", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->logits_host),
-                          static_cast<std::size_t>(s->max_rows) * 200058 * sizeof(float),
+                          static_cast<std::size_t>(s->logit_rows) * 200058 * sizeof(float),
                           cudaHostAllocDefault),
             "allocate logits staging", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->routes_host), kAttentionVisits * routes * sizeof(int),
@@ -662,7 +688,7 @@ bool RuntimeDevice::reset(int sequence, std::string& error) {
     s.positions[static_cast<std::size_t>(sequence)] = 0U;
     s.route_tokens = 0;
     s.routes.clear();
-    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * kMoeConvHistory;
     bool cleared = ok(cudaMemsetAsync(s.failed, 0, sizeof(int), s.stream), "clear CPU handshake status", error) &&
                    s.attention->reset(sequence, error);
     for (int v = 0; v < kAttentionVisits && cleared; ++v) {
@@ -702,6 +728,43 @@ bool RuntimeDevice::forward_sequence(const RuntimeWeights& w, int sequence, int 
     }
     if (sequence == 0) return forward(w, position, ids, logits, trace, error);
     return run_rows<false>(w, sequence, position, ids, nullptr, nullptr, logits, trace, error);
+}
+
+bool RuntimeDevice::forward_verify(const RuntimeWeights& w, int sequence, int position,
+                                   std::span<const std::uint32_t> ids, std::span<float> logits,
+                                   std::string& error) {
+    auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences) {
+        error = "Inkling 2: forward_verify names an unknown sequence";
+        return false;
+    }
+    if (ids.size() < 2 || ids.size() > static_cast<std::size_t>(s.logit_rows) ||
+        logits.size() != ids.size() * static_cast<std::size_t>(w.vocab)) {
+        error = "Inkling 2: forward_verify takes 2 to " + std::to_string(kAttentionDecodeRows) +
+                " tokens and one vocabulary row per token";
+        return false;
+    }
+    if (position != static_cast<int>(s.positions[static_cast<std::size_t>(sequence)])) {
+        error = "Inkling 2: forward_verify was given a stale position";
+        return false;
+    }
+    return run_rows<false>(w, sequence, position, ids, nullptr, nullptr, logits, {}, error, true);
+}
+
+bool RuntimeDevice::rewind(int sequence, int position, std::string& error) {
+    auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences) {
+        error = "Inkling 2: rewind names an unknown sequence";
+        return false;
+    }
+    const auto index = static_cast<std::size_t>(sequence);
+    if (position < 0 || position > static_cast<int>(s.positions[index])) {
+        error = "Inkling 2: rewind must move a sequence back, not forward";
+        return false;
+    }
+    if (!s.attention->rewind(sequence, position, error)) return false;
+    s.positions[index] = static_cast<std::uint32_t>(position);
+    return true;
 }
 
 bool RuntimeDevice::forward_batch(const RuntimeWeights& w, std::span<const int> positions,
@@ -751,7 +814,7 @@ template <bool Batch>
 bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position,
                              std::span<const std::uint32_t> ids, const int* sequences,
                              const int* row_positions, std::span<float> logits,
-                             const ResidualTrace& trace, std::string& error) {
+                             const ResidualTrace& trace, std::string& error, bool all_rows) {
     auto& s = *state_;
     const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
@@ -781,8 +844,23 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
     if constexpr (Batch) {
         if (!ok(cudaMemcpyAsync(s.row_sequence, sequences, sizeof(int) * static_cast<std::size_t>(tokens),
                                 cudaMemcpyHostToDevice, s.stream), "upload decode row map", error)) return false;
+        s.seq_position_staging.assign(s.sequences, 0);
+        for (int i = 0; i < tokens; ++i) {
+            s.seq_position_staging[static_cast<std::size_t>(sequences[i])] = row_positions[i];
+        }
+        if (!ok(cudaMemcpyAsync(s.seq_positions, s.seq_position_staging.data(),
+                                sizeof(int) * static_cast<std::size_t>(s.sequences), cudaMemcpyHostToDevice,
+                                s.stream), "upload decode positions", error)) return false;
     }
     if (s.table_dirty && !s.upload_table(error)) return false;
+    // Residency cannot change inside a forward, so one nulled copy serves every
+    // visit's grouped projection.
+    const bool hybrid_forward = s.hybrid && (Batch || tokens <= kAttentionDecodeRows);
+    if (hybrid_forward) {
+        mark_hybrid_table<<<(kTableEntries + 255) / 256, 256, 0, s.stream>>>(s.table, s.resident, s.hybrid_table,
+                                                                           kTableEntries);
+        if (!ok(cudaGetLastError(), "mark hybrid expert table", error)) return false;
+    }
     float* cur = s.current;
     float* branch = s.other;
     embed_rows<<<tokens, kReduction, 0, s.stream>>>(static_cast<const GgmlBlockQ8_0*>(w.embedding), s.ids, cur);
@@ -857,8 +935,10 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
                 return s.attention->forward_decode(v, tokens, sequences, row_positions, l.attention,
                                                    {q, k, val}, branch, error);
             } else {
+                // A verify forward asks for the row-exact partition: its rows
+                // are compared against one-token forwards.
                 return s.attention->forward(v, position, tokens, l.attention, {q, k, val}, branch, error,
-                                            nullptr, sequence);
+                                            nullptr, sequence, all_rows);
             }
         }();
         if (!attended || !s.mark(ev.attention_end, error)) {
@@ -890,14 +970,25 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
         }
-        // Hybrid decode: one token per sequence hands the non-resident routes to
-        // the CPU workers, in a batched step as well as a single one. A wider
-        // contiguous chunk (prefill) stays on the grouped GPU path.
-        const bool hybrid = s.hybrid && (Batch || tokens == 1);
-        const bool grouped = s.grouped && tokens > 1 && !hybrid;
+        // Hybrid: the non-resident routes go to the CPU workers. One token per
+        // sequence, a batched step, and a short contiguous chunk (a speculative
+        // verify, at most kAttentionDecodeRows rows) all fit the mailbox's
+        // rows * top-k routes; a wider prefill chunk stays on the grouped GPU
+        // path because its misses would swamp the workers.
+        const bool hybrid = hybrid_forward;
+        // A multi-token forward groups the resident routes by expert so one
+        // record read serves every token that routes to it, and the CPU covers
+        // the rest. A batched step keeps the per-route projection.
+        const bool grouped = s.grouped && tokens > 1 && !Batch;
         if (grouped) {
+            if (hybrid) {
+                resolve_hybrid<<<1, 256, 0, s.stream>>>(s.table + p * kMoeExperts, s.resident + p * kMoeExperts,
+                                                        moe.ids, p, tokens, s.attn_inputs, s.selected,
+                                                        s.box_device, s.seq, s.cpu, s.failed);
+            }
             if (!s.mark(ev.project_begin, error) ||
-                !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream, error) ||
+                !moe_build_groups((hybrid ? s.hybrid_table : s.table) + p * kMoeExperts, moe.ids, tokens,
+                                  s.groups, s.route_list, s.stream, error) ||
                 !moe_project_grouped(l.experts.format, s.groups, kMoeExperts, tokens, s.route_list, s.attn_inputs,
                                      tokens, w.beta, w.linear_beta, moe, s.stream, error)) {
                 error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
@@ -926,13 +1017,13 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         }
         const bool combined = [&] {
             if constexpr (Batch) {
-                return moe_combine_rows(l.ffn_conv, s.ffn_history_of(v), s.row_sequence, branch, tokens, moe,
-                                        s.stream, error);
+                return moe_combine_rows(l.ffn_conv, s.ffn_history_of(v), s.row_sequence, s.seq_positions, 1,
+                                        branch, tokens, moe, s.stream, error);
             } else {
-                const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+                const std::size_t taps = static_cast<std::size_t>(kHidden) * kMoeConvHistory;
                 return moe_combine(l.ffn_conv,
                                    s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps,
-                                   branch, tokens, moe, {}, s.stream, error);
+                                   branch, tokens, position, moe, {}, s.stream, error);
             }
         }();
         if (!combined || !s.mark(ev.moe_end, error)) {
@@ -960,7 +1051,18 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             rms_rows<<<tokens, kReduction, 0, s.stream>>>(s.attn_inputs, w.output_norm, s.attn_inputs, w.eps);
             if (!s.trace(trace, ResidualStage::OutputNorm, -1, position, s.attn_inputs, size, error)) return false;
         }
-        if (!logits.empty()) {
+        if (!logits.empty() && all_rows) {
+            // The verify step answers at every candidate position, one matvec
+            // call for the whole chunk so the head is read once.
+            if (!trace) mix_current(w.output_query, 1, s.attn_inputs, tokens, w.output_norm);
+            const int width = tokens * w.vocab;
+            if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, s.attn_inputs, tokens, s.logits, s.stream,
+                                        error)) return false;
+            softcap_logits<<<(width + 255) / 256, 256, 0, s.stream>>>(s.logits, width, w.softcap);
+            if (!ok(cudaMemcpyAsync(s.logits_host, s.logits,
+                                    static_cast<std::size_t>(width) * sizeof(float), cudaMemcpyDeviceToHost,
+                                    s.stream), "read logits", error)) return false;
+        } else if (!logits.empty()) {
             if (!trace) mix_current(w.output_query, 1, s.attn_inputs, 1, w.output_norm);
             const float* last = s.attn_inputs + (trace ? (tokens - 1) * kHidden : 0);
             if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, last, 1, s.logits, s.stream, error)) return false;
@@ -1185,7 +1287,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
         }
         if (!s.mark(ev.gather_begin, error)) return false;
         if (!s.mark(ev.project_end, error) ||
-            !moe_combine(l.ffn_conv, s.ffn_history_of(v), branch, tokens, moe, {},
+            !moe_combine(l.ffn_conv, s.ffn_history_of(v), branch, tokens, position, moe, {},
                          s.stream, error) || !s.mark(ev.moe_end, error)) {
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
@@ -1288,7 +1390,7 @@ bool RuntimeDevice::save_sequence(std::span<std::byte> out, int sequence, std::s
     if (!s.attention->save_state(out.first(attention_bytes), sequence, at, error)) return false;
     // One copy per visit: a sequence's taps are [hidden][taps - 1] inside the
     // visit's sequence-major table.
-    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * kMoeConvHistory;
     for (int v = 0; v < kAttentionVisits; ++v) {
         const auto* source = s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps;
         auto* destination = out.data() + attention_bytes + static_cast<std::size_t>(v) * taps * sizeof(float);
@@ -1318,7 +1420,7 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position
     if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
     const auto attention_bytes = s.attention->state_bytes(sequence, position);
     if (!s.attention->restore_state(in.first(attention_bytes), sequence, position, error)) return false;
-    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * kMoeConvHistory;
     for (int v = 0; v < kAttentionVisits; ++v) {
         auto* destination = s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps;
         const auto* source = in.data() + attention_bytes + static_cast<std::size_t>(v) * taps * sizeof(float);

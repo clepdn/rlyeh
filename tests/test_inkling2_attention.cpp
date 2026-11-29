@@ -577,7 +577,7 @@ void check_decode_bit_exact(int context, int max_chunk, int prefill, const std::
                 require_same(a.value_mix, b.value_mix, q_width * static_cast<std::size_t>(n), stream.handle, at + "mix");
                 require_same(static_cast<const float*>(out_fast.floats()), static_cast<const float*>(out_slow.floats()),
                              emb * static_cast<std::size_t>(n), stream.handle, at + "output");
-                require_same(a.history, b.history, 3U * (2 * kv_width + emb), stream.handle, at + "history");
+                require_same(a.history, b.history, 4U * (2 * kv_width + emb), stream.handle, at + "history");
                 REQUIRE(a.cache_slots == b.cache_slots);
                 // Compare the slots written so far (the rest are undefined).
                 const auto written = static_cast<std::size_t>(std::min(pos + n, a.cache_slots)) * kv_width;
@@ -682,7 +682,7 @@ void require_same_trace(const AttentionTrace& a, const AttentionTrace& b, int to
     require_same(a.rel, b.rel, static_cast<std::size_t>(heads * rel) * n, stream, at + "rel");
     require_same(a.bias, b.bias, static_cast<std::size_t>(heads * table_width) * n, stream, at + "bias");
     require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width) * n, stream, at + "mix");
-    require_same(a.history, b.history, static_cast<std::size_t>(3 * (2 * kv_width + emb)), stream, at + "history");
+    require_same(a.history, b.history, static_cast<std::size_t>(4 * (2 * kv_width + emb)), stream, at + "history");
     REQUIRE(a.cache_slots == b.cache_slots);
     REQUIRE((a.keys4 != nullptr) == (b.keys4 != nullptr));
     if (written > 0) {
@@ -969,7 +969,7 @@ void check_batched_decode(bool kv4) {
                 require_same(slow_traces[i].keys, fast_traces[i].keys, slots, stream.handle, at + "keys");
                 require_same(slow_traces[i].values, fast_traces[i].values, slots, stream.handle, at + "values");
                 require_same(slow_traces[i].history, fast_traces[i].history,
-                             static_cast<std::size_t>(3 * (2 * kv_width + emb)), stream.handle, at + "history");
+                             static_cast<std::size_t>(4 * (2 * kv_width + emb)), stream.handle, at + "history");
             }
             require_same(static_cast<const float*>(out_reference.floats()),
                          static_cast<const float*>(out_batched.floats()),

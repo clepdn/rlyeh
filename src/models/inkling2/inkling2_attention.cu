@@ -33,7 +33,10 @@ constexpr int kExtent = kAttentionExtent;
 constexpr int kTable = kExtent + 1;
 constexpr int kDyn = kKvHeads * 4;
 constexpr int kConvChannels = 2 * kKv + kEmb;
-constexpr int kHistory = 3 * kConvChannels;
+// Short-conv history slots per channel: a four-slot ring indexed by the absolute
+// position (docs/models/inkling2-mtp.md, "State rollback").
+constexpr int kHistorySlots = 4;
+constexpr int kHistory = kHistorySlots * kConvChannels;
 constexpr int kThreads = 128;
 constexpr float kEps = 1.0e-6F;
 constexpr float kQkClip = 22.627416998F;
@@ -289,7 +292,7 @@ bool Inkling2Attention::reset(int sequence, std::string& error) {
 
 bool Inkling2Attention::forward(int visit, int position, int tokens, const AttentionWeights& w,
                                 AttentionInputs x, float* output, std::string& error, AttentionTrace* trace,
-                                int sequence) {
+                                int sequence, bool exact_rows) {
     if (trace) *trace = {};
     if (!state_ || !state_->usable) {
         error = "Inkling 2 attention state must be initialized (or reset after a failed launch)";
@@ -391,7 +394,7 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
                                                                compressed);
         if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
         decode_output_project<<<kEmb / kDecodeRowsPerBlock, kThreads, 0, stream>>>(
-            w.output, gated, history, w.post_conv, output, device_position);
+            w.output, gated, history, w.post_conv, output, device_position, position);
         if (!ok(cudaGetLastError(), "decode output projection/convolution", error)) return false;
     } else {
         // Original sequence; also the reference for one-token forwards.
@@ -406,7 +409,11 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             kv4_rotate_q<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(q_rotated, q, tokens);
             if (!ok(cudaGetLastError(), "store compressed KV", error)) return false;
         }
-        const auto shape = split_shape(position, tokens, full);
+        // A one-token forward partitions the keys of its own position; a verify
+        // chunk asks for the same partition so each of its rows keeps that
+        // row's bits (empty extra splits contribute exactly nothing).
+        const auto shape = exact_rows ? split_shape(position + tokens - 1, 1, full)
+                                      : split_shape(position, tokens, full);
         // Multi-token chunks use tensor cores (split-FP16, FP32 accumulate);
         // one-token forwards and short sliding chunks with several splits use the
         // FP32 CUDA-core kernel. Tensor cores are a runtime property of the
@@ -414,7 +421,7 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         // where an SM75+ target was configured, and are used only on an SM75+
         // device.
 #if defined(STRATA_HAS_INKLING2_TENSOR_CORES)
-        if (tokens >= kMinMmaTokens && s.tensor_cores && (full || shape.splits == 1)) {
+        if (!exact_rows && tokens >= kMinMmaTokens && s.tensor_cores && (full || shape.splits == 1)) {
             prefill_mma<<<dim3(full ? shape.splits : 1, ceil_div(tokens, kMmaTokens), kKvHeads), kMmaThreads, 0, stream>>>(
                 compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, position, tokens, slots,
                 shape.splits, shape.keys_per_split, full);
@@ -431,10 +438,10 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         if (!ok(cudaGetLastError(), "merge attention splits", error) ||
             !project_q8(w.output, kEmb, kQ, gated, tokens, post0, stream, error, s.tensor_cores)) return false;
         post_convolve<<<dim3(ceil_div(kEmb, kThreads), tokens), kThreads, 0, stream>>>(
-            post0, history, w.post_conv, output);
+            post0, history, w.post_conv, output, position);
         if (!ok(cudaGetLastError(), "output short convolution", error)) return false;
         save_history<<<ceil_div(kConvChannels, kThreads), kThreads, 0, stream>>>(
-            history, k0, v0, post0, tokens, device_position);
+            history, k0, v0, post0, tokens, position, device_position);
         if (!ok(cudaGetLastError(), "store convolution history", error)) return false;
     }
 
@@ -594,8 +601,10 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
         partials, gate, mix, gated, device_positions, row_map, full, compressed);
     if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
     if (!project_q8(w.output, kEmb, kQ, gated, rows, post0, stream, error, s.tensor_cores)) return false;
+    DecodeRows row_positions{};
+    for (int i = 0; i < rows; ++i) row_positions.ids[i] = positions[i];
     decode_post_rows<<<dim3(ceil_div(kEmb, kThreads), rows), kThreads, 0, stream>>>(
-        post0, history, w.post_conv, output, device_positions, row_map, s.history_stride);
+        post0, history, w.post_conv, output, device_positions, row_map, row_positions, s.history_stride);
     if (!ok(cudaGetLastError(), "decode output short convolution", error)) return false;
 
     // The kernels advanced the device counters; mirror them on the host.
@@ -649,6 +658,33 @@ int live_rows(int position, int slots, bool full) noexcept {
 }
 
 }  // namespace
+
+bool Inkling2Attention::rewind(int sequence, int position, std::string& error) {
+    if (!state_ || !state_->usable) {
+        error = "Inkling 2 attention state must be initialized (or reset after a failed launch)";
+        return false;
+    }
+    auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences || position < 0 || position > s.context) {
+        error = "Inkling 2 attention: invalid rewind";
+        return false;
+    }
+    auto& counters = s.next[static_cast<std::size_t>(sequence)];
+    if (position > counters[0]) {
+        error = "Inkling 2 attention: rewind must move a sequence back, not forward";
+        return false;
+    }
+    for (int v = 0; v < kAttentionVisits; ++v) counters[v] = position;
+    std::array<int, kAttentionVisits> copies{};
+    copies.fill(position);
+    if (!ok(cudaMemcpyAsync(s.positions + static_cast<std::size_t>(sequence) * kAttentionVisits, copies.data(),
+                            sizeof(copies), cudaMemcpyHostToDevice, s.stream),
+            "rewind position counters", error)) {
+        s.usable = false;
+        return false;
+    }
+    return true;
+}
 
 std::size_t Inkling2Attention::state_bytes(int sequence, int position) const noexcept {
     if (!state_ || position < 0 || sequence < 0 || sequence >= state_->sequences) return 0U;
