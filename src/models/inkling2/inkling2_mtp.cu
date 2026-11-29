@@ -208,10 +208,17 @@ __global__ void ctx_store(std::uint16_t* keys, std::uint16_t* values, const floa
     }
 }
 
+// The context keys one block row may see. The local layers' window is smaller, so
+// this only bounds the full layer: its scores live in shared memory, and a draft
+// window of the last 4096 positions is what fits (16 KiB) without splitting the
+// score pass. Drafts are verified, so a shorter window can only cost acceptance,
+// never correctness: docs/models/inkling2-mtp.md ("The block").
+constexpr int kBlockContextKeys = 4096;
+
 // The block's attention: one CTA per (row, head). Every block row sees the same
-// key set — the context positions the layer may see (all of them on the full
-// layer, the `window` before the block on a local one) followed by all `block`
-// rows of the block itself (bidirectional, no causal mask).
+// key set — the context positions the layer may see (the last `window` before the
+// block on a local layer, the last kBlockContextKeys on the full one) followed by
+// all `block` rows of the block itself (bidirectional, no causal mask).
 __global__ void block_attention(const float* q, const std::uint16_t* ctx_k, const std::uint16_t* ctx_v,
                                 int ctx_slots, int ctx_rows, const float* block_k,
                                 const float* block_v, int position, int window, float* out) {
@@ -219,10 +226,10 @@ __global__ void block_attention(const float* q, const std::uint16_t* ctx_k, cons
     const int head = blockIdx.y;
     const int kv_head = head / (kHeads / kKvHeads);
     const float* query = q + (static_cast<std::size_t>(row) * kHeads + head) * kHeadDim;
-    const int first = window > 0 ? (position > window ? position - window : 0) : 0;
+    const int reach = window > 0 ? std::min(window, kBlockContextKeys) : kBlockContextKeys;
+    const int first = position > reach ? position - reach : 0;
     const int context_keys = position - first;
-    if (context_keys + kBlock > 2048) return;
-    __shared__ float scores[2048];
+    __shared__ float scores[kBlockContextKeys + kBlock];
     __shared__ float parts[32];
     const int keys = context_keys + kBlock;
     const float scale = rsqrtf(static_cast<float>(kHeadDim));
@@ -755,12 +762,14 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
                                      error)) {
             return false;
         }
-        (void)cudaFree(bias_source);
-        // rank_rows and fold_f32 are dead once the BF16 fold exists.
-        std::array<void*, 2> dead{};
+        // rank_rows, fold_f32 and the bias row are dead once the BF16 fold and
+        // its bias exist. They are freed here and dropped from `vram` so the
+        // destructor does not free them a second time.
+        std::array<void*, 3> dead{};
         int dead_count = 0;
         dead[dead_count++] = rank_rows;
         dead[dead_count++] = fold_f32;
+        dead[dead_count++] = bias_source;
         for (int i = 0; i < dead_count; ++i) {
             (void)cudaFree(dead[static_cast<std::size_t>(i)]);
             for (auto& pointer : s->vram) {
