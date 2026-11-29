@@ -691,6 +691,30 @@ if(BUILD_TESTING)
             LABELS "inkling2-long" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${long_timeout})
     endforeach()
 
+    # Opt-in sparse paging of the eight full-attention visits
+    # (docs/models/inkling2-sparse.md): the same needle recall and prefill/decode
+    # benchmark with STRATA_INKLING2_SPARSE flipped between runs. `selftest`
+    # touches no CUDA, model or GGUF, so it also runs under the build wrapper;
+    # the real-model modes skip without a checkpoint. Deliberately serial: each
+    # one owns the device for minutes.
+    if(STRATA_HAS_INKLING2_CUDA)
+        add_executable(strata-inkling2-sparse-bench tests/inkling2_sparse_bench.cpp)
+        target_link_libraries(strata-inkling2-sparse-bench PRIVATE strata_core)
+        foreach(mode selftest needle-32k needle-100k bench-32k bench-64k bench-128k)
+            add_test(NAME strata-inkling2-sparse-${mode}
+                COMMAND strata-inkling2-sparse-bench ${mode})
+            if(mode STREQUAL "selftest")
+                set(sparse_timeout 600)
+            else()
+                # 128k prefill plus 32 decode tokens; the expert cache makes
+                # this minutes-to-hours, never a default-suite cost.
+                set(sparse_timeout 43200)
+            endif()
+            set_tests_properties(strata-inkling2-sparse-${mode} PROPERTIES
+                LABELS "inkling2-sparse" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${sparse_timeout})
+        endforeach()
+    endif()
+
     add_executable(strata-router-test-child tests/router_test_child.cpp)
     add_test(
         NAME strata-router-smoke
