@@ -53,6 +53,14 @@ struct RuntimeOptions {
     // 0 gives that reference. docs/models/inkling2-moe-tensor-core.md.
     bool tensor_core_experts{false};
     // Fill the VRAM cache at load, whole layers by passes per token.
+    // VRAM staged expert uploads for the grouped projection. A visit's
+    // non-resident expert records are copied whole into a VRAM ring before their
+    // groups are projected, double buffered so the next wave's copies run while
+    // the previous wave projects; every group is then read from VRAM instead of
+    // mapped pinned RAM. 0 disables it, and the ring comes out of the same VRAM
+    // budget as the expert cache (meaured cost: staging_bytes). The arithmetic
+    // is untouched -- the record's bytes are the same bytes.
+    double staging_gib{0.0};
     bool preload_experts{true};
     // Host budget for one prompt-boundary snapshot of the sequence state, which
     // costs the consumed rows of the eight full-attention visits (32 KiB per
@@ -97,6 +105,12 @@ struct RuntimeProfile {
     std::uint64_t cpu_routes{};           // routes computed by the CPU workers
     double cpu_ms{};                      // their request-to-reply time
     double residency_ms{};                // host time planning residency between forwards
+    double stage_ms{};        // host time planning and enqueueing one visit's copies
+    double stage_copy_ms{};   // the copies themselves, on the copy stream
+    double project_kernel_ms{};  // the staged visits' projection kernels, excluding the wait
+    std::uint64_t staged_experts{};      // expert records copied into the VRAM ring
+    std::uint64_t staged_bytes{};
+    std::uint64_t staging_bytes{};       // the ring itself, out of the expert arena's budget
     double launch_ms{};                   // host time enqueueing forwards (before the final wait)
 };
 

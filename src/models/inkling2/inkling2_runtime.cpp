@@ -251,6 +251,8 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            flag("STRATA_INKLING2_TC_EXPERTS", o.tensor_core_experts) &&
+           number("STRATA_INKLING2_STAGING_GIB", o.staging_gib, 0.0, 64.0) &&
+           flag("STRATA_INKLING2_PROFILE", o.profile) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
            flag("STRATA_INKLING2_KV4", o.kv4);
 }
