@@ -575,10 +575,15 @@ TEST_CASE("Inkling 2 device: a batched hybrid step is bit-identical to the GPU p
     for (int half = 0; half < 2; ++half) {
         RuntimeDevice& device = half == 0 ? plain : hybrid;
         const RuntimeWeights& weights = half == 0 ? plain_weights : hybrid_weights;
+        // A chunk of up to kAttentionDecodeRows tokens is a decode-shaped
+        // forward: the hybrid device hands its misses to the CPU workers, so
+        // they have to be awake for the prefill too.
+        if (half == 1) workers.resume();
         for (int slot = 0; slot < 2; ++slot) {
             reset_slot(device, slot);
             prefill[static_cast<std::size_t>(half * 2 + slot)] = append_chunked(device, weights, slot, prompt, error);
         }
+        if (half == 1) workers.pause();
     }
     // The prefill ran on the GPU path in both runtimes, so the state is the same
     // before the batched step and only the step's projection path differs.
@@ -637,10 +642,14 @@ TEST_CASE("Inkling 2 device: batched step cost with the CPU expert workers") {
     device.set_hybrid(true);
 
     const std::vector<std::uint32_t> prompt{1, 2, 3, 4};
+    // A four-token chunk is a decode-shaped forward, so the hybrid device hands
+    // its misses to the workers and they have to be awake.
+    workers.resume();
     for (int slot = 0; slot < kSequences; ++slot) {
         reset_slot(device, slot);
         append_chunked(device, weights, slot, prompt, error);
     }
+    workers.pause();
     constexpr int kTimedSteps = 8;
     for (const int rows : {1, 2, 4}) {
         std::vector<int> sequence_rows;

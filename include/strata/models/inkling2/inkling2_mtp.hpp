@@ -11,9 +11,11 @@
 
 #include "strata/platform/result.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::inkling2 {
@@ -52,6 +54,31 @@ struct MtpGeometry {
     // Layer 0 and 2 are local (sliding window), layer 1 is full.
     [[nodiscard]] bool local(int layer) const noexcept { return layer != 1; }
 };
+
+// One checkpoint tensor: the census entry and its BF16 payload, little-endian
+// 16-bit words exactly as the file stores them.
+struct MtpTensorData {
+    const MtpTensorSpec* spec{};
+    std::vector<std::byte> bytes;
+};
+
+// A whole drafter file: every census tensor, in census order, with the geometry
+// its shapes imply.
+struct MtpCheckpoint {
+    std::uint64_t file_size{};
+    MtpGeometry geometry;
+    std::vector<MtpTensorData> tensors;
+
+    [[nodiscard]] const MtpTensorData* find(std::string_view name) const noexcept;
+};
+
+// Reads and validates mtp.safetensors: the tensor set must be exactly the
+// census, every dtype BF16, every shape the one the reference name implies, and
+// the payloads the sizes those shapes imply. `maximum_bytes` bounds the whole
+// file, so a wrong path to something huge fails instead of allocating it.
+[[nodiscard]] ParseResult<MtpCheckpoint> load_mtp_checkpoint(
+    const std::string& path, std::uint64_t maximum_bytes = 4ULL << 30U);
+
 
 // Host FP32 copy of every drafter weight, plus the target's output head rows the
 // Markov head folds. Row-major with the shape named on each member; the
