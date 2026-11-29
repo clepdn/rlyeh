@@ -1,0 +1,278 @@
+# Inkling 2 KV cartridges
+
+A **cartridge** is the precomputed attention state of a span of text, stored on
+disk and pasted into a live sequence at an arbitrary position. A coding agent
+re-reads the same files at different offsets in a conversation; the exact-prefix
+reuse in [inkling2.md](inkling2.md) only helps when the new prompt extends
+everything the sequence consumed, and a prompt-boundary snapshot only helps when
+the new prompt extends the previous *prompt*. A cartridge helps when a file
+appears again, anywhere, in a different conversation, or in a different turn of
+the same one:
+
+```
+turn 1: [system][user: fix X][tool: src/a.cpp (4120 tok)][assistant ...]
+turn 7: [system][user: and Y?][tool: src/b.cpp][tool: src/a.cpp (4120 tok)][user: ...]
+                                                 ^^^^^^^^^^^^^^^^^^^ paste, do not prefill
+```
+
+The feature is opt-in, default off: `STRATA_INKLING2_CARTRIDGES=<directory>` on
+`strata-server` / `strata-chat`, `--cartridges <dir>` on the cartridge tool.
+Mounted state is an approximation of a full prefill, not a substitute for one;
+"Exactness and the seam" below says exactly where it stops being exact.
+
+## Why this model allows it
+
+- The eight full-attention visits store their K/V **after** the norm and the
+  dynamic taps, and they have **no RoPE**: a stored row is a function of the
+  token's hidden state only, not of its position. Rows therefore keep their
+  meaning when the span moves from offset 4096 to offset 20480.
+- The 40 sliding-window visits keep a 1024-token ring, so a span's sliding
+  state is local. Only the last 1024 tokens of a span can ever be read by a
+  later token; the ring needed at the mount point is a 1024-row window,
+  independent of the span's length.
+- Everything else a forward carries across tokens is per visit and bounded:
+  a width-4 short conv over `[2*1024 + 2304]` channels in each attention visit,
+  and a width-4 post conv over the 2304 FFN channels in each visit. Loop
+  messages, residual banks, rank buffers and the MoE workspace are **scratch
+  inside one forward** (`Inkling2Runtime::save_sequence` is exactly the set of
+  state that survives a call), so a pasted state plus a live continuation is a
+  complete starting point.
+
+## What a cartridge stores
+
+`include/strata/models/inkling2/inkling2_cartridge.hpp` owns the layout: plain
+little-endian bytes, no compression, 4 KiB-aligned sections, so a cartridge is
+inspectable with `od` and a reader is a hundred lines. Every section offset and
+length is in the header, and the header records the build chunk only for
+provenance -- the layout does not depend on it (see "Mount semantics").
+
+| Section | Size | Notes |
+| --- | --- | --- |
+| Header | 256 B | magic `STRK`, version, flags (`kv4`, `no_rings`, `sink_prefix`), geometry (context-independent: 48 visits, 8 full, 40 sliding, 8 kv heads, 128 head size, 1024 window), span token count, bind position, chunk used at build, source name |
+| Tokens | 4 B x n | The exact token ids of the span. Matching is done on these, never on text. |
+| Full rows | 8 x n x 4096 B (FP16) or 8 x n x 8 x 72 B (`kv4`) | Per visit, all K rows then all V rows, oldest first |
+| Sliding window | 40 x W x 4096 B, `W = min(n, 1024)` | Per visit, all K rows then all V rows, **oldest to newest**; omitted with `no_rings` |
+| Attention short conv | 48 x 52224 B | `[2*1024 + 2304][3]` floats per visit (13056), exactly the device layout |
+| FFN post conv | 48 x 27648 B | `[2304][3]` floats per visit (6912) |
+
+The fixed part (window plus the two conv histories) is 163.8 MiB, and a span of
+`n` tokens adds 32 KiB/token (9 KiB/token with `STRATA_INKLING2_KV4`):
+
+| Span | `no_rings=0`, FP16 | `no_rings=0`, kv4 | `no_rings=1`, FP16 |
+| ---: | ---: | ---: | ---: |
+| 1,024 tok | 196 MiB | 173 MiB | 36 MiB |
+| 4,096 tok | 292 MiB | 200 MiB | 132 MiB |
+| 32,768 tok | 1.16 GiB | 452 MiB | 1.03 GiB |
+
+`no_rings` drops the sliding window and the two conv histories: the mount is then
+only valid when at least 1024 tokens are prefilled after it (the planner enforces
+this), because the sliding rings are rebuilt by that text. It is the same
+trade as erisinky's "multi-file SWA collapse", except that they can skip the
+window for free when another file follows while we must also accept that the
+first tokens after the mount see a short/half-built window.
+
+## Mount semantics
+
+`Inkling2Runtime::mount_cartridge(state, length, at)` places a cartridge of
+`length` tokens at position `at` of a slot whose live prefix is already consumed
+(`position() == at`), and leaves the slot at `at + length` with logits
+invalidated. It is the only operation a cartridge adds to the runtime; the rest
+of the serving path is unchanged.
+
+- **Full visits.** Cartridge row `j` belongs to position `at + j`, and the ring
+  slot for a position `p` is `p % context`, so the rows go to slots
+  `at .. at+length-1` with no wrap (the planner guarantees
+  `at + length <= context`). That is one host-to-device copy per visit (two
+  with `kv4`, K and V).
+- **Sliding visits.** The cartridge window is ordered by *age*, not by slot,
+  because the device ring has `min(context, 1024 + chunk - 1)` slots and the
+  chunk is admitted per machine (it may be halved at load for VRAM). Window
+  entry `d = 0..W-1` is the row of position `length - 1 - d`, and after the
+  mount that row must sit at slot `(at + length - 1 - d) % slots`. In slot order
+  that is one or two contiguous runs, so a mount is at most four copies per
+  visit and is **independent of the build machine's chunk**. Storing the window
+  age-ordered is what makes a cartridge portable between a 1024-token build and
+  a 512-token runtime.
+- **Conv histories.** Copied verbatim: a width-4 conv's state is the last three
+  taps of each channel, which is position-independent.
+- **Positions.** Every visit's device position counter is set to `at + length`,
+  the host counters too. The kernel masks reads by distance, so rows the mount
+  does not write (positions at+length-1024 .. at-1 in a sliding visit, if the
+  prefix is shorter than the window) are never read.
+- **Log-scale tau.** A full visit scales its query by
+  `tau = 1 + 0.1*log(max(1, (p+1)/8192))` (`inkling2_attn_prepare.inc.cuh`), so
+  a row packed at position 4096 and pasted at 20480 is attended to with a
+  ~7% larger query scale. Nothing in the format can undo that; it is one more
+  reason the mount is an approximation off its build position and exact on it.
+- **Logits.** A mount consumes state but computes no output, so `logits()` is
+  invalid afterwards, exactly as after `restore_sequence`. The planner always
+  ends a prompt with a plain (prefilled) segment so the request has logits.
+
+A mount is not free: it is a host-to-device copy of the cartridge's state
+(196 MiB for a 1k-token span) plus the disk read. On the RTX 2080 SUPER that is
+~25 ms of PCIe plus 0-200 ms of disk, against the 6.8-8.4 s that the same 1024
+tokens take to prefill (150 tok/s at 1k, 122 tok/s at 32k in inkling2.md). The
+first mount of a file pays the disk read; later ones are page-cache hits.
+
+## Exactness and the seam
+
+Mounting the cartridges that make up *the whole prefix* is bit-exact: the rows,
+the window and the conv histories are the ones the same prefill would have
+written, so the next token's logits equal a full prefill's bit for bit. That is
+the regression test (`tests/test_inkling2_cartridge.cpp`, mount at 0 against
+`restore_sequence`, and against a plain prefill on the device).
+
+Any other mount is approximate, for three reasons, in decreasing order of
+importance:
+
+1. **Every pasted full row was computed with a different prefix.** A file
+   packed alone had a synthetic prefix; in context it has the system prompt and
+   the conversation. Attention sinks move, so the hidden state at the file's
+   first tokens differs, and those rows differ. This is exactly the divergence
+   erisinky measures as "blind stitch" and why they pack behind a 16-token
+   canonical sink prefix and strip it (`--sink-prefix` here, default on for the
+   tool: the prefix is the chat template's own system frame, tokenized, and its
+   rows are dropped by the packer). Their offline sink strip halved blind
+   multi-file stitch KL, 0.029 -> 0.015.
+2. **The sliding window inherits the same prefix** for the rows nearest the
+   span's start, but only the last 1024 rows are ever read, and those are the
+   ones packed with the longest in-span context. So this matters less than
+   (1); with `no_rings` it disappears after 1024 live tokens.
+3. **The seam itself.** A mount writes rows but consumes no token, so the
+   following live tokens see a history whose origin is the pack-time prefix
+   rather than the real one. erisinky's answer is *no* seam recomputation:
+   refreshing 16 tokens at each boundary made their KL worse (0.032 -> 0.046).
+   We keep the same default (`seam = 0`) and expose the alternative as
+   `--seam S` at pack time, which simply builds the cartridge `S` tokens short:
+   the last `S` tokens are prefilled live, which is the only way to make them
+   exact. `S >= 1024` also rebuilds the sliding window, which is why
+   `no_rings` requires it.
+
+What the approximation costs is measured, not assumed; the acceptance gates in
+"Measurement" are the ones this work must meet before the flag is recommended.
+
+## Building
+
+```
+strata-inkling2-cartridge pack --model Inkl.gguf --file src/a.cpp \
+    --out carts/ [--context 32768] [--kv4|--no-rings] [--sink-prefix auto|none|text]
+strata-inkling2-cartridge inspect carts/<id>.cart
+strata-inkling2-cartridge compare --model Inkl.gguf --dir carts \
+    --prompt-file prompt.txt [--strip N]
+strata-inkling2-cartridge bench --model Inkl.gguf --dir carts --repo src \
+    --context 8192|32768 [--reads N]
+```
+
+`pack` loads the runtime, resets it, prefills `[sink prefix + span tokens]` in
+chunks, saves the state at `position = prefix + n`, and writes the cartridge
+with a content key, `id = hex(fnv1a64(token ids))`, and the file name
+`<id>.cart`; the header keeps the source path for humans. Two cartridges with
+the same token ids are interchangeable by construction, so the key is over
+tokens, not text:
+that is what makes a re-indented or line-numbered rendering of the same file a
+*hit* when the newlines differ inside the tokenizer's merges and a *miss* when
+they do not, with no silent substitution either way.
+
+The packer's `--sink-prefix` is not decoration: with `none`, token 0 of the
+span becomes a spurious attention sink in the middle of the prompt. The default
+`auto` renders the chat template's system frame (the same bytes every request
+starts with) and stores its token count in the header only for provenance.
+
+## Serving
+
+`src/models/inkling2/inkling2_cartridge.cpp` holds the host side: the file
+format, the index and the planner, with no CUDA in them so
+`tests/test_inkling2_cartridge.cpp` runs on any build.
+
+1. **Index.** At initialize the executor loads every `*.cart` in the directory:
+   header and token array only (16-40 KiB per cartridge). A cartridge whose
+   geometry does not match the runtime (`kv4` disagreement, more tokens than
+   the context) is ignored with a warning; its state is never read.
+2. **Match.** The planner walks the prompt's token ids and, at each position,
+   tries the cartridges whose first four tokens hash to the same bucket,
+   verifying the full span. It takes the **leftmost-longest** match of at least
+   `--cartridge-min-tokens` (default 512) tokens, and repeats. Matches are on
+   tokens, so the harness's framing (line numbers, fences, JSON escaping) is
+   either present in the cartridge or not — never half-matched.
+3. **Plan.** The result is a list of `Plain[a,b)` and `Mount(i at at)` segments.
+   A mount needs `position() == at`; a plain run is one `append`. Two cartridges
+   may abut (one mount ends exactly where the next begins) and the same
+   cartridge may be mounted twice in one prompt. The plan is only applied when
+   the *last* segment is plain and non-empty, so the request has logits at its
+   final position; otherwise the last mount is demoted to plain.
+4. **Interaction with reuse.** The live-sequence prefix (exact extension) and
+   the prompt-boundary snapshot are tried first, exactly as today, because both
+   are exact. Cartridges are planned only over the part of the prompt that is
+   still to be prefilled: `plan(prompt, from = reused)`. A snapshot restore
+   therefore composes with cartridges; a full reset starts from 0.
+5. **Batching.** `--batch-slots > 1` does not mount cartridges yet: the
+   scheduler's per-slot ledger and per-slot snapshots would need per-slot
+   cartridge reads inside the generation thread. A batch slot falls back to
+   plain prefill, and the request reports no cartridge tokens.
+6. **Reporting.** `usage.cache_n` counts mounted tokens as reused prompt
+   tokens, and the server log lines `[inkling2] cartridges: N mounted spans,
+   M tokens` per request. `STRATA_INKLING2_CARTRIDGE_LOG=1` prints each match.
+
+## Prior art and what does not transfer
+
+The design is adapted from erisinky / `inkling-ikv` (GPL-3.0, read-only here;
+no code or comments are copied):
+
+| Their finding | Transfers? |
+| --- | --- |
+| Zero-RoPE full layers let a file's K/V mount at any offset; 40/48 SWA layers restrict only the trailing 1024 tokens | Yes, and it is the whole basis of this file |
+| Offline BOS-sink strip halves blind stitch KL (0.029 -> 0.015) | Yes, `--sink-prefix` |
+| Seam recomputation (16 tokens) hurt: KL 0.032 -> 0.046 | Yes, `seam = 0` default; our `--seam` is a truncation, not a refresh |
+| Multi-file stitching mounts SWA for only the last file | Partly: `no_rings` + `>= 1024` following tokens |
+| Blind stitch quality: 14/15 on a 34.4K real-codebase multi-hop set at 29.7x TTFT; 0% diff paste 95/96 argmax, mean KL 0.0081; mid-file `sed` slice KL 0.020, 16/16 argmax | These are the thresholds we adopt for our own gates |
+| 4-bit / 3-bit rotated KV codecs, 64-token pages, 4 KiB alignment, `F_NOCACHE`, page sketches, sparse paging, line->page slicing, background idle packing, cross-file KV dedup | Not in this cut. rlyeh already has an opt-in 4-bit KV (`STRATA_INKLING2_KV4`) which the cartridge format carries as-is; slicing and sparse paging are later work |
+| Content hashing over the exact bytes in the request, framing versioned in the key | Yes: the key is over tokens, which subsumes framing |
+
+## Measurement
+
+Three gates, all with the real checkpoint on one SM75 GPU, each run through
+`tools/modelrun flock /tmp/rlyeh-gpu.lock`:
+
+1. **Exactness (device).** Prefill `P` (>= 2048 tokens), save at `n`, write a
+   cartridge, reset, mount at 0, compare the next token's logits against the
+   prefill that produced the state: bit-identical. Also mount `P[0:n]`'s
+   cartridge at `at = n` after prefilling `P[0:n]` again (self-mount) and
+   compare. This runs in `tests/test_inkling2_cartridge.cpp` and needs no
+   goldens.
+2. **Blind stitch (device).** `compare --strip S` builds the prompt
+   `[prefix][span][suffix]`, then computes the last prompt position's logits
+   twice: full prefill, and `prefill prefix` + `mount span` + `prefill suffix`.
+   Report max-abs, relative L2, top-1 agreement and mean KL over the top 64
+   logits, over the prompt position and 16 teacher-forced decode steps. The
+   reference envelope is erisinky's: mean KL 0.015 for blind multi-file
+   stitching, 0.0081 for a 0%-diff paste with 95/96 argmax, and rlyeh's own
+   long-context gate treats 0.041 absolute as an accumulation-order difference;
+   anything near that is a pass, and a broken key or a wrong ring row is O(1).
+3. **Time to first token.** `bench` replays an agent-shaped conversation over
+   real files from `src/` (8 reads of 1-6k tokens, occasional re-reads) at
+   8k and 32k context, flag off against flag on, same sampling and chunk:
+   TTFT, prompt tokens prefilled vs mounted, and cache bytes read. The claim
+   this must support is the reference work's: file ingestion drops to the
+   mount cost, and the rest of the prompt is unchanged.
+
+A fourth, cheaper check is `compare` over the pinned long-context texts
+(`~/code/rlyeh-ref/long/alice-3k|10k|32k`): split the text, pack the middle
+span, mount it, and compare against the same prompt prefilled whole. That gives
+a KL number on prose without writing a codebase fixture.
+
+## Limits
+
+- Mounted state is approximate; a request that must be exact must not use the
+  directory (`STRATA_INKLING2_CARTRIDGES=""`), and the planner refuses to mount
+  spans under `--cartridge-min-tokens`.
+- Cartridges are disk-hungry (196 MiB for a 1k-token span in FP16 state mode);
+  a repo-sized set belongs in `no_rings` mode or with `kv4`.
+- No partial spans yet: a `sed` range, a truncated file, or a file whose
+  rendering differs from the cartridge is a miss, not a splice. The format
+  reserves a per-1024-row anchor table for it (each row's token offset is
+  already implicit in the layout), and the device mount already works at any
+  `at`, so slicing is a host-side planner change rather than a format change.
+- One mount is one 196 MiB H2D copy; many small mounts in one prompt are worse
+  than prefilling. The planner charges each mount the copy and prefers longer
+  spans (it never mounts a span it could not also take as plain, of course;
+  `min_tokens` is the knob).
