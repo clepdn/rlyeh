@@ -148,11 +148,13 @@ struct Inkling2Attention::State {
     int sparse_top{};
     std::array<std::size_t, kAttentionVisits> sketch_offsets{};
     std::size_t sketch_stride{};   // records per sequence
-    SparseSubSketch* sketch{};
+    SparsePageSketch* sketch{};
     std::vector<std::array<int, kAttentionVisits>> sketched;
-    int* page_list{};              // [row][KV head][kMaxSplits] selected pages
+    int* page_list{};              // [row][KV head][kSparseMaxTopPages] selected pages
+    float* sparse_partials{};      // [row][head][kSparseMaxTopPages][kSplitStride] paged split partials
 
     ~State() {
+        if (sparse_partials) cudaFree(sparse_partials);
         if (page_list) cudaFree(page_list);
         if (sketch) cudaFree(sketch);
         if (positions) cudaFree(positions);
@@ -175,10 +177,10 @@ struct Inkling2Attention::State {
         const bool compressed = this->compressed[visit];
         const auto ring = static_cast<std::size_t>(sequence) * cache_stride + cache_offsets[visit];
         const auto ring4 = static_cast<std::size_t>(sequence) * kv4_stride + kv4_offsets[visit];
-        SparseSubSketch* out = sketch + static_cast<std::size_t>(sequence) * sketch_stride + sketch_offsets[visit];
+        SparsePageSketch* out = sketch + static_cast<std::size_t>(sequence) * sketch_stride + sketch_offsets[visit];
         sparse_sketch_pages<<<dim3(kKvHeads, complete - done), kDim, 0, stream>>>(
             compressed ? nullptr : keys + ring, compressed ? keys4 + ring4 : nullptr, out, done, complete,
-            kKvHeads * kSparseSubs, slots[visit]);
+            kKvHeads, slots[visit]);
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) {
             error = std::string("Inkling 2 attention page sketch: ") + cudaGetErrorString(status);
@@ -232,9 +234,10 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
     }
     const int sparse_top = sparse.top_pages > 0 ? sparse.top_pages : kSparseTopPages;
     const int sparse_pages = (context + kSparsePageTokens - 1) / kSparsePageTokens;
-    if (sparse.enabled && (sparse_top > kMaxSplits || sparse_top < kSparseSinkPages + kSparseRecentPages)) {
+    if (sparse.enabled && (sparse_top > kSparseMaxTopPages || sparse_top < kSparseSinkPages + kSparseRecentPages)) {
         error = "Inkling 2 attention: sparse top pages must be between " +
-                std::to_string(kSparseSinkPages + kSparseRecentPages) + " and " + std::to_string(kMaxSplits);
+                std::to_string(kSparseSinkPages + kSparseRecentPages) + " and " +
+                std::to_string(kSparseMaxTopPages);
         return false;
     }
     if (sparse.enabled && sparse_pages > kSparseMaxPages) {
@@ -300,7 +303,7 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
         for (int visit = 0; visit < kAttentionVisits; ++visit) {
             if (!is_full(visit)) continue;
             state->sketch_offsets[visit] = records;
-            records += static_cast<std::size_t>(sparse_pages) * kKvHeads * kSparseSubs;
+            records += static_cast<std::size_t>(sparse_pages) * kKvHeads;
         }
         state->sketch_stride = records;
     }
@@ -325,11 +328,15 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
         !ok(cudaMalloc(&state->scratch, scratch * sizeof(float)), "allocate scratch", error) ||
         !ok(cudaMalloc(&state->positions, position_bytes), "allocate positions", error) ||
         (state->sparse &&
-         (!ok(cudaMalloc(&state->sketch, state->sketch_stride * copies * sizeof(SparseSubSketch)),
+         (!ok(cudaMalloc(&state->sketch, state->sketch_stride * copies * sizeof(SparsePageSketch)),
               "allocate page sketches", error) ||
           !ok(cudaMalloc(&state->page_list,
-                         static_cast<std::size_t>(kAttentionDecodeRows) * kKvHeads * kMaxSplits * sizeof(int)),
-              "allocate page lists", error))) ||
+                         static_cast<std::size_t>(kAttentionDecodeRows) * kKvHeads * kSparseMaxTopPages *
+                             sizeof(int)),
+              "allocate page lists", error) ||
+          !ok(cudaMalloc(&state->sparse_partials,
+                         batch_rows * kHeads * kSparseMaxTopPages * kSplitStride * sizeof(float)),
+              "allocate paged split partials", error))) ||
         !ok(cudaMemsetAsync(state->history, 0, history_bytes, state->stream), "clear history", error) ||
         !ok(cudaMemsetAsync(state->positions, 0, position_bytes, state->stream),
             "clear positions", error)) return false;
@@ -491,7 +498,7 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             DecodeRows row_map{};
             row_map.ids[0] = sequence;
             auto* pages = s.page_list;
-            auto* page_partials = s.batch_partials;
+            auto* page_partials = s.sparse_partials;
             // These kernels take sequence 0's ring and sketch bases and apply the
             // per-sequence stride themselves, and they index the position array
             // by sequence (device_position and keys carry both offsets already).
@@ -503,9 +510,9 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             const auto select_shared = static_cast<std::size_t>(sparse_select_shared_words(position)) * sizeof(int);
             sparse_select_pages<<<dim3(kKvHeads, 1), kSparseSelectThreads, select_shared, stream>>>(
                 q_rotated, s.sketch + s.sketch_offsets[visit], row_positions, pages, s.sketch_stride,
-                static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map, kAttentionVisits);
+                static_cast<std::size_t>(kKvHeads), row_map, kAttentionVisits);
             if (!ok(cudaGetLastError(), "select KV pages", error)) return false;
-            decode_attention_splits_pages<<<dim3(kMaxSplits, 1, kKvHeads), kThreads, 0, stream>>>(
+            decode_attention_splits_pages<<<dim3(kSparseMaxTopPages, 1, kKvHeads), kThreads, 0, stream>>>(
                 compressed ? q_rotated : q, bias, ring_keys, ring_values, ring_keys4, ring_values4, page_partials,
                 pages, row_positions, row_map, s.cache_stride, s.kv4_stride, slots, kAttentionVisits);
             if (!ok(cudaGetLastError(), "decode page split attention", error)) return false;
@@ -736,14 +743,14 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
         const auto select_shared = static_cast<std::size_t>(sparse_select_shared_words(widest)) * sizeof(int);
         sparse_select_pages<<<dim3(kKvHeads, rows), kSparseSelectThreads, select_shared, stream>>>(
             q_rotated, s.sketch + s.sketch_offsets[visit], device_positions, s.page_list, s.sketch_stride,
-            static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map, kAttentionVisits);
+            static_cast<std::size_t>(kKvHeads), row_map, kAttentionVisits);
         if (!ok(cudaGetLastError(), "select KV pages", error)) return false;
-        decode_attention_splits_pages<<<dim3(kMaxSplits, rows, kKvHeads), kThreads, 0, stream>>>(
-            compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, s.page_list, device_positions,
-            row_map, s.cache_stride, s.kv4_stride, slots, kAttentionVisits);
+        decode_attention_splits_pages<<<dim3(kSparseMaxTopPages, rows, kKvHeads), kThreads, 0, stream>>>(
+            compressed ? q_rotated : q, bias, keys, values, keys4, values4, s.sparse_partials, s.page_list,
+            device_positions, row_map, s.cache_stride, s.kv4_stride, slots, kAttentionVisits);
         if (!ok(cudaGetLastError(), "decode page split attention", error)) return false;
         decode_attention_merge_pages<<<dim3(kHeads, rows), kThreads, 0, stream>>>(
-            partials, gate, mix, gated, device_positions, row_map, compressed, kAttentionVisits);
+            s.sparse_partials, gate, mix, gated, device_positions, row_map, compressed, kAttentionVisits);
         if (!ok(cudaGetLastError(), "decode merge page attention", error)) return false;
     } else {
         decode_attention_splits_rows<<<dim3(full ? kMaxSplits : kMaxSlidingSplits, rows, kKvHeads), kThreads, 0,
@@ -785,7 +792,7 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
             trace[i].cache_slots = slots;
             trace[i].history = history + sequence * s.history_stride;
             if (page) {
-                trace[i].pages = s.page_list + i * (kKvHeads * kMaxSplits);
+                trace[i].pages = s.page_list + i * (kKvHeads * kSparseMaxTopPages);
                 trace[i].page_count = std::min(s.sparse_top, positions[i] / kSparsePageTokens + 1);
             }
         }

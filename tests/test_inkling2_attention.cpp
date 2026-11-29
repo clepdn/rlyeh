@@ -691,7 +691,8 @@ void require_same_trace(const AttentionTrace& a, const AttentionTrace& b, int to
     REQUIRE(a.page_count == b.page_count);
     REQUIRE((a.pages != nullptr) == (b.pages != nullptr));
     if (a.pages != nullptr && a.page_count > 0) {
-        require_same(a.pages, b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream, at + "pages");
+        require_same(a.pages, b.pages, static_cast<std::size_t>(kAttentionKvHeads) * kSparseMaxTopPages, stream,
+                     at + "pages");
     }
     REQUIRE((a.keys4 != nullptr) == (b.keys4 != nullptr));
     if (written > 0) {
@@ -1095,10 +1096,11 @@ void check_sparse_paging(bool kv4) {
                 require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width), stream.handle, at + "mix");
                 REQUIRE(b.pages != nullptr);
                 REQUIRE(b.page_count == pos / kSparsePageTokens + 1);
-                const auto pages = download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream.handle);
+                const auto pages =
+            download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * kSparseMaxTopPages, stream.handle);
                 for (int h = 0; h < kAttentionKvHeads; ++h) {
                     for (int i = 0; i < b.page_count; ++i) {
-                        REQUIRE(pages[static_cast<std::size_t>(h * 128 + i)] == i);
+                        REQUIRE(pages[static_cast<std::size_t>(h * kSparseMaxTopPages + i)] == i);
                     }
                 }
             } else {
@@ -1163,7 +1165,8 @@ void check_sparse_paging(bool kv4) {
         require_same(a.v, b.v, static_cast<std::size_t>(kv_width), stream.handle, "sparse decode v");
         require_same(a.bias, b.bias, static_cast<std::size_t>(heads * table_width), stream.handle, "sparse decode bias");
         require_same(a.q, b.q, static_cast<std::size_t>(q_width), stream.handle, "sparse decode q");
-        const auto pages = download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream.handle);
+        const auto pages =
+            download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * kSparseMaxTopPages, stream.handle);
         const auto q = download(a.q, q_width, stream.handle);
         const auto bias = download(a.bias, heads * table_width, stream.handle);
         const auto got = download(b.value_mix, q_width, stream.handle);
@@ -1177,7 +1180,7 @@ void check_sparse_paging(bool kv4) {
         for (int h = 0; h < kAttentionKvHeads; ++h) {
             std::vector<int> selection;
             for (int i = 0; i < b.page_count; ++i) {
-                const int page = pages[static_cast<std::size_t>(h * 128 + i)];
+                const int page = pages[static_cast<std::size_t>(h * kSparseMaxTopPages + i)];
                 REQUIRE(page >= 0 && page <= own);
                 if (!selection.empty()) REQUIRE(page > selection.back());  // ascending, no duplicates
                 selection.push_back(page);

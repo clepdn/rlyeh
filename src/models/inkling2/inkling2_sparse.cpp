@@ -16,62 +16,68 @@ namespace {
 // square root of the head width, and this oracle has to use the same constant.
 constexpr float kLogitScale = 0.08838834764831845F;
 
-// The two-bit field for one coordinate of an encoded sub-block.
-inline unsigned digit_at(const SparseSubSketch& sketch, int coordinate) noexcept {
-    return (sketch.code[coordinate >> 4] >> (2 * (coordinate & 15))) & 0x3U;
-}
-
-// (2 * digit - 3) is the level multiplier in {-3, -1, +1, +3}.
-inline float level_of(unsigned digit) noexcept {
-    return 2.0F * static_cast<float>(digit) - 3.0F;
+// The stored bounds of one coordinate, as levels times the grid stride.
+inline void bounds_at(const SparsePageSketch& sketch, int coordinate, float& low, float& high) noexcept {
+    low = static_cast<float>(sketch.k_min[coordinate]) * sketch.scale;
+    high = static_cast<float>(sketch.k_max[coordinate]) * sketch.scale;
 }
 
 }  // namespace
 
-void sparse_sketch_encode(const float* mean, SparseSubSketch& sketch) noexcept {
-    // The transform spreads the sub-block's mean key over all 128 coordinates,
-    // which is what lets one scale serve the whole vector.
-    float rotated[kAttentionHeadSize];
-    std::copy_n(mean, kAttentionHeadSize, rotated);
-    kv4_rotate(rotated);
-
-    float largest = 0.0F;
-    for (const float value : rotated) largest = std::max(largest, std::fabs(value));
-    sketch.scale = largest / static_cast<float>(kSparseLevels);
-
-    std::uint32_t words[kSparseCodes] = {};
-    if (sketch.scale > 0.0F) {
-        for (int d = 0; d < kAttentionHeadSize; ++d) {
-            const float t = rotated[d] / sketch.scale;
-            // Nearest odd level: 0 and the dead zone around it fall to +1.
-            const int magnitude = std::fabs(t) <= 2.0F ? 1 : 3;
-            const int multiplier = t < 0.0F ? -magnitude : magnitude;
-            const auto digit = static_cast<std::uint32_t>((multiplier + 3) / 2);
-            words[d >> 4] |= digit << (2 * (d & 15));
-        }
-    } else {
-        // An all-zero vector keeps digit 1 (multiplier -1) everywhere; with
-        // scale 0 that decodes to exactly zero.
-        for (std::uint32_t& word : words) {
-            for (int i = 0; i < 16; ++i) word |= 1U << (2 * i);
-        }
-    }
-    std::copy_n(words, kSparseCodes, sketch.code);
-}
-
-float sparse_sketch_value(const SparseSubSketch& sketch, int coordinate) noexcept {
-    return level_of(digit_at(sketch, coordinate)) * sketch.scale;
-}
-
-float sparse_sketch_score(const float* rotated_query, const SparseSubSketch& sketch) noexcept {
-    // Same accumulation as the selection kernel: a fused multiply-add per
-    // coordinate in ascending order, then one multiply by the group scale, so
-    // the oracle and the device rank pages by the same numbers.
-    float dot = 0.0F;
+void sparse_page_sketch(const float* rows, int count, SparsePageSketch& sketch) noexcept {
+    float low[kAttentionHeadSize];
+    float high[kAttentionHeadSize];
     for (int d = 0; d < kAttentionHeadSize; ++d) {
-        dot = std::fma(rotated_query[d], level_of(digit_at(sketch, d)), dot);
+        low[d] = rows[d];
+        high[d] = rows[d];
     }
-    return dot * sketch.scale;
+    for (int row = 1; row < count; ++row) {
+        const float* values = rows + static_cast<std::size_t>(row) * kAttentionHeadSize;
+        for (int d = 0; d < kAttentionHeadSize; ++d) {
+            low[d] = std::min(low[d], values[d]);
+            high[d] = std::max(high[d], values[d]);
+        }
+    }
+    float magnitude = 0.0F;
+    for (int d = 0; d < kAttentionHeadSize; ++d) {
+        magnitude = std::max(magnitude, std::max(std::fabs(low[d]), std::fabs(high[d])));
+    }
+    sketch.scale = magnitude / static_cast<float>(kSparseBoundLevels);
+    if (sketch.scale == 0.0F) {
+        for (int d = 0; d < kAttentionHeadSize; ++d) {
+            sketch.k_min[d] = 0;
+            sketch.k_max[d] = 0;
+        }
+        return;
+    }
+    // Round the stored interval outward, so a page's stored bounds always
+    // contain the keys it holds and the score stays an upper bound.
+    const auto clamp_level = [](double level) {
+        return static_cast<std::int8_t>(std::max(-double{kSparseBoundLevels},
+                                                 std::min(double{kSparseBoundLevels}, level)));
+    };
+    for (int d = 0; d < kAttentionHeadSize; ++d) {
+        sketch.k_min[d] = clamp_level(std::floor(static_cast<double>(low[d]) / sketch.scale));
+        sketch.k_max[d] = clamp_level(std::ceil(static_cast<double>(high[d]) / sketch.scale));
+    }
+}
+
+void sparse_page_bounds(const SparsePageSketch& sketch, int coordinate, float& low, float& high) noexcept {
+    bounds_at(sketch, coordinate, low, high);
+}
+
+float sparse_page_score(const float* rotated_query, const SparsePageSketch& sketch) noexcept {
+    // The per-coordinate maximum bounds every key in the page from above: a key's
+    // coordinate lies inside its stored interval, so q_d * k_d is at most the
+    // larger of the two endpoints.
+    float total = 0.0F;
+    for (int d = 0; d < kAttentionHeadSize; ++d) {
+        const float q = rotated_query[d];
+        const float low = static_cast<float>(sketch.k_min[d]);
+        const float high = static_cast<float>(sketch.k_max[d]);
+        total += std::max(q * low, q * high);
+    }
+    return total * sketch.scale;
 }
 
 bool sparse_forced_page(int page, int position) noexcept {
@@ -92,21 +98,20 @@ SparseSelection sparse_select(int position, std::span<const float> scores) {
         throw std::invalid_argument("sparse_select: scores do not cover the complete pages");
     }
     const int count = sparse_selected_count(position);
+    if (count > kSparseMaxTopPages) throw std::invalid_argument("sparse_select: too many pages");
 
     SparseSelection selection;
     // Always-on pages first, then the best of what is left. Sorting by score and
     // page index is the rule the device's radix select reduces to.
     std::vector<int> ranked;
     ranked.reserve(static_cast<std::size_t>(own));
-    for (int page = 0; page < own; ++page) {
-        ranked.push_back(page);
-    }
+    for (int page = 0; page < own; ++page) ranked.push_back(page);
     std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
         return scores[static_cast<std::size_t>(a)] > scores[static_cast<std::size_t>(b)];
     });
-
-    for (int page = 0; page < own + 1; ++page) {
+    for (int page = 0; page <= own; ++page) {
         if (!sparse_forced_page(page, position)) continue;
+        if (selection.pages == kSparseMaxTopPages) break;
         selection.list[selection.pages++] = page;
     }
     for (const int page : ranked) {
@@ -181,8 +186,8 @@ std::uint64_t sparse_sketch_bytes(int context) noexcept {
     if (pages > static_cast<std::uint64_t>(kSparseMaxPages)) return 0U;
     // Every sixth visit is a full-attention one: eight of the 48 keep sketches.
     constexpr std::uint64_t full_visits = 8U;
-    return pages * static_cast<std::uint64_t>(kSparseSubs) * static_cast<std::uint64_t>(kAttentionKvHeads) *
-           full_visits * static_cast<std::uint64_t>(sizeof(SparseSubSketch));
+    return pages * static_cast<std::uint64_t>(kAttentionKvHeads) * full_visits *
+           static_cast<std::uint64_t>(sizeof(SparsePageSketch));
 }
 
 }  // namespace strata::inkling2

@@ -68,7 +68,8 @@ struct RuntimeOptions {
     // bit-identical when it is off.
     bool sparse{false};
     // Selected pages per decode row and KV head, always-on pages included.
-    // 0 selects the runtime's default (kSparseTopPages, 125); the limit is 128.
+    // 0 selects the runtime's default (kSparseTopPages, 125); the limit is
+    // kSparseMaxTopPages (256), which trades decode time for context coverage.
     std::uint32_t sparse_top_pages{0};
 };
 

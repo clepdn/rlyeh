@@ -54,43 +54,42 @@ The last page of a context that is not a multiple of 64 is simply never
 
 ## Sketch
 
-Each complete page of each full visit keeps one sketch per KV head. The sketch
-is the page's keys summarized in blocks of `kSparseSubTokens = 16` tokens
-(4 sub-blocks per page):
+Each complete page of each full visit keeps one record per KV head: the page's
+**per-coordinate key bounds**, quantized to int8 in the rotated domain.
 
 ```
-struct SparseSubSketch {           // 36 bytes, natural alignment
-    std::uint32_t code[8];         // 128 coordinates, 2 bits each
-    float scale;                   // binary32 group scale
+struct SparsePageSketch {          // 260 bytes, natural alignment
+    std::int8_t k_min[128];        // smallest key coordinate in the page
+    std::int8_t k_max[128];        // largest key coordinate in the page
+    float scale;                   // int8 level -> key coordinate
 };
 ```
 
-* The sub-block *mean* key `m = (1/16) * sum of its 16 key rows` (FP32, in the
-  KV ring's own domain) is rotated by the same normalized Walsh-Hadamard
-  transform the four-bit cache uses (`kv4_rotate` on the host,
-  `kv4_wht` on the device). The transform is orthonormal and symmetric, so
-  `dot(rotate(q), rotate(k)) == dot(q, k)`.
-* `scale = max|rotated| / 3`, so the four symmetric levels are
-  `{-3, -1, +1, +3} * scale` and the largest coordinate maps exactly.
-* Coordinate `d` lives in `code[d >> 4]` at bits `2 * (d & 15)`; the two-bit
-  field holds `c = (m + 3) / 2` for the chosen level multiplier
-  `m in {-3, -1, +1, +3}`, i.e. `level = (2*c - 3) * scale`. Encoding picks the
-  nearest level of `rotated[d] / scale`; a zero vector stores scale 0, which
-  decodes to all-zero levels.
-* A page's score for one query head is
-  `max over the 4 sub-blocks of dot(q_rotated, decoded sub-block)`; the page's
-  score for a KV head is the max over that head's three Q heads
-  (`kGroup = 3`), so a page that any of the three finds relevant is kept.
+* The rows are rotated with the same normalized Walsh-Hadamard transform the
+  four-bit cache uses (`kv4_rotate` on the host, `kv4_wht` on the device), which
+  is orthonormal and symmetric, so `dot(rotate(q), rotate(k)) == dot(q, k)` and a
+  bound taken in the rotated domain bounds the score in the original one. A
+  compressed visit stores its rows rotated already, so its bounds need no extra
+  transform.
+* `scale = max(|k_min|, |k_max|) / 127` over both bound vectors, so one scale
+  serves the page's 128 coordinates. The stored levels round **outward** (the
+  minimum down, the maximum up), so the stored interval always contains the keys
+  the page holds.
+* A page's bound for one query head is
+  `scale * sum_d max(q_d * k_min_d, q_d * k_max_d)`, which is an upper bound on
+  `dot(q, k)` for *every* key in the page; the page's score for a KV head is the
+  best of that head's three Q heads, and the selection ranks pages by it.
 
-A zero-mean sub-block scores 0, so the sketch never invents a large score.
-`scale` is FP32 and codes are exact, so host (`inkling2_sparse.cpp`) and
-device produce the same 36 bytes for the same input, which is what makes the
-host oracle a usable reference.
+The bound is what makes this a page ranker rather than a page average: one key
+that lines up with the query sets `k_max` on the coordinates where it points, so
+a page that holds it ranks well even though its other 63 keys are unrelated. A
+mean-key sketch cannot see that key -- that is why it was replaced
+(see [Quality](#quality)).
 
 The sketch is built when a page becomes complete, never incrementally: a page
-costs 16 x 128 reads per sub-block and head, 32 KiB of ring traffic per visit
-per page, i.e. 1/16 of the KV the page itself wrote. At decode that is one
-launch of `sparse_sketch_pages` on the token that fills the page's last slot.
+costs one pass over its 64 rows per head, 32 KiB of ring traffic per visit per
+page, i.e. 1/8 of the KV the page itself wrote. At decode that is one launch of
+`sparse_sketch_pages` on the token that fills the page's last slot.
 
 ## Selection (per decode row, per full visit, per KV head)
 
@@ -148,24 +147,28 @@ one the score needs.
 ## Memory and cost
 
 Sketch bytes per sequence and full visit =
-`ceil(context / 64) * 8 * 4 * 36` bytes: 2.36 MiB at 128k, 4.72 MiB at 256k,
-so 18.9 / 37.8 MiB for the eight visits. Paging is refused (with an error, not
-silently ignored) above `kSparseMaxPages = 4096` pages, i.e. above a 262144-token
-context, because the selection kernel keeps its per-row score and rank arrays
-in shared memory.
+`ceil(context / 64) * 8 heads * 260` bytes: 4.3 MiB at 128k, 8.7 MiB at 256k, so
+34 / 69 MiB for the eight visits. The selected-page partials of a batched decode
+add `rows * 24 heads * kSparseMaxTopPages * 130 * 4` bytes (3.2 MiB per row at the
+256-page limit), allocated only when paging is on. Paging is refused (with an
+error, not silently ignored) above `kSparseMaxPages = 4096` pages, i.e. above a
+262144-token context, because the selection kernel keeps its per-row score and
+rank arrays in shared memory.
 
 At 128k a decode token now reads 128 pages x 64 keys x 8 heads x 128 x 4 bytes
 x 8 visits = 134 MiB of KV instead of 4.29 GiB (16x less; the ratio is
-`64 * kSparseTopPages / context`). The page scan adds 8 visits x 2048 pages x 8
-KV heads x 4 sub-blocks x 3 Q heads x 128 MAC = 0.40 GFLOP per token, ~1% of
-the MoE phase's work, plus 18.9 MiB of sketch reads.
+`64 * kSparseTopPages / context`). The page scan is 8 visits x 2048 pages x 8 KV
+heads x 3 Q heads x 128 coordinates x 2 MAC = 0.10 GFLOP per token (half the
+mean-key sketch's scan), about a quarter of one percent of the MoE phase's work,
+plus 34 MiB of sketch reads. Raising `STRATA_INKLING2_SPARSE_TOPK` to 256
+doubles the attention work of the paged visits and halves the pruning.
 
 ## Options
 
 | Variable | Default | Effect |
 | --- | ---: | --- |
 | `STRATA_INKLING2_SPARSE` | `0` | `1` pages the eight full visits at decode. |
-| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per row and KV head, including the always-on ones; `0` selects the default, and the range is 3 to 128. |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per row and KV head, including the always-on ones; `0` selects the default, and the range is 3 to 256. |
 
 The page size is not a knob: a page is one 64-key attention tile, so it divides
 every admitted prefill chunk and a selected page is exactly one split.
@@ -239,38 +242,32 @@ The decisive cheap experiment is already scripted: `scripts/gate3k.sh` runs the
 dense attention exactly. A pass there points at selection quality, a failure at
 plumbing.
 
-### Why the ranking is the suspect
+### Why the mean-key sketch was replaced by bounds
 
-The sketch summarizes a page by the two-bit quantization of each 16-token
-sub-block's **mean** key, and a page's score is the best of those four means.
-A decode query's real score is a **max over keys**: one key in the page that
-happens to line up with the query makes the page relevant, and 63 unrelated keys
+The first implementation summarized a page by the two-bit quantization of each
+16-token sub-block's **mean** key and scored it with the best of those four
+means. A decode query's real score is a **max over keys**: one key in the page
+that lines up with the query makes the page relevant, and 63 unrelated keys
 drown it in the mean. Random i.i.d. keys hide this (their exact top-125 and the
 sketch's top-125 overlap by 0.71 in an offline probe, because neither ranking is
 structured); real keys are not i.i.d., and a retrieval head's page then ranks low
-and gets pruned. That is consistent with everything measured: the synthetic
-gates pass, the per-page arithmetic matches the oracle exactly, and only the
-*real* weights drift.
+and gets pruned. The same probe rules out the other candidate explanation, a
+global scale set by an outlier key channel: adding a 20x outlier coordinate to
+every key leaves the overlap at 0.71.
 
-The same offline probe rules out the other plausible explanation, a global scale
-being set by an outlier key channel: adding a 20x outlier coordinate to every
-key leaves the top-125 overlap at 0.71, so per-group scales would not fix this.
+`SparsePageSketch` is the answer: per-coordinate `k_min`/`k_max` int8 bounds and
+`score = sum_d max(q_d * k_min_d, q_d * k_max_d)`, a true upper bound on the best
+key in the page. It ranks a page by the key that matches, not by the page's
+average, costs 128 MACs per page (half the mean sketch's scan) and 260 B per page
+per head. The page/split/merge machinery is unchanged; only the sketch format,
+its kernel and the merge's split stride (now up to 256 splits, strided over a
+128-thread block) moved.
 
-What should replace it, in order of preference:
-
-1. **Per-coordinate bounds (Quest).** Store each page's `k_min`/`k_max` per
-   coordinate as int8 and score a page with `sum_d max(q_d * k_max_d, q_d *
-   k_min_d)`, which is a true upper bound on the page's best q.k. It is 256 B per
-   page per head (32 MiB at 128k for all eight visits) and 128 MACs per page,
-   i.e. *cheaper* than the current 4 x 3 x 128 two-bit scan, and it ranks a
-   page by its best key instead of its mean.
-2. **Eight sub-blocks of 8 tokens** instead of four of 16, which halves the mean
-   blur for 2x the sketch bytes and scan work.
-3. Both, if the bytes are affordable.
-
-The page/split/merge machinery does not change: only
-`sparse_sketch_encode`/`sparse_sketch_score` and the sketch kernel's inner loop
-depend on the format, so the swap is contained.
+What this branch does **not** yet have is a measurement of the new ranking on the
+real model: the desktop had to be handed back before the 3k identity gate and the
+10k/32k gates could run against it (scripts/gate3k.sh and scripts/gates.sh are
+ready). Until they do, treat the bounds format as unmeasured on real weights and
+the mean-key numbers above as the only real-model evidence.
 
 The needle harness is the second quality probe, and it is also inconclusive as
 it stands: at 32,768 tokens both arms quote the needle sentence in their

@@ -77,9 +77,9 @@ struct AttentionTrace {
     // This visit's FP32 short-conv history after the call, [2*1024 + 2304, 3].
     const float* history{};
     // Sparse paging: the pages this call attended, ascending, as device
-    // int[kAttentionDecodeRows-strided kMaxSplits rows]; null when the visit ran
-    // dense. page_count is how many of them are set, and the pages are
-    // kSparsePageTokens (64) tokens each.
+    // int[kAttentionDecodeRows x kKvHeads x kSparseMaxTopPages]; null when the
+    // visit ran dense. page_count is how many of each KV head's entries are set,
+    // and the pages are kSparsePageTokens (64) tokens each.
     const int* pages{};
     int page_count{};
 };
@@ -98,8 +98,8 @@ enum class AttentionDecodePath { Optimized, Reference };
 struct AttentionSparseConfig {
     bool enabled{false};
     // Selected pages per decode row and KV head, the always-on sink and recent
-    // pages included. 0 selects kSparseTopPages (125); the limit is the split
-    // capacity of 128.
+    // pages included. 0 selects kSparseTopPages (125); the limit is
+    // kSparseMaxTopPages (256), the most one page merge carries.
     int top_pages{};
 };
 

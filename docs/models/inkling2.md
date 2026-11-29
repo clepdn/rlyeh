@@ -144,7 +144,7 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 | `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
 | `STRATA_INKLING2_SPARSE` | `0` | `1` makes a decode token attend only the most relevant 64-token pages of the eight full-attention visits instead of the whole context. Prefill, the sliding visits and the exact path are unchanged. See [sparse paging](inkling2-sparse.md). |
-| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per decode row and KV head, the sink page and the two-page recent window included (3 to 128). |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per decode row and KV head, the sink page and the two-page recent window included (3 to 256). |
 
 ### Sparse paging of the full-attention KV (opt-in)
 
