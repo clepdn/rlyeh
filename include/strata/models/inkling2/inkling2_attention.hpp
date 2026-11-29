@@ -13,6 +13,9 @@ inline constexpr int kAttentionKvHeads = 8;
 inline constexpr int kAttentionHeadSize = 128;
 inline constexpr int kAttentionRelative = 16;
 inline constexpr int kAttentionExtent = 1024;
+// Largest sequence capacity initialize accepts. KV memory is 4 KiB per token
+// per visit per sequence, so this is a validation bound, not a target.
+inline constexpr int kAttentionMaxSequences = 64;
 
 // Device pointers to native GGUF payloads of ONE physical block. Norm weights
 // are shared (same pointer) across Q/K/V on SWA layers. Dynamic taps are null
@@ -69,10 +72,13 @@ struct AttentionTrace {
 // produce bit-identical outputs, traces, KV and history.
 enum class AttentionDecodePath { Optimized, Reference };
 
-// Mini, one sequence, one device/stream. Owns FP16 KV and FP32 short-conv
-// history per logical visit, plus a workspace shared by the 48 visits. It does
-// not own the caller's stream; keep it alive through destruction. Not thread
-// safe. Select the device before initialize, forward, reset and destruction.
+// Mini, one device/stream, holding a fixed number of independent sequences.
+// Owns FP16 KV and FP32 short-conv history per (sequence, logical visit), plus
+// a workspace shared by the 48 visits and every sequence. It does not own the
+// caller's stream; keep it alive through destruction. Not thread safe, but
+// calls are serialized on the stream, so one object can advance several
+// sequences interleaved. Select the device before initialize, forward, reset
+// and destruction.
 class Inkling2Attention {
 public:
     explicit Inkling2Attention(AttentionDecodePath decode = AttentionDecodePath::Optimized) : decode_(decode) {}
@@ -82,21 +88,37 @@ public:
 
     [[nodiscard]] static bool cuda_available() noexcept;
     // Context capacity in tokens; max_chunk bounds prefill scratch footprint.
-    // stream is a cudaStream_t, or nullptr for the default stream.
+    // stream is a cudaStream_t, or nullptr for the default stream. This
+    // overload holds one sequence.
     [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error);
+    // As above, with room for `sequences` independent sequences (1 to
+    // kAttentionMaxSequences). Each sequence owns its KV rings, short-conv
+    // histories and position counters, so KV memory and the cost of reset()
+    // scale with this number. Sequence 0 stores exactly what the one-sequence
+    // overload stores.
+    [[nodiscard]] bool initialize(int context, int max_chunk, int sequences, void* stream, std::string& error);
+    // Reset the positions and short-conv histories of every sequence.
     [[nodiscard]] bool reset(std::string& error);
+    // Reset one sequence, leaving every other sequence's state untouched.
+    [[nodiscard]] bool reset(int sequence, std::string& error);
 
     // Inputs are post-residual-mix and post-loop-control, but before norms.
     // Each is a device FP32 [tokens, 2304]; identical inputs may alias each
     // other. output (attn_out, before residual addition) is device FP32
     // [tokens, 2304] and must not alias the inputs or weights. Positions for
-    // each visit must start at 0 after initialize/reset and be contiguous;
-    // visit = 0..47 in execution order, NOT physical block index.
+    // each (sequence, visit) must start at 0 after initialize/reset and be
+    // contiguous; visit = 0..47 in execution order, NOT physical block index.
+    // sequence selects whose KV, history and position counter advance. Calls
+    // for other sequences may interleave freely and sit at unrelated
+    // positions; nothing carries over between them except the shared scratch,
+    // which each call overwrites. trace views are valid for one call of one
+    // sequence and point into that sequence's own KV ring and history.
     // Async: keep buffers alive and synchronize the stream to check completion.
     // If a launch fails after enqueueing work, reset before reusing the state.
     [[nodiscard]] bool forward(int visit, int position, int tokens,
                                const AttentionWeights& weights, AttentionInputs inputs,
-                               float* output, std::string& error, AttentionTrace* trace = nullptr);
+                               float* output, std::string& error, AttentionTrace* trace = nullptr,
+                               int sequence = 0);
 
 private:
     struct State;

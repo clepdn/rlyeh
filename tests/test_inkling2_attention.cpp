@@ -589,6 +589,174 @@ void check_decode_bit_exact(int context, int max_chunk, int prefill, const std::
     }
 }
 
+
+// One step of the sequence-axis test: sequence `sequence` appends `chunk`
+// tokens at a time up to `target` at visit `visit`.
+struct SequenceStep {
+    int sequence{};
+    int visit{};
+    int weights{};
+    int target{};
+    int chunk{};
+    int position{};
+};
+
+// Deterministic inputs for one step. The values depend on the sequence, the
+// visit and the absolute position, so a cross-sequence alias cannot go
+// unnoticed, and they are reproduced exactly for the single-sequence object.
+std::vector<float> sequence_rows(int sequence, int visit, int position, int tokens) {
+    std::vector<float> x(static_cast<std::size_t>(3 * emb) * tokens);
+    const float own = 0.37F * static_cast<float>(sequence);
+    const float turn = 0.13F * static_cast<float>(visit);
+    for (int part = 0; part < 3; ++part) {
+        for (int j = 0; j < tokens; ++j) {
+            const float t = static_cast<float>(position + j) + 0.7F * static_cast<float>(part);
+            for (int c = 0; c < emb; ++c) {
+                const float d = static_cast<float>(c);
+                x[static_cast<std::size_t>((part * tokens + j) * emb + c)] =
+                    std::sin(0.019F * t + 0.071F * d + own) + 0.3F * std::cos(0.043F * t + 0.011F * d + turn);
+            }
+        }
+    }
+    return x;
+}
+
+void require_same_trace(const AttentionTrace& a, const AttentionTrace& b, int tokens, int written,
+                        cudaStream_t stream, const std::string& at) {
+    const auto n = static_cast<std::size_t>(tokens);
+    require_same(a.q, b.q, static_cast<std::size_t>(q_width) * n, stream, at + "q");
+    require_same(a.k, b.k, static_cast<std::size_t>(kv_width) * n, stream, at + "k");
+    require_same(a.v, b.v, static_cast<std::size_t>(kv_width) * n, stream, at + "v");
+    require_same(a.rel, b.rel, static_cast<std::size_t>(heads * rel) * n, stream, at + "rel");
+    require_same(a.bias, b.bias, static_cast<std::size_t>(heads * table_width) * n, stream, at + "bias");
+    require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width) * n, stream, at + "mix");
+    require_same(a.history, b.history, static_cast<std::size_t>(3 * (2 * kv_width + emb)), stream, at + "history");
+    REQUIRE(a.cache_slots == b.cache_slots);
+    if (written > 0) {
+        const auto slots = static_cast<std::size_t>(std::min(written, a.cache_slots)) * kv_width;
+        require_same(a.keys, b.keys, slots, stream, at + "keys");
+        require_same(a.values, b.values, slots, stream, at + "values");
+    }
+}
+
+// Runs one step through the shared multi-sequence object and through the
+// sequence's own one-sequence object, then requires bit-identical outputs,
+// traces, KV and history.
+void require_sequence_step(Inkling2Attention& shared, Inkling2Attention& alone, const AttentionWeights& w,
+                           const SequenceStep& step, int tokens, bool full, bool deep,
+                           DeviceBytes& input, DeviceBytes& out_shared, DeviceBytes& out_alone,
+                           cudaStream_t stream) {
+    const auto rows = sequence_rows(step.sequence, step.visit, step.position, tokens);
+    gpu(cudaMemcpyAsync(input.floats(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    const auto rows_offset = static_cast<std::size_t>(emb) * static_cast<std::size_t>(tokens);
+    const float* xq = input.floats();
+    const float* xk = full ? xq + rows_offset : xq;
+    const float* xv = full ? xk + rows_offset : xq;
+    const auto at = "sequence " + std::to_string(step.sequence) + " visit " + std::to_string(step.visit) +
+                    " position " + std::to_string(step.position) + ": ";
+    AttentionTrace a, b;
+    std::string error;
+    require_ok(shared.forward(step.visit, step.position, tokens, w, {xq, xk, xv}, out_shared.floats(), error, &a,
+                              step.sequence), error);
+    require_ok(alone.forward(step.visit, step.position, tokens, w, {xq, xk, xv}, out_alone.floats(), error, &b), error);
+    require_same_trace(a, b, tokens, deep ? step.position + tokens : 0, stream, at);
+    require_same(static_cast<const float*>(out_shared.floats()), static_cast<const float*>(out_alone.floats()),
+                 static_cast<std::size_t>(emb * tokens), stream, at + "output");
+}
+
+// Two (here three) independent sequences share one object: each keeps its own
+// per-visit position, KV ring and short-conv history, and calls for different
+// sequences (and different visits) interleave in any order. Every step must be
+// bit-identical to the same sequence driven alone through its own object,
+// which is also the batch=1 bit-identity claim for the sequence axis.
+void check_sequence_axis() {
+    constexpr int count = 3;
+    constexpr int context = 1216;
+    constexpr int max_chunk = 64;
+    // Sequence 0 crosses the sliding ring of visit 0 (slots = 1024+64-1 = 1087).
+    const std::array<int, count> target{1150, 320, 1010};
+    const std::array<int, count> chunk{5, 1, 3};
+    const std::vector<int> visits{0, 4, 5, 23};  // sliding, sliding, full, full
+    const Stream stream;
+    RandomWeights random(0x5eed5eedULL, false);
+    std::vector<AttentionWeights> weights;
+    for (const int visit : visits) weights.push_back(random.block((visit + 1) % 6 == 0));
+    std::string error;
+
+    Inkling2Attention shared;
+    require_ok(shared.initialize(context, max_chunk, count, stream.handle, error), error);
+    std::array<std::unique_ptr<Inkling2Attention>, count> alone;
+    for (auto& one : alone) {
+        one = std::make_unique<Inkling2Attention>();
+        require_ok(one->initialize(context, max_chunk, stream.handle, error), error);
+    }
+    DeviceBytes input(3U * emb * static_cast<std::size_t>(max_chunk) * sizeof(float));
+    DeviceBytes out_shared(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    std::array<std::unique_ptr<DeviceBytes>, count> out_alone;
+    for (auto& out : out_alone) {
+        out = std::make_unique<DeviceBytes>(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    }
+
+    std::vector<SequenceStep> steps;
+    for (int s = 0; s < count; ++s) {
+        for (std::size_t v = 0; v < visits.size(); ++v) {
+            steps.push_back({s, visits[v], static_cast<int>(v), target[static_cast<std::size_t>(s)],
+                             chunk[static_cast<std::size_t>(s)], 0});
+        }
+    }
+    // Round-robin with a rotating start: every sequence and every visit sits at
+    // an unrelated position when the others advance.
+    bool progressed = true;
+    for (int round = 0; progressed; ++round) {
+        progressed = false;
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            auto& step = steps[(i + static_cast<std::size_t>(round)) % steps.size()];
+            if (step.position >= step.target) continue;
+            const int n = std::min(step.chunk, step.target - step.position);
+            const bool full = (step.visit + 1) % 6 == 0;
+            const bool deep = step.position + n >= step.target;
+            require_sequence_step(shared, *alone[static_cast<std::size_t>(step.sequence)],
+                                  weights[static_cast<std::size_t>(step.weights)], step, n, full, deep, input,
+                                  out_shared, *out_alone[static_cast<std::size_t>(step.sequence)], stream.handle);
+            step.position += n;
+            progressed = true;
+        }
+    }
+
+    // Per-sequence reset clears one sequence only: the reset sequence must
+    // behave like a fresh object, and its neighbours must not notice.
+    require_ok(shared.reset(1, error), error);
+    Inkling2Attention fresh;
+    require_ok(fresh.initialize(context, max_chunk, stream.handle, error), error);
+    for (std::size_t v = 0; v < 2; ++v) {
+        SequenceStep restarted{1, visits[v], static_cast<int>(v), chunk[1], chunk[1], 0};
+        require_sequence_step(shared, fresh, weights[v], restarted, chunk[1], (visits[v] + 1) % 6 == 0, true, input,
+                              out_shared, *out_alone[1], stream.handle);
+    }
+    for (const int s : {0, 2}) {
+        const auto index = static_cast<std::size_t>(s);
+        // visits[0] ended at target[s]; continue there and require the
+        // neighbour sequence's state to be intact.
+        SequenceStep resumed{s, visits[0], 0, target[index] + chunk[index], chunk[index], target[index]};
+        require_sequence_step(shared, *alone[index], weights[0], resumed, chunk[index], false, true, input, out_shared,
+                              *out_alone[index], stream.handle);
+    }
+
+    // The sequence index is validated like the position.
+    const auto w0 = weights[0];
+    const float* x = input.floats();
+    REQUIRE(!shared.forward(visits[0], target[2] + chunk[2], 1, w0, {x, x, x}, out_shared.floats(), error, nullptr,
+                            count));
+    REQUIRE(!shared.forward(visits[0], target[2] + chunk[2], 1, w0, {x, x, x}, out_shared.floats(), error, nullptr,
+                            -1));
+    // A sequence cannot skip ahead of its own counter.
+    REQUIRE(!shared.forward(visits[0], target[2] + chunk[2] + 1, 1, w0, {x, x, x}, out_shared.floats(), error,
+                            nullptr, 2));
+    Inkling2Attention rejected;
+    REQUIRE(!rejected.initialize(context, max_chunk, 0, stream.handle, error));
+    REQUIRE(!rejected.initialize(context, max_chunk, kAttentionMaxSequences + 1, stream.handle, error));
+    require_ok(shared.reset(error), error);
+}
 }  // namespace
 #endif
 
@@ -632,6 +800,15 @@ TEST_CASE("Inkling 2 CUDA attention: one-token decode is bit-identical to the re
     check_decode_bit_exact(8400, 512, 0, {23, 6}, {{0, 3}, {8185, 8200}});
     // Native Q8_0 tensors need only 2-byte alignment; exercise that path too.
     check_decode_bit_exact(1100, 64, 3, {4, 5}, {{3, 40}, {1020, 1030}, {1080, 1100}}, true);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: sequences interleaved in one object are bit-identical to separate objects") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_sequence_axis();
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif

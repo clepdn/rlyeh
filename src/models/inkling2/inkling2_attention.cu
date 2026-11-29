@@ -14,6 +14,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <vector>
 
 namespace strata::inkling2 {
 namespace {
@@ -82,16 +83,22 @@ bool validate_weights(const AttentionWeights& w, bool full) {
 struct Inkling2Attention::State {
     int context{};
     int max_chunk{};
+    int sequences{};
     cudaStream_t stream{};
     bool usable = false;
-    std::array<int, kAttentionVisits> next{};
+    // [sequence][visit]: the position that sequence appends at next.
+    std::vector<std::array<int, kAttentionVisits>> next;
     std::array<int, kAttentionVisits> slots{};
+    // Where each visit's KV ring starts inside one sequence's block, and how
+    // many elements/bytes one sequence occupies.
     std::array<std::size_t, kAttentionVisits> cache_offsets{};
+    std::size_t cache_stride{};
+    std::size_t history_stride{};
     __half* keys{};
     __half* values{};
     float* history{};
     float* scratch{};
-    int* positions{}; // device copy of next[], read by the decode kernels
+    int* positions{}; // [sequence][visit] device copy of next[], for the decode kernels
 
     ~State() {
         if (positions) cudaFree(positions);
@@ -119,8 +126,13 @@ bool Inkling2Attention::cuda_available() noexcept {
 }
 
 bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std::string& error) {
-    if (state_ || context < 1 || context > (1 << 29) || max_chunk < 1 || max_chunk > context || max_chunk > 65535) {
-        error = "Inkling 2 attention: invalid context/chunk capacity or already initialized";
+    return initialize(context, max_chunk, 1, stream, error);
+}
+
+bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, void* stream, std::string& error) {
+    if (state_ || context < 1 || context > (1 << 29) || max_chunk < 1 || max_chunk > context ||
+        max_chunk > 65535 || sequences < 1 || sequences > kAttentionMaxSequences) {
+        error = "Inkling 2 attention: invalid context/chunk/sequence capacity or already initialized";
         return false;
     }
     if (!cuda_available()) {
@@ -138,7 +150,10 @@ bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std
     }
     state->context = context;
     state->max_chunk = max_chunk;
+    state->sequences = sequences;
     state->stream = static_cast<cudaStream_t>(stream);
+    // Value-initialized: every sequence starts at position 0 of every visit.
+    state->next.resize(static_cast<std::size_t>(sequences));
     std::size_t cache_elements = 0;
     for (int visit = 0; visit < kAttentionVisits; ++visit) {
         // The entire incoming chunk's K/V is appended before any attention
@@ -149,18 +164,22 @@ bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std
         state->cache_offsets[visit] = cache_elements;
         cache_elements += static_cast<std::size_t>(slots) * kKv;
     }
+    state->cache_stride = cache_elements;
+    state->history_stride = static_cast<std::size_t>(kHistory) * kAttentionVisits;
     constexpr int scratch_per_token = 4 * kEmb + 4 * kQ + 4 * kKv +
                                       kHeads * (kRel + 1 + kTable) + 2 * kDyn;
     const auto scratch = static_cast<std::size_t>(scratch_per_token) * max_chunk +
                          static_cast<std::size_t>(std::max(max_chunk, kMaxSplits)) * kHeads * kSplitStride;
-    constexpr auto history_bytes = sizeof(float) * kHistory * kAttentionVisits;
-    if (!ok(cudaMalloc(&state->keys, cache_elements * sizeof(__half)), "allocate keys", error) ||
-        !ok(cudaMalloc(&state->values, cache_elements * sizeof(__half)), "allocate values", error) ||
+    const auto copies = static_cast<std::size_t>(sequences);
+    const auto history_bytes = sizeof(float) * state->history_stride * copies;
+    const auto position_bytes = sizeof(int) * kAttentionVisits * copies;
+    if (!ok(cudaMalloc(&state->keys, cache_elements * copies * sizeof(__half)), "allocate keys", error) ||
+        !ok(cudaMalloc(&state->values, cache_elements * copies * sizeof(__half)), "allocate values", error) ||
         !ok(cudaMalloc(&state->history, history_bytes), "allocate history", error) ||
         !ok(cudaMalloc(&state->scratch, scratch * sizeof(float)), "allocate scratch", error) ||
-        !ok(cudaMalloc(&state->positions, sizeof(int) * kAttentionVisits), "allocate positions", error) ||
+        !ok(cudaMalloc(&state->positions, position_bytes), "allocate positions", error) ||
         !ok(cudaMemsetAsync(state->history, 0, history_bytes, state->stream), "clear history", error) ||
-        !ok(cudaMemsetAsync(state->positions, 0, sizeof(int) * kAttentionVisits, state->stream),
+        !ok(cudaMemsetAsync(state->positions, 0, position_bytes, state->stream),
             "clear positions", error)) return false;
     // KV need not be cleared: positions are contiguous and masked, and reads
     // are enqueued after the writes in the same stream.
@@ -175,27 +194,51 @@ bool Inkling2Attention::reset(std::string& error) {
         error = "Inkling 2 attention: initialize before reset";
         return false;
     }
-    constexpr auto history_bytes = sizeof(float) * kHistory * kAttentionVisits;
-    state_->usable = ok(cudaMemsetAsync(state_->history, 0, history_bytes, state_->stream), "clear history", error) &&
-                     ok(cudaMemsetAsync(state_->positions, 0, sizeof(int) * kAttentionVisits, state_->stream),
-                        "clear positions", error);
-    if (!state_->usable) return false;
-    state_->next.fill(0);
+    auto& s = *state_;
+    const auto copies = static_cast<std::size_t>(s.sequences);
+    s.usable = ok(cudaMemsetAsync(s.history, 0, sizeof(float) * s.history_stride * copies, s.stream),
+                  "clear history", error) &&
+               ok(cudaMemsetAsync(s.positions, 0, sizeof(int) * kAttentionVisits * copies, s.stream),
+                  "clear positions", error);
+    if (!s.usable) return false;
+    for (auto& counters : s.next) counters.fill(0);
+    error.clear();
+    return true;
+}
+
+bool Inkling2Attention::reset(int sequence, std::string& error) {
+    if (!state_ || sequence < 0 || sequence >= state_->sequences) {
+        error = "Inkling 2 attention: initialize before reset, or invalid sequence";
+        return false;
+    }
+    auto& s = *state_;
+    const auto index = static_cast<std::size_t>(sequence);
+    s.usable = ok(cudaMemsetAsync(s.history + index * s.history_stride, 0, sizeof(float) * s.history_stride, s.stream),
+                  "clear history", error) &&
+               ok(cudaMemsetAsync(s.positions + index * kAttentionVisits, 0, sizeof(int) * kAttentionVisits, s.stream),
+                  "clear positions", error);
+    if (!s.usable) return false;
+    s.next[index].fill(0);
     error.clear();
     return true;
 }
 
 bool Inkling2Attention::forward(int visit, int position, int tokens, const AttentionWeights& w,
-                                AttentionInputs x, float* output, std::string& error, AttentionTrace* trace) {
+                                AttentionInputs x, float* output, std::string& error, AttentionTrace* trace,
+                                int sequence) {
     if (trace) *trace = {};
     if (!state_ || !state_->usable) {
         error = "Inkling 2 attention state must be initialized (or reset after a failed launch)";
         return false;
     }
     auto& s = *state_;
-    if (visit < 0 || visit >= kAttentionVisits || tokens < 1 || tokens > s.max_chunk ||
-        position != s.next[visit] || tokens > s.context - position) {
-        error = "Inkling 2 attention: invalid visit, position, or chunk length";
+    if (sequence < 0 || sequence >= s.sequences || visit < 0 || visit >= kAttentionVisits) {
+        error = "Inkling 2 attention: invalid sequence or visit";
+        return false;
+    }
+    auto& counters = s.next[static_cast<std::size_t>(sequence)];
+    if (tokens < 1 || tokens > s.max_chunk || position != counters[visit] || tokens > s.context - position) {
+        error = "Inkling 2 attention: invalid position or chunk length";
         return false;
     }
     const bool full = is_full(visit);
@@ -233,9 +276,11 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     auto* gated = take(kQ);
     auto* post0 = take(kEmb);
     auto* partials = next;
-    auto* history = s.history + visit * kHistory;
-    auto* keys = s.keys + s.cache_offsets[visit];
-    auto* values = s.values + s.cache_offsets[visit];
+    const auto base = static_cast<std::size_t>(sequence);
+    auto* history = s.history + base * s.history_stride + static_cast<std::size_t>(visit) * kHistory;
+    auto* keys = s.keys + base * s.cache_stride + s.cache_offsets[visit];
+    auto* values = s.values + base * s.cache_stride + s.cache_offsets[visit];
+    int* device_position = s.positions + base * kAttentionVisits + static_cast<std::size_t>(visit);
     const int slots = s.slots[visit];
     const auto stream = s.stream;
 
@@ -262,7 +307,6 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     }
     if (decode) {
         // Four more launches, none with position-dependent arguments.
-        int* device_position = s.positions + visit;
         decode_prepare<<<2 * kKvHeads + kHeads, kThreads, 0, stream>>>(
             k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values,
             q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, device_position, slots, full);
@@ -297,11 +341,11 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             post0, history, w.post_conv, output);
         if (!ok(cudaGetLastError(), "output short convolution", error)) return false;
         save_history<<<ceil_div(kConvChannels, kThreads), kThreads, 0, stream>>>(
-            history, k0, v0, post0, tokens, s.positions + visit);
+            history, k0, v0, post0, tokens, device_position);
         if (!ok(cudaGetLastError(), "store convolution history", error)) return false;
     }
 
-    s.next[visit] += tokens;
+    counters[visit] += tokens;
     s.usable = true;
     if (trace) *trace = {q, k, v, rel, bias, mix,
                          reinterpret_cast<const std::uint16_t*>(keys),
