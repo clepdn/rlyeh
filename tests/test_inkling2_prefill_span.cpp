@@ -35,6 +35,13 @@ PrefillSpanPlan plan(std::uint32_t chunk, std::uint32_t span, std::uint32_t cont
 // test runs the chunked schedule and the span schedule over it and compares
 // them bitwise; a deliberately broken schedule must differ, which is what
 // gives the comparison its power.
+//
+// What this pins is the SCHEDULE: which token range each attention and expert
+// step covers, in which order, and that the per-visit state (the residual bank
+// counter, the KV, the conv histories) is reached identically either way. The
+// counter rule itself — attention inputs use the pre-visit counter, while the
+// FFN input and the MoE use it after the visit's save — is a property of the
+// device code, so the CUDA runtime test is what exercises it end to end.
 // ---------------------------------------------------------------------------
 struct ToyEngine {
     static constexpr int kHidden = 2;
@@ -46,7 +53,7 @@ struct ToyEngine {
 
     explicit ToyEngine(int context)
         : cur(static_cast<std::size_t>(context)), branch(static_cast<std::size_t>(context)),
-          streams(kSaved, std::vector<Row>(static_cast<std::size_t>(context))),
+          blocks(kSaved, std::vector<Row>(static_cast<std::size_t>(context))),
           keys(kVisits, std::vector<Row>(static_cast<std::size_t>(context))),
           values(kVisits, std::vector<Row>(static_cast<std::size_t>(context))),
           ffn_history(kVisits, {0.0, 0.0, 0.0}), attn_history(kVisits, {0.0, 0.0, 0.0}),
@@ -54,7 +61,8 @@ struct ToyEngine {
 
     std::vector<Row> cur;      // current residual stream
     std::vector<Row> branch;   // visit output before the residual update
-    std::vector<std::vector<Row>> streams;  // saved residual blocks, oldest first
+    std::vector<std::vector<Row>> blocks;  // saved residual blocks, oldest first
+    std::array<int, kVisits> ffn_streams{};  // counter the FFN input of each visit sees
     std::vector<std::vector<Row>> keys;     // [visit][position]
     std::vector<std::vector<Row>> values;   // [visit][position]
     std::vector<std::array<double, 3>> ffn_history;
@@ -73,13 +81,18 @@ struct ToyEngine {
     // them) with the current stream, weighted by a per-visit query.
     // Bounded blend weights (1 + tanh) keep the toy well-conditioned; only the
     // order of the operations, not the arithmetic form, is under test.
-    Row mix(int visit, std::size_t position, int query) const {
+    //
+    // `streams` is how many saved blocks the mix sees: the visit's attention
+    // input uses the counter as of the visit's start, the FFN input, the MoE
+    // and the output norm use it AFTER this visit's bank save, exactly as
+    // Inkling2Runtime::forward orders them for one chunk.
+    Row mix(int visit, int streams, std::size_t position, int query) const {
         Row out{};
         double total = 0.0;
-        const int count = saved + 1;
+        const int count = streams + 1;
         for (int s = 0; s < count; ++s) {
-            const Row& source = s == saved ? cur[position]
-                                           : streams[static_cast<std::size_t>(saved - 1 - s)][position];
+            const Row& source = s == streams ? cur[position]
+                                             : blocks[static_cast<std::size_t>(streams - 1 - s)][position];
             double score = 0.0;
             for (int i = 0; i < kHidden; ++i) score += source[static_cast<std::size_t>(i)] * weight(visit, 4 * query + i);
             const double p = 1.0 + 0.5 * std::tanh(score);
@@ -106,9 +119,9 @@ struct ToyEngine {
         const bool block_start = visit % 6 == 0;
         for (int t = 0; t < tokens; ++t) {
             const auto p = static_cast<std::size_t>(position + t);
-            const Row q = mix(visit, p, 0);
-            Row k = mix(visit, p, 1);
-            Row v = mix(visit, p, 0);
+            const Row q = mix(visit, saved, p, 0);  // the visit's attention inputs
+            Row k = mix(visit, saved, p, 1);
+            Row v = mix(visit, saved, p, 0);
             // The per-visit short convolution over the token axis.
             auto& history = attn_history[static_cast<std::size_t>(visit)];
             for (int i = 0; i < kHidden; ++i) {
@@ -138,7 +151,7 @@ struct ToyEngine {
         for (int t = 0; t < tokens; ++t) {
             const auto p = static_cast<std::size_t>(position + t);
             if (block_start && saved < kSaved) {
-                streams[static_cast<std::size_t>(saved)][p] = cur[p];
+                blocks[static_cast<std::size_t>(saved)][p] = cur[p];
                 if (broken && !restart) {
                     // The mutation: read the block output before it is written.
                     for (int i = 0; i < kHidden; ++i) branch[p][static_cast<std::size_t>(i)] += cur[p][static_cast<std::size_t>(i)];
@@ -157,17 +170,21 @@ struct ToyEngine {
         }
         // The bank counter and its swap are per VISIT: the runtime advances
         // them after the visit's last tile, so every tile of the visit mixes
-        // the same stream set. Advancing per tile would mix one stream too
-        // many from the second tile on.
+        // the same attention inputs. Advancing per tile would mix one stream
+        // too many from the second tile on. The FFN input, the MoE and the
+        // output norm see the counter AFTER this visit's save, so record that
+        // count here for expert().
+        ffn_streams[static_cast<std::size_t>(visit)] = saved + (block_start ? 1 : 0);
         if (block_start && last_tile) ++saved;
     }
 
     void expert(int visit, int position, int tokens) {
         ++expert_calls;
         auto& history = ffn_history[static_cast<std::size_t>(visit)];
+        const int streams = ffn_streams[static_cast<std::size_t>(visit)];
         for (int t = 0; t < tokens; ++t) {
             const auto p = static_cast<std::size_t>(position + t);
-            const Row x = mix(visit, p, 0);
+            const Row x = mix(visit, streams, p, 0);
             Row y{};
             for (int i = 0; i < kHidden; ++i) {
                 const double gate = std::tanh(weight(visit, 64 + i) * x[static_cast<std::size_t>(i)]);
@@ -333,6 +350,9 @@ TEST_CASE("Inkling 2 prefill span: cost model matches docs/models/inkling2-prefi
               << " tile=" << static_cast<double>(footprint_span.tile_bytes) / kMiB
               << " attention=" << static_cast<double>(footprint_span.attention_bytes) / kMiB
               << " total=" << static_cast<double>(footprint_span.total_bytes()) / kMiB << '\n';
+    // Pinned host staging of the route log scales with the page too.
+    REQUIRE(footprint_chunked.pinned_route_bytes == 1024ULL * kAttentionVisits * kMoeTop * sizeof(std::int32_t));
+    REQUIRE(footprint_span.pinned_route_bytes == 4 * footprint_chunked.pinned_route_bytes);
     // Attention scratch and KV do not scale with the span.
     REQUIRE(footprint_span.attention_bytes == footprint_chunked.attention_bytes);
     REQUIRE(footprint_span.tile_bytes == footprint_chunked.tile_bytes);

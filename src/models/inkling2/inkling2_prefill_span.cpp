@@ -155,6 +155,7 @@ PrefillSpanFootprint prefill_span_footprint(const PrefillSpanPlan& plan) {
         1;                                                                // token ids
     footprint.stream_bytes = rows * stream_floats * float_bytes +
                              rows * kPrefillRouteIntsPerToken * sizeof(std::int32_t);
+    footprint.pinned_route_bytes = rows * kPrefillRouteIntsPerToken * sizeof(std::int32_t);
     const std::uint64_t tile_floats =
         static_cast<std::uint64_t>(kPrefillTileRows) * kMoeHidden +       // attention/loop scratch
         3 * 64;                                                           // loop controller ranks

@@ -746,8 +746,11 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     auto& s = *state_;
     const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
-    if (s.span <= 0 || tokens <= 1 || tokens > s.span) {
-        error = "Inkling 2: a prefill page must hold 2.." + std::to_string(s.span) + " tokens";
+    // Fail closed on a partition that would move: a page must start on a tile
+    // boundary, and a page is a whole number of tiles except for the tail.
+    if (s.span <= 0 || tokens <= 1 || tokens > s.span || position < 0 || position % s.chunk != 0) {
+        error = "Inkling 2: a prefill page must hold 2.." + std::to_string(s.span) +
+                " tokens from a chunk-aligned position";
         return false;
     }
     // Attention, the loop messages and the controllers are still issued one
@@ -774,17 +777,20 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     int saved = 0;
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
-    // Stream mix of the tile at `offset` of the page. Inputs are page rows,
-    // the result is a chunk-sized tile buffer, so `saved` is the only state
-    // that crosses a visit here.
-    auto mix_rows = [&](const float* queries, int query_rows, float* out, int offset, int n,
+    // Stream mix of the tile at `offset` of the page, over `streams` saved
+    // blocks plus the current stream. Inputs are page rows, the result is a
+    // chunk-sized tile buffer, so the stream count is the only state that
+    // crosses a visit here.
+    auto mix_rows = [&](int streams, const float* queries, int query_rows, float* out, int offset, int n,
                         const float* norm = nullptr) {
+        // `out` is a tile-sized buffer written with the chunk row stride, so a
+        // multi-row result is only valid for a full chunk.
         MixInputs mix{};
-        for (int i = 0; i < saved; ++i) {
-            mix.ptr[i] = s.blocks[saved - i - 1] + static_cast<std::size_t>(offset) * kHidden;
+        for (int i = 0; i < streams; ++i) {
+            mix.ptr[i] = s.blocks[streams - i - 1] + static_cast<std::size_t>(offset) * kHidden;
         }
-        mix.ptr[saved] = cur + static_cast<std::size_t>(offset) * kHidden;
-        mix.count = saved + 1;
+        mix.ptr[streams] = cur + static_cast<std::size_t>(offset) * kHidden;
+        mix.count = streams + 1;
         s.mix(mix, queries, query_rows, out, n, w.eps, norm);
     };
     for (int v = 0; v < kAttentionVisits; ++v) {
@@ -812,7 +818,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
             const float* k = q;
             const float* val = q;
             if (l.attn_query) {
-                mix_rows(l.attn_query, l.sliding ? 1 : 3, s.attn_inputs, offset, n);
+                mix_rows(saved, l.attn_query, l.sliding ? 1 : 3, s.attn_inputs, offset, n);
                 q = s.attn_inputs;
                 k = l.sliding ? q : q + s.stride;
                 val = l.sliding ? q : k + s.stride;
@@ -842,6 +848,13 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
                 error = "Inkling 2 attention visit " + std::to_string(v) + ": " + error;
                 return false;
             }
+            // The visit has as many attention spans as it has tiles, so the
+            // per-tile pairs are summed here instead of once per visit.
+            if (s.profiling &&
+                ((offset == 0 && !s.sum(s.totals.pre_attention_ms, ev.visit_begin, ev.attention_begin, error)) ||
+                 !s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error))) {
+                return false;
+            }
             if (block_start) {
                 // Row-wise per tile: save the incoming stream, then replace it
                 // with the visit's output. The counter and the swap are per
@@ -854,12 +867,16 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
             if (!s.trace(trace, ResidualStage::Attention, v, position + offset, cur + row, nsize, error)) {
                 return false;
             }
+            // The FFN input is mixed AFTER this visit's bank save, exactly as
+            // forward() mixes it after `++saved`: at a block-start visit it
+            // includes the incoming stream that visit just saved.
+            const int ffn_streams = saved + (block_start ? 1 : 0);
             if (messages) {
-                mix_rows(l.ffn_query, 1, s.attn_inputs, offset, n);
+                mix_rows(ffn_streams, l.ffn_query, 1, s.attn_inputs, offset, n);
                 s.control(l.control[3], s.attn_inputs, s.msg_a + s.stride, s.controllers, n, w.eps);
                 rms_rows<<<n, kReduction, 0, s.stream>>>(s.controllers, l.ffn_norm, s.ffn_input + row, w.eps);
             } else {
-                mix_rows(l.ffn_query, 1, s.ffn_input + row, offset, n, l.ffn_norm);
+                mix_rows(ffn_streams, l.ffn_query, 1, s.ffn_input + row, offset, n, l.ffn_norm);
             }
         }
         if (block_start) ++saved;
@@ -869,6 +886,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
         MoeExpertAccess experts = l.experts;
         experts.selected = s.selected;
         if (!s.mark(ev.moe_begin, error) ||
+            (s.profiling && !s.sum(s.totals.pre_moe_ms, ev.attention_end, ev.moe_begin, error)) ||
             !moe_route(l.router, s.ffn_input, tokens, moe, {}, s.stream, error)) {
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
@@ -904,14 +922,14 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     if (trace) {
         for (int offset = 0; offset < tokens; offset += s.chunk) {
             const int n = std::min(s.chunk, tokens - offset);
-            mix_rows(w.output_query, 1, s.attn_out, offset, n);
+            mix_rows(saved, w.output_query, 1, s.attn_out, offset, n);
             rms_rows<<<n, kReduction, 0, s.stream>>>(s.attn_out, w.output_norm, s.attn_out, w.eps);
             if (!s.trace(trace, ResidualStage::OutputNorm, -1, position + offset, s.attn_out, n * kHidden,
                          error)) return false;
         }
     }
     if (!logits.empty()) {
-        mix_rows(w.output_query, 1, s.attn_inputs, tokens - 1, 1, w.output_norm);
+        mix_rows(saved, w.output_query, 1, s.attn_inputs, tokens - 1, 1, w.output_norm);
         if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, s.attn_inputs, 1, s.logits, s.stream, error)) {
             return false;
         }
@@ -934,14 +952,13 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     if (!logits.empty()) std::memcpy(logits.data(), s.logits_host, logits.size_bytes());
     s.routes.assign(s.routes_host, s.routes_host + static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
     if (s.profiling) {
+        // attention_ms, pre_attention_ms and pre_moe_ms are already summed per
+        // tile above; the visit-wide spans are summed here.
         if (!s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
         for (const auto& ev : s.visit_events) {
-            if (!s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error) ||
-                !s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
+            if (!s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
                 !s.sum(s.totals.projection_ms, ev.project_begin, ev.project_end, error) ||
-                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error) ||
-                !s.sum(s.totals.pre_attention_ms, ev.visit_begin, ev.attention_begin, error) ||
-                !s.sum(s.totals.pre_moe_ms, ev.attention_end, ev.moe_begin, error)) return false;
+                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error)) return false;
         }
     }
     return true;

@@ -61,6 +61,10 @@ FFN-input and attention-output buffers, 18.8 MiB of the 1,847.1 below):
 | span 8192 | 1,528.3 | 99.8 | 1,556.4 | 3,184.4 |
 | span 16384 | 3,056.6 | 99.8 | 1,556.4 | 4,712.7 |
 
+The pinned host staging of the route log that each forward reads back also
+scales with the page (`prefill_span_footprint().pinned_route_bytes`):
+1.5 MiB per chunk of 1024 tokens, 24 MiB at span 16384.
+
 For comparison, raising `--prefill-page-tokens` alone (which also multiplies
 the attention object's scratch and widens every sliding-window KV ring):
 
@@ -123,13 +127,24 @@ Three places need care, and the toy schedule test in
   block-start visit and its `saved` counter advance once per visit, after the
   visit's last tile, exactly as `Inkling2Runtime::forward` does for one chunk.
   Advancing per tile would mix one stream too many from the second tile on.
-- **Token-count-dependent kernel choices.** `split_shape()` (attention) picks
-  its split budget from `tokens`, and the grouped projection picks its tile and
-  rows-per-warp variant from `max_count`/`tokens`; a different tile length would
-  change reduction order. At tile == chunk both choices are the chunked ones.
-  The router, the per-route expert dots and `combine_conv` are per token and do
-  not depend on the page length for any page above 32 tokens, which is what
-  makes the page-sized expert step bit-identical.
+  The counter's *value* differs between the two mixes of a visit: the attention
+  inputs are mixed with the counter as of the visit's start, while the FFN
+  input, the MoE and the output norm are mixed after this visit's save, so a
+  block-start visit's FFN input includes the incoming stream that visit just
+  saved. A page implementation that advances before the tile loop breaks the
+  attention inputs; one that advances after the tiles breaks the FFN input.
+- **Token-count-dependent kernel choices.** The genuinely token-length-sensitive
+  pieces are the attention `split_shape()` (split budget from `tokens`) and
+  `project_q8`'s `tokens <= 8` matvec switch; both see the chunk length because
+  the tile is the chunk, so they keep the chunked choices. The grouped
+  projection also switches variant on `tokens` (`<= 2`, `<= 32`, else dense) and
+  on `max_count`; its per-route dot, lane map, sub-block order and `warp_sum`
+  tree do not depend on the variant, so the page-sized step is argued
+  bit-identical — but that argument is untested here. With `chunk <= 32` a page
+  and a chunk land in different variants, so the first GPU run should compare
+  that combination too and treat any difference as the variant question. The
+  router, `combine_conv` and the per-route expert dots are per token and do not
+  depend on the page length.
 - **Chunk-aligned pages.** A page must start on a chunk boundary, so a short
   tail page keeps the chunked path's boundaries instead of shifting them.
 

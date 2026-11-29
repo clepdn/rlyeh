@@ -43,10 +43,6 @@ inline constexpr int kPrefillStreamRows = 8;
 inline constexpr int kPrefillTileRows = 11;
 // Per-token cost of the 48-row route log ([visit][token][top-k]).
 inline constexpr int kPrefillRouteIntsPerToken = kAttentionVisits * kMoeTop;
-// Extra KV ring slots a slide-window visit needs so a tile's own K/V append
-// cannot evict a key its first query rows still see (see the attention
-// implementation).
-inline constexpr int kPrefillAttentionRingSlack = 1024 - 1;
 
 struct PrefillSpanOptions {
     std::uint32_t chunk{1024};  // tile: attention and KV-append granularity
@@ -100,6 +96,8 @@ struct PrefillSpanFootprint {
     std::uint64_t stream_bytes{};
     std::uint64_t tile_bytes{};
     std::uint64_t attention_bytes{};
+    // Pinned host staging of the route log, read back once per forward.
+    std::uint64_t pinned_route_bytes{};
     [[nodiscard]] std::uint64_t total_bytes() const noexcept {
         return stream_bytes + tile_bytes + attention_bytes;
     }
