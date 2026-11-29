@@ -583,13 +583,13 @@ struct SpeculationPlan {
             result.errors = std::move(checked.errors);
             break;
         }
+        const auto draft_started = Clock::now();
         if (!drafter->compute_f_rnn(runtime.taps() + last_row * hidden, last_stride, f_rnn.data(), error)) {
             result.errors.push_back(error);
             break;
         }
         candidates[0] = best;
         std::vector<std::uint32_t> proposed(static_cast<std::size_t>(drafts), 0U);
-        const auto draft_started = Clock::now();
         if (!drafter->draft_block(static_cast<int>(start_position), best, anchor.data(), f_rnn.data(),
                                   proposed.data(), nullptr, error)) {
             result.errors.push_back(error);
@@ -598,10 +598,11 @@ struct SpeculationPlan {
         for (int i = 0; i < drafts; ++i) {
             candidates[static_cast<std::size_t>(i) + 1] = proposed[static_cast<std::size_t>(i)];
         }
-        const auto width = static_cast<std::size_t>(drafts) + 1;
+        const auto verify_rows = static_cast<std::size_t>(drafts) + 1;
         const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - draft_started).count();
         const auto verify_started = Clock::now();
-        checked = runtime.verify(std::span(candidates).first(width), std::span(rows).first(width * vocab));
+        checked = runtime.verify(std::span(candidates).first(verify_rows),
+                                 std::span(rows).first(verify_rows * vocab));
         if (!checked.ok()) {
             result.errors = std::move(checked.errors);
             break;
