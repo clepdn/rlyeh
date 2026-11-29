@@ -171,6 +171,13 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "spec") {
+        if (argc < 5) {
+            std::cerr << "usage: " << argv[0] << " spec <prompt.ids> <prefill tokens> <decode tokens>\n";
+            return 2;
+        }
+        return run_speculation(argv[2], number(argv[3]), number(argv[4]));
+    }
     if (argc < 6) {
         std::cerr << "usage: " << argv[0] << " <prompt.ids> <prefill tokens> <single steps> <block sizes csv>"
                      " <blocks per size> [chunk] [profile]\n";
@@ -180,13 +187,6 @@ int main(int argc, char** argv) {
     if (gguf == nullptr || *gguf == '\0') {
         std::cerr << "set STRATA_INKLING2_GGUF\n";
         return 77;
-    }
-    if (std::string_view(argv[1]) == "spec") {
-        if (argc < 5) {
-            std::cerr << "usage: " << argv[0] << " spec <prompt.ids> <prefill tokens> <decode tokens>\n";
-            return 2;
-        }
-        return run_speculation(argv[2], number(argv[3]), number(argv[4]));
     }
     const auto prompt_tokens = number(argv[2]);
     const auto single_steps = number(argv[3]);

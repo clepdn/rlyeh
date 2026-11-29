@@ -285,13 +285,14 @@ __global__ void block_attention(const float* q, const std::uint16_t* ctx_k, cons
     }
 }
 
-__global__ void silu_mul(const float* gate_up, float* out, int rows) {
+// silu(gate) * up per row; the checkpoint keeps gate and up as two matrices, so
+// this reads two buffers rather than one interleaved one.
+__global__ void silu_mul(const float* gate, const float* up, float* out) {
     const int row = blockIdx.x;
     const int i = blockIdx.y * blockDim.x + threadIdx.x;
     if (i >= kIntermediate) return;
-    const float gate = gate_up[static_cast<std::size_t>(row) * 2 * kIntermediate + i];
-    const float up = gate_up[static_cast<std::size_t>(row) * 2 * kIntermediate + kIntermediate + i];
-    out[static_cast<std::size_t>(row) * kIntermediate + i] = (gate / (1.0F + expf(-gate))) * up;
+    const auto offset = static_cast<std::size_t>(row) * kIntermediate + i;
+    out[offset] = (gate[offset] / (1.0F + expf(-gate[offset]))) * up[offset];
 }
 
 __global__ void add_rows(float* out, const float* a, int count) {
@@ -314,10 +315,13 @@ __global__ void markov_gate(const float* raw, const float* state, float* new_sta
 }
 
 // bias[v] = sum_r latent[r] * fold[r][v] for BF16 fold [rank][vocab].
-__global__ void bias_gemv(const float* latent, const std::uint16_t* fold, float* bias, int vocab) {
+// bias[v] = fold_bias[v] + sum_r latent[r] * fold[r][v], the reference's
+// head(hidden_out(latent) + hidden_out.bias) with both halves folded.
+__global__ void bias_gemv(const float* latent, const std::uint16_t* fold, const float* fold_bias, float* bias,
+                          int vocab) {
     const int v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= vocab) return;
-    float sum = 0.0F;
+    float sum = fold_bias[v];
     for (int r = 0; r < kRank; ++r) sum = fmaf(latent[r], bf16_to_float(fold[static_cast<std::size_t>(r) * vocab + v]), sum);
     bias[v] = sum;
 }
@@ -468,6 +472,7 @@ struct MtpDevice::State {
         const void* hidden_out{};   // [hidden][rank] BF16
         float* hidden_out_bias{};   // [hidden]
         std::uint16_t* fold{};      // [rank][vocab] BF16
+        float* fold_bias{};         // [vocab] FP32: the head applied to hidden_out.bias
     } markov;
 
     // Context K/V: one ring per layer, `slots` rows of [kv_heads][head_dim].
@@ -508,15 +513,23 @@ struct MtpDevice::State {
 
     template <typename T>
     bool alloc(T*& out, std::size_t count, std::string& error) {
+        if (count == 0) {
+            out = nullptr;
+            return true;
+        }
         vram.push_back(nullptr);
-        if (!cudaMalloc(&vram.back(), count * sizeof(T))) {
+        if (cudaMalloc(&vram.back(), count * sizeof(T)) != cudaSuccess) {
             std::size_t free_bytes = 0;
             std::size_t total_bytes = 0;
+            const cudaError_t status = cudaGetLastError();
             (void)cudaMemGetInfo(&free_bytes, &total_bytes);
-            error = "Inkling 2 drafter: out of device memory (wanted " +
-                    std::to_string(count * sizeof(T) >> 20) + " MiB, " +
+            int current = -1;
+            (void)cudaGetDevice(&current);
+            error = "Inkling 2 drafter: device allocation failed (" + std::to_string(count) + " x " +
+                    std::to_string(sizeof(T)) + " B: " + cudaGetErrorString(status) + "; " +
                     std::to_string(free_bytes >> 20) + " MiB free of " + std::to_string(total_bytes >> 20) +
-                    " MiB)";
+                    " MiB on device " + std::to_string(current) + ", state device " +
+                    std::to_string(device) + ")";
             vram.pop_back();
             return false;
         }
@@ -525,11 +538,13 @@ struct MtpDevice::State {
         return true;
     }
 
+    // Load-time uploads are synchronous: their sources are local staging buffers
+    // that die with the caller, and a pending asynchronous copy out of pageable
+    // memory is allowed to be read after they are gone.
     template <typename T>
     bool upload(T*& out, const void* source, std::size_t count, std::string& error) {
         if (!alloc(out, count, error)) return false;
-        return ok(cudaMemcpyAsync(out, source, count * sizeof(T), cudaMemcpyHostToDevice, stream),
-                  "upload", error);
+        return ok(cudaMemcpy(out, source, count * sizeof(T), cudaMemcpyHostToDevice), "upload", error);
     }
 
     ~State() {
@@ -594,7 +609,12 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
     // 0.62%, the same accept rate in their measurements).
     const auto matrix = [&](const char* name, int rows, int k, const void*& out) {
         std::byte* raw{};
-        const auto packed = mtp_quantize_q8_0(payload(name), rows, k);
+        const auto& source = payload(name);
+        if (source.size() != static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) * 2U) {
+            error = "Inkling 2 drafter: " + std::string(name) + " is not the shape the drafter needs";
+            return false;
+        }
+        const auto packed = mtp_quantize_q8_0(source, rows, k);
         if (!s->upload(raw, packed.data(), packed.size(), error)) return false;
         out = raw;
         return true;
@@ -721,6 +741,19 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
             !ok(cudaStreamSynchronize(s->stream), "wait for the fold", error)) {
             return false;
         }
+        // The bias half of the fold: the head applied to hidden_out.bias, one
+        // matvec row.
+        if (!s->alloc(s->markov.fold_bias, static_cast<std::size_t>(vocab), error)) return false;
+        std::vector<float> bias_row(kHidden, 0.0F);
+        const auto& bias_payload = payload("markov_head.hidden_out.bias");
+        for (std::size_t i = 0; i < bias_row.size(); ++i) bias_row[i] = bf16_word(bias_payload.data(), i);
+        float* bias_source{};
+        if (!s->upload(bias_source, bias_row.data(), bias_row.size(), error)) return false;
+        if (!ggml_q8_0_matvec_device(s->head, vocab, kHidden, bias_source, 1, s->markov.fold_bias, s->stream,
+                                     error)) {
+            return false;
+        }
+        (void)cudaFree(bias_source);
         // rank_rows and fold_f32 are dead once the BF16 fold exists.
         std::array<void*, 2> dead{};
         int dead_count = 0;
@@ -818,30 +851,36 @@ bool MtpDevice::write_context(int position, int rows, const std::uint16_t* taps,
         return false;
     }
     auto& s = *state_;
-    if (rows < 1 || rows > kMaxRows || position < 0 || position + rows > s.context || taps == nullptr) {
+    if (rows < 1 || position < 0 || position + rows > s.context || taps == nullptr) {
         error = "Inkling 2 drafter: invalid context rows or position";
         return false;
     }
-    upload_positions<<<1, 32, 0, s.stream>>>(s.positions, position);
-    for (int layer = 0; layer < kLayers; ++layer) {
-        const auto& w = s.layer[static_cast<std::size_t>(layer)];
-        // Tap t of row r is at taps[t * rows * hidden + r * hidden]: the runtime
-        // keeps the taps slot-major, so a page's rows are consecutive inside each
-        // slot and one tap slot covers the whole page.
-        mix_norm<<<rows, kThreads, 0, s.stream>>>(
-            taps, tap_stride, s.fuse_alpha + static_cast<std::size_t>(layer) * kTaps, w.dflare_norm, s.ctx_in,
-            rows, s.epsilon);
-        if (!ok(cudaGetLastError(), "context mix", error) ||
-            !matvec(w.k_ctx, kKv, kHidden, s.ctx_in, rows, s.ctx_k, s.stream, error) ||
-            !matvec(w.v_ctx, kKv, kHidden, s.ctx_in, rows, s.ctx_v, s.stream, error)) {
-            return false;
+    // The projection scratch holds kMaxRows rows, so a whole prefill page is
+    // projected in batches of that many.
+    for (int start = 0; start < rows; start += kMaxRows) {
+        const int batch = std::min(kMaxRows, rows - start);
+        upload_positions<<<1, 32, 0, s.stream>>>(s.positions, position + start);
+        for (int layer = 0; layer < kLayers; ++layer) {
+            const auto& w = s.layer[static_cast<std::size_t>(layer)];
+            // Tap t of row r is at taps[t * tap_stride + r * hidden]: the runtime
+            // keeps the taps slot-major, so a page's rows are consecutive inside
+            // each slot and one tap slot covers the whole page.
+            const auto* base = taps + static_cast<std::size_t>(start) * kHidden;
+            mix_norm<<<batch, kThreads, 0, s.stream>>>(
+                base, tap_stride, s.fuse_alpha + static_cast<std::size_t>(layer) * kTaps, w.dflare_norm,
+                s.ctx_in, batch, s.epsilon);
+            if (!ok(cudaGetLastError(), "context mix", error) ||
+                !matvec(w.k_ctx, kKv, kHidden, s.ctx_in, batch, s.ctx_k, s.stream, error) ||
+                !matvec(w.v_ctx, kKv, kHidden, s.ctx_in, batch, s.ctx_v, s.stream, error)) {
+                return false;
+            }
+            ctx_store<<<dim3(batch, kKvHeads), 128, 0, s.stream>>>(
+                s.ctx_keys + s.ctx_offset[static_cast<std::size_t>(layer)],
+                s.ctx_values + s.ctx_offset[static_cast<std::size_t>(layer)], s.ctx_k, s.ctx_v, s.positions,
+                s.slots[static_cast<std::size_t>(layer)], w.k_norm_ctx, s.epsilon,
+                static_cast<float>(s.rope_theta));
+            if (!ok(cudaGetLastError(), "context store", error)) return false;
         }
-        ctx_store<<<dim3(rows, kKvHeads), 128, 0, s.stream>>>(
-            s.ctx_keys + s.ctx_offset[static_cast<std::size_t>(layer)],
-            s.ctx_values + s.ctx_offset[static_cast<std::size_t>(layer)], s.ctx_k, s.ctx_v, s.positions,
-            s.slots[static_cast<std::size_t>(layer)], w.k_norm_ctx, s.epsilon,
-            static_cast<float>(s.rope_theta));
-        if (!ok(cudaGetLastError(), "context store", error)) return false;
     }
     return true;
 }
@@ -903,7 +942,7 @@ bool MtpDevice::draft_block(int position, std::uint32_t anchor, const std::uint1
             !matvec(w.up, kIntermediate, kHidden, s.normed, kBlock, s.up, s.stream, error)) {
             return false;
         }
-        silu_mul<<<dim3(kBlock, (kIntermediate + 255) / 256), 256, 0, s.stream>>>(s.mlp, s.up, kBlock);
+        silu_mul<<<dim3(kBlock, (kIntermediate + 255) / 256), 256, 0, s.stream>>>(s.mlp, s.up, s.up);
         if (!ok(cudaGetLastError(), "block mlp", error) ||
             !matvec(w.down, kHidden, kIntermediate, s.up, kBlock, s.proj, s.stream, error)) {
             return false;
@@ -942,7 +981,8 @@ bool MtpDevice::draft_block(int position, std::uint32_t anchor, const std::uint1
         add_rows<<<(3 * kRank + 255) / 256, 256, 0, s.stream>>>(
             s.raw, s.ctx_term + static_cast<std::size_t>(step) * 3U * kRank, 3 * kRank);
         markov_gate<<<1, kRank, 0, s.stream>>>(s.raw, s.state, s.state, s.latent);
-        bias_gemv<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(s.latent, s.markov.fold, s.bias, s.vocab);
+        bias_gemv<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(s.latent, s.markov.fold, s.markov.fold_bias,
+                                                             s.bias, s.vocab);
         step_logits<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(
             s.base + static_cast<std::size_t>(step) * s.vocab, s.bias, s.step, s.vocab, s.softcap);
         argmax_row<<<1, 256, 0, s.stream>>>(s.step, s.vocab, s.token);

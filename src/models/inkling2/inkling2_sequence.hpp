@@ -451,8 +451,10 @@ struct SpeculationPlan {
     SpeculationPlan plan;
     // The tap row of the last committed position and the stride of the forward
     // that produced the taps.
-    std::size_t last_row = runtime.tap_rows() > 0 ? runtime.tap_rows() - 1 : 0;
+    // The last forward's row count is what the tap stride encodes: the last
+    // committed position is its final row.
     std::size_t last_stride = runtime.tap_stride();
+    std::size_t last_row = last_stride > 0 ? last_stride / hidden - 1 : 0;
     bool thinking = false;
     bool finished = false;
     std::uint64_t blocks = 0;
@@ -491,7 +493,12 @@ struct SpeculationPlan {
         return !(output.stopped() || output.cancelled() || last);
     };
 
+    const auto context_limit = static_cast<std::uint32_t>(runtime.options().context);
     while (step < options.maximum_new_tokens && !finished) {
+        if (runtime.position() >= context_limit) {
+            // The context is full: nothing more can be consumed.
+            break;
+        }
         const auto anchor_logits = runtime.logits();
         if (anchor_logits.size() != vocab) {
             result.errors.emplace_back("Inkling 2: no logits for the next token");
@@ -500,7 +507,11 @@ struct SpeculationPlan {
         const auto best = argmax(anchor_logits);
         const auto start_position = runtime.position();
         const auto remaining = options.maximum_new_tokens - step;
-        const int drafts = remaining > 1 ? plan.drafts(static_cast<int>(start_position), remaining) : 0;
+        // A block needs kAttentionDecodeRows positions: near the context ceiling
+        // the tail of the request decodes one token at a time.
+        const int drafts = remaining > 1 && start_position + kAttentionDecodeRows <= context_limit
+                               ? plan.drafts(static_cast<int>(start_position), remaining)
+                               : 0;
         if (drafts == 0) {
             if (!emit(best, step + 1 == options.maximum_new_tokens)) {
                 ++step;
@@ -582,6 +593,7 @@ struct SpeculationPlan {
             break;
         }
         ++step;
+        if (runtime.position() >= context_limit) break;
         checked = runtime.append(std::span<const std::uint32_t>(&bonus, 1));
         if (!checked.ok()) {
             result.errors = std::move(checked.errors);

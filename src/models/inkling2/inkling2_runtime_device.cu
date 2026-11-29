@@ -320,7 +320,10 @@ struct RuntimeDevice::State {
             !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
             !reserve(attn_inputs, 3 * tile) || !reserve(rank, 3 * page * kRank) ||
             !reserve(logits, static_cast<std::size_t>(logit_rows) * 200058) ||
-            (!speculation || !reserve(taps, static_cast<std::size_t>(rows) * kHidden * 5U / 2U)) ||
+            // Five BF16 slots of `rows` hidden values each; the reserve counts
+            // float-sized elements for the footprint report, so this
+            // over-counts, which is the safe direction.
+            (!speculation || !reserve(taps, static_cast<std::size_t>(rows) * kHidden * 5U)) ||
             !reserve(ffn_history, static_cast<std::size_t>(ffn_stride) * kAttentionVisits) ||
             !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
             !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||

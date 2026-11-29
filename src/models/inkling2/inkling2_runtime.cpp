@@ -373,6 +373,9 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         return failure(std::move(error));
     }
     if (state->options.speculation) {
+        if (state->options.prefill_span != 0) {
+            return failure("Inkling 2: speculation needs the chunked prefill path (STRATA_INKLING2_PREFILL_SPAN=0)");
+        }
         const char* env = std::getenv("STRATA_INKLING2_MTP");
         if (state->options.mtp_path.empty() && env != nullptr && *env != '\0') state->options.mtp_path = env;
         if (state->options.mtp_path.empty()) {

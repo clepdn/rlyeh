@@ -1,6 +1,8 @@
 #include "test.hpp"
 
 #include "strata/kernels/ggml_q8_0.hpp"
+
+#include <cuda_runtime.h>
 #include "strata/models/inkling2/inkling2_mtp.hpp"
 
 #include <algorithm>
@@ -121,6 +123,11 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
         taps_bits[i] = bf16_round(value);
     }
     reference.write_context(taps_bits, kContext, 0);
+    // The drafter reads the taps and the anchor from device memory.
+    std::uint16_t* taps_device = nullptr;
+    std::uint16_t* anchor_device = nullptr;
+    REQUIRE(cudaMalloc(reinterpret_cast<void**>(&taps_device), taps.size() * sizeof(std::uint16_t)) == cudaSuccess);
+    REQUIRE(cudaMalloc(reinterpret_cast<void**>(&anchor_device), kHidden * sizeof(std::uint16_t)) == cudaSuccess);
     // The device takes the taps slot-major (tap t of row r at
     // taps[t * rows * hidden + r * hidden]), which is what the runtime's capture
     // writes; the reference takes them row-major.
@@ -132,18 +139,29 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
                         kHidden * sizeof(std::uint16_t));
         }
     }
-    REQUIRE(device.write_context(0, kContext, taps_slot_major.data(), static_cast<std::size_t>(kContext) * kHidden, error));
+    REQUIRE(cudaMemcpy(taps_device, taps_slot_major.data(), taps.size() * sizeof(std::uint16_t),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+    REQUIRE(device.write_context(0, kContext, taps_device, static_cast<std::size_t>(kContext) * kHidden, error));
 
     // The Markov head's context from the last committed position's taps.
     const std::vector<float> taps_last(taps_bits.end() - 4 * kHidden, taps_bits.end());
     const auto f_rnn_reference = reference.compute_f_rnn(taps_last);
     REQUIRE(f_rnn_reference.size() == static_cast<std::size_t>(kHidden));
     std::vector<float> f_rnn(kHidden, 0.0F);
-    const auto* taps_last_bf16 = taps_slot_major.data() + 3U * kContext * kHidden;
-    if (!device.compute_f_rnn(taps_last_bf16, static_cast<std::size_t>(kContext) * kHidden, f_rnn.data(), error)) {
+    float* f_rnn_device = nullptr;
+    REQUIRE(cudaMalloc(reinterpret_cast<void**>(&f_rnn_device), kHidden * sizeof(float)) == cudaSuccess);
+    // Row 3 of tap 0: within a slot, rows are consecutive, so the row offset is
+    // `hidden` per row (the slot stride is the tap stride passed below).
+    const auto* taps_last_bf16 = taps_device + 3U * kHidden;
+    if (!device.compute_f_rnn(taps_last_bf16, static_cast<std::size_t>(kContext) * kHidden, f_rnn_device,
+                              error)) {
         throw std::runtime_error(error);
     }
-    REQUIRE(max_abs_error(f_rnn.data(), f_rnn_reference.data(), kHidden) < 2e-3);
+    REQUIRE(cudaMemcpy(f_rnn.data(), f_rnn_device, kHidden * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    const double f_rnn_error = max_abs_error(f_rnn.data(), f_rnn_reference.data(), kHidden);
+    std::cout << "  drafter device vs reference: f_rnn " << f_rnn_error << " (device[0] " << f_rnn[0]
+              << " reference[0] " << f_rnn_reference[0] << ")\n";
+    REQUIRE(f_rnn_error < 2e-3);
 
     // The anchor: the target's embedding stage for the block's first slot.
     std::vector<std::uint16_t> anchor(kHidden);
@@ -166,8 +184,13 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     std::vector<std::uint32_t> drafts(weights.geometry.drafts(), 0U);
     std::vector<float> logits(static_cast<std::size_t>(weights.geometry.drafts()) * kVocabulary, 0.0F);
     error.clear();
-    const bool drafted = device.draft_block(kContext, anchor_token, anchor.data(), f_rnn.data(), drafts.data(),
+    REQUIRE(cudaMemcpy(anchor_device, anchor.data(), kHidden * sizeof(std::uint16_t), cudaMemcpyHostToDevice) ==
+            cudaSuccess);
+    const bool drafted = device.draft_block(kContext, anchor_token, anchor_device, f_rnn_device, drafts.data(),
                                             logits.data(), error);
+    REQUIRE(cudaFree(taps_device) == cudaSuccess);
+    REQUIRE(cudaFree(anchor_device) == cudaSuccess);
+    REQUIRE(cudaFree(f_rnn_device) == cudaSuccess);
     if (!drafted) throw std::runtime_error(error);
 
     std::vector<std::uint16_t> hidden(static_cast<std::size_t>(weights.geometry.block) * kHidden);
