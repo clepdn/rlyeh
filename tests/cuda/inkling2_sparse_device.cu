@@ -144,6 +144,13 @@ std::vector<SparseSubSketch> host_sketches(const Ring& ring) {
     return out;
 }
 
+// The kernel's monotone image of a score.
+unsigned sparse_key_bits(float value) {
+    unsigned bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x80000000U) != 0U ? ~bits : (bits | 0x80000000U);
+}
+
 // Host page score for one KV head: the best sub-block and Q head, exactly the
 // rule the selection kernel applies.
 float host_page_score(const SparseSubSketch* page, const float* rotated_query) {
@@ -182,6 +189,7 @@ void run(int slots, int position) {
     float* d_bias{};
     int* d_positions{};
     int* d_lists{};
+    unsigned* d_debug{};
     float* d_partials{};
     float* d_mix{};
     float* d_gated{};
@@ -194,6 +202,8 @@ void run(int slots, int position) {
     check(cudaMalloc(&d_bias, rows * kHeads * kTable * sizeof(float)), "alloc bias");
     check(cudaMalloc(&d_positions, 2 * kAttentionVisits * sizeof(int)), "alloc positions");
     check(cudaMalloc(&d_lists, rows * kKvHeads * kMaxSplits * sizeof(int)), "alloc lists");
+    check(cudaMalloc(&d_debug, static_cast<std::size_t>(kKvHeads) * (pages + 4) * sizeof(unsigned)),
+          "alloc debug keys");
     check(cudaMalloc(&d_partials, rows * kHeads * kMaxSplits * kSplitStride * sizeof(float)), "alloc partials");
     check(cudaMalloc(&d_mix, rows * kQ * sizeof(float)), "alloc mix");
     check(cudaMalloc(&d_gated, rows * kQ * sizeof(float)), "alloc gated");
@@ -247,9 +257,18 @@ void run(int slots, int position) {
     sparse_select_pages<<<dim3(kKvHeads, rows), kSparseSelectThreads, select_shared>>>(
         d_q_rotated, d_sketch, d_positions, d_lists, 0, static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map,
         kAttentionVisits);
+    // One more launch, row 0 only, dumping the scored keys per KV head.
+    DecodeRows first_row{};
+    first_row.ids[0] = row_map.ids[0];
+    sparse_select_pages<<<dim3(kKvHeads, 1), kSparseSelectThreads, select_shared>>>(
+        d_q_rotated, d_sketch, d_positions, d_lists, 0, static_cast<std::size_t>(kKvHeads) * kSparseSubs, first_row,
+        kAttentionVisits, d_debug);
     check(cudaDeviceSynchronize(), "select");
     std::vector<int> device_lists(static_cast<std::size_t>(rows) * kKvHeads * kMaxSplits);
     check(cudaMemcpy(device_lists.data(), d_lists, device_lists.size() * sizeof(int), cudaMemcpyDeviceToHost), "read lists");
+    std::vector<unsigned> device_keys(static_cast<std::size_t>(kKvHeads) * (pages + 4));
+    check(cudaMemcpy(device_keys.data(), d_debug, device_keys.size() * sizeof(unsigned), cudaMemcpyDeviceToHost),
+          "read debug keys");
     std::vector<float> scores(static_cast<std::size_t>(pages));
     int selection_mismatches = 0;
     float worst_tie = 0.0F;
@@ -266,12 +285,57 @@ void run(int slots, int position) {
                                           rotated_query.data() + static_cast<std::size_t>(head) * kGroup * kDim);
             }
             const auto expected = sparse_select(at, std::span<const float>(scores).first(static_cast<std::size_t>(row_pages)));
+            if (row == 0 && selection_mismatches < 3) {
+                // The device's own cut, next to the host's: the 125th best host
+                // score is the key the host cuts at.
+                std::vector<float> ranking(scores.begin(), scores.begin() + row_pages);
+                std::sort(ranking.begin(), ranking.end(), [](float a, float b) { return a > b; });
+                const unsigned host_cut = sparse_key_bits(ranking[static_cast<std::size_t>(row_need) - 1]);
+                const unsigned* extra = device_keys.data() + static_cast<std::size_t>(kKvHeads) * pages;
+                const unsigned device_cut = extra[static_cast<std::size_t>(head) * 4 + 0];
+                if (device_cut != host_cut) {
+                    std::printf("  row %d kv head %d cut: host %08x device %08x (remaining %u, above %u, pages %u)\n",
+                                row, head, host_cut, device_cut, extra[static_cast<std::size_t>(head) * 4 + 1],
+                                extra[static_cast<std::size_t>(head) * 4 + 2],
+                                extra[static_cast<std::size_t>(head) * 4 + 3]);
+                }
+            }
+            if (row == 0) {
+                int reported = 0;
+                for (int page = 0; page < row_pages && reported < 6; ++page) {
+                    const float host_score = scores[static_cast<std::size_t>(page)];
+                    const auto host_key = sparse_key_bits(host_score);
+                    const unsigned device_key = device_keys[static_cast<std::size_t>(head) * pages + page];
+                    if (device_key != host_key) {
+                        std::printf("  row %d kv head %d page %d: host key %08x device key %08x (host score %.6g)\n",
+                                    row, head, page, host_key, device_key, host_score);
+                        ++reported;
+                    }
+                }
+            }
             const int* actual = device_lists.data() + (static_cast<std::size_t>(row) * kKvHeads + head) * kMaxSplits;
             require(expected.pages == row_need, "host selection keeps the expected number of pages");
             bool same = true;
             for (int i = 0; i < expected.pages; ++i) same = same && actual[i] == expected.list[i];
             if (!same) {
                 ++selection_mismatches;
+                if (selection_mismatches <= 3) {
+                    std::printf("  row %d head %d: host/device differ\n", row, head);
+                    for (int i = 0; i < expected.pages; ++i) {
+                        const int page = expected.list[i];
+                        if (std::find(actual, actual + expected.pages, page) == actual + expected.pages) {
+                            std::printf("    host-only page %d score %.6g\n", page, scores[static_cast<std::size_t>(page)]);
+                        }
+                    }
+                    for (int i = 0; i < expected.pages; ++i) {
+                        const int page = actual[i];
+                        if (std::find(expected.list, expected.list + expected.pages, page) == expected.list + expected.pages) {
+                            std::printf("    device-only page %d host score %.6g\n", page, scores[static_cast<std::size_t>(page)]);
+                        }
+                    }
+                    std::printf("    host score at cut: %.6g\n",
+                                scores[static_cast<std::size_t>(expected.list[expected.pages - 1])]);
+                }
                 // A near tie is a legitimate difference: the device accumulates
                 // the two-bit dot in F32 and the host summarizes through the
                 // same levels but a different order. Report the worst gap
@@ -349,6 +413,7 @@ void run(int slots, int position) {
     check(cudaFree(d_gated), "free");
     check(cudaFree(d_mix), "free");
     check(cudaFree(d_partials), "free");
+    check(cudaFree(d_debug), "free");
     check(cudaFree(d_lists), "free");
     check(cudaFree(d_positions), "free");
     check(cudaFree(d_bias), "free");

@@ -167,7 +167,10 @@ __device__ __forceinline__ unsigned sparse_prefix(unsigned* values, int count, u
 // (2 * pages + 288) words as the launcher computes.
 __global__ void sparse_select_pages(const float* q_rotated, const SparseSubSketch* sketch,
                                     const int* positions, int* lists, std::size_t sequence_stride,
-                                    std::size_t page_stride, DecodeRows rows, int position_stride) {
+                                    std::size_t page_stride, DecodeRows rows, int position_stride,
+                                    unsigned* debug_keys = nullptr) {
+    // debug_keys, when the caller passes it, is [kKvHeads][pages] and receives
+    // the monotone page keys this block scored, for the device test only.
     const int row = blockIdx.y;
     const int head = blockIdx.x;
     const int sequence = rows.ids[row];
@@ -199,6 +202,7 @@ __global__ void sparse_select_pages(const float* q_rotated, const SparseSubSketc
             score = sparse_page_score(query, base + static_cast<std::size_t>(page) * page_stride);
         }
         keys[page] = sparse_key(score);
+        if (debug_keys != nullptr) debug_keys[static_cast<std::size_t>(head) * pages + page] = keys[page];
     }
     __syncthreads();
 
@@ -241,6 +245,22 @@ __global__ void sparse_select_pages(const float* q_rotated, const SparseSubSketc
         __syncthreads();
     }
 
+    if (debug_keys != nullptr) {
+        unsigned* extra = debug_keys + static_cast<std::size_t>(kKvHeads) * pages;
+        if (threadIdx.x == 0) *warps = 0U;  // reuse the scan scratch as a counter
+        __syncthreads();
+        for (int page = threadIdx.x; page < pages; page += blockDim.x) {
+            if (keys[page] > threshold) atomicAdd(warps, 1U);
+        }
+        __syncthreads();
+        const unsigned counted = *warps;
+        if (threadIdx.x == 0) {
+            extra[static_cast<std::size_t>(head) * 4 + 0] = threshold;
+            extra[static_cast<std::size_t>(head) * 4 + 1] = remaining;
+            extra[static_cast<std::size_t>(head) * 4 + 2] = counted;
+            extra[static_cast<std::size_t>(head) * 4 + 3] = static_cast<unsigned>(pages);
+        }
+    }
     // Pages strictly above the threshold, then the first `remaining` of the
     // pages equal to it, both emitted in page order.
     for (int page = threadIdx.x; page < pages; page += blockDim.x) {

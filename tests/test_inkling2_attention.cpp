@@ -1146,8 +1146,23 @@ void check_sparse_paging(bool kv4) {
         AttentionTrace a, b;
         require_ok(dense.forward(visit, tokens, 1, w, {xq, xk, xv}, out_dense.floats(), error, &a), error);
         require_ok(paged.forward(visit, tokens, 1, w, {xq, xk, xv}, out_paged.floats(), error, &b), error);
+        // The decode token attends its own key too, so the ring the oracle reads
+        // has this row at position `tokens` (the prefill above stopped at
+        // `tokens` - 1).
+        {
+            auto own_k = download(a.k, kv_width, stream.handle);
+            auto own_v = download(a.v, kv_width, stream.handle);
+            keys.insert(keys.end(), own_k.begin(), own_k.end());
+            values.insert(values.end(), own_v.begin(), own_v.end());
+        }
         REQUIRE(b.pages != nullptr);
         REQUIRE(b.page_count == kSparseTopPages);
+        // The two objects must have written the same KV and the same bias: paging
+        // changes what is read, not what is stored.
+        require_same(a.k, b.k, static_cast<std::size_t>(kv_width), stream.handle, "sparse decode k");
+        require_same(a.v, b.v, static_cast<std::size_t>(kv_width), stream.handle, "sparse decode v");
+        require_same(a.bias, b.bias, static_cast<std::size_t>(heads * table_width), stream.handle, "sparse decode bias");
+        require_same(a.q, b.q, static_cast<std::size_t>(q_width), stream.handle, "sparse decode q");
         const auto pages = download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream.handle);
         const auto q = download(a.q, q_width, stream.handle);
         const auto bias = download(a.bias, heads * table_width, stream.handle);

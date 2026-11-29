@@ -512,10 +512,6 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             decode_attention_merge_pages<<<dim3(kHeads, 1), kThreads, 0, stream>>>(
                 page_partials, gate, mix, gated, row_positions, row_map, compressed, kAttentionVisits);
             if (!ok(cudaGetLastError(), "decode merge page attention", error)) return false;
-            if (trace) {
-                trace->pages = pages;
-                trace->page_count = std::min(s.sparse_top, position / kSparsePageTokens + 1);
-            }
         } else {
             decode_attention_splits<<<dim3(full ? kMaxSplits : kMaxSlidingSplits, 1, kKvHeads), kThreads, 0, stream>>>(
                 compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, device_position, slots, full);
@@ -594,6 +590,10 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         }
         trace->cache_slots = slots;
         trace->history = history;
+        if (page) {
+            trace->pages = s.page_list;
+            trace->page_count = std::min(s.sparse_top, position / kSparsePageTokens + 1);
+        }
     }
     error.clear();
     return true;
