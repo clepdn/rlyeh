@@ -139,6 +139,40 @@ kernel still reads the same bytes a little less efficiently than the CUDA-core
 kernel, which is why the flag stays off by default: it is 5-6x faster only once
 the working set is resident.
 
+## Per-group dispatch by residency (tried, rejected)
+
+The obvious next step is to dispatch per group: resident experts to the mma
+kernels, the rest to the CUDA-core kernels, in the same call behind the same
+flag. It was implemented (`MoeGroup::tensor_cores`, filled by
+`moe_build_groups`), measured, and reverted, because it never did any
+tensor-core work in the runtime:
+
+- **The residency flags were always zero.** The runtime's residency array is
+  only written by `promotions_idle()`, which publishes in-flight promotions;
+  nothing at load fills it, so `moe_build_groups` flagged 0 of 128 groups on
+  every layer (verified with a temporary audit of two visits). Deriving the flag
+  from the record address instead - a record is resident when the table serves it
+  from a cache slot rather than its mapped copy - also produced 0 of 128, so the
+  table itself was still pointing at mapped records for every expert at the time
+  the groups were built.
+- **The dispatch path cost 38% with zero groups flagged.** A 9,015-token prefill
+  ran at 209.8 tok/s with the flag off and 151.8 tok/s with it on. The launcher
+  sized its route-dimension grid from the caller's loose `max_count` (= tokens),
+  so at a 4,096-token page it launched 18 x 32 x 128 and 36 x 32 x 128 - 221k
+  launch-and-exit CTAs per visit, ~1.7 s per forward. Sizing that grid from the
+  kernels instead (one CTA per group and column tile, walking the group's route
+  tiles internally) removed most but not all of the gap.
+
+So the earlier sign that dispatch works - a mix of two arithmetics must land
+between its parts - was never real: the tensor-core kernels were idle, and the
+logit spread that run reported came from the handful of experts promoted *during*
+prefill, which the residency bookkeeping did flag mid-run.
+
+What a retry needs: a residency signal that is true at group-build time (the
+record addresses deserve a second look - either the table upload or the cache is
+not publishing what `table_host` says), and launch shapes that do not depend on
+`max_count`. Until then the flag stays a single-arithmetic opt-in.
+
 ## Accuracy
 
 FP16 operands, FP32 accumulate. Measured against the exact per-route projection
