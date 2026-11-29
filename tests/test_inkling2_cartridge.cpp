@@ -19,6 +19,7 @@
 namespace {
 
 using namespace strata::inkling2;
+using strata::GenerationOptions;
 using strata::ValidationResult;
 
 constexpr std::uint32_t kContext = 4096U;
@@ -148,6 +149,21 @@ TEST_CASE("cartridge layout is aligned, exact and chunk-free") {
     REQUIRE(cartridge_state_bytes(1024, fp16) ==
             layout.full_len + layout.window_len + layout.conv_len + layout.ffn_len);
     REQUIRE(cartridge_mount_bytes(1024, fp16) == cartridge_state_bytes(1024, fp16));
+
+    // The state blob is the four sections concatenated; the file puts each on a
+    // 4 KiB boundary after the header and tokens. Mixing the two is a heap
+    // overflow, so pin both here.
+    const auto state = cartridge_state_layout(1024, fp16);
+    REQUIRE(state.full_off == 0U);
+    REQUIRE(state.window_off == state.full_len);
+    REQUIRE(state.conv_off == state.window_off + state.window_len);
+    REQUIRE(state.ffn_off == state.conv_off + state.conv_len);
+    REQUIRE(state.total_bytes == cartridge_state_bytes(1024, fp16));
+    REQUIRE(state.ffn_off + state.ffn_len == state.total_bytes);
+    // The file offsets are larger by the header and token table (plus padding).
+    REQUIRE(layout.ffn_off > state.ffn_off);
+    REQUIRE(layout.ffn_off - state.ffn_off < kCartridgeAlignment * 4U);
+    REQUIRE(layout.total_bytes == layout.ffn_off + layout.ffn_len);
 }
 
 TEST_CASE("cartridge header round-trips and rejects what it cannot use") {
@@ -297,12 +313,28 @@ TEST_CASE("cartridge planner mounts the longest span it can and ends with a plai
     }
     REQUIRE(cursor == prompt.size());
 
-    // A cartridge at the very end leaves no logits, so it is prefilled instead.
+    // A cartridge that ends the prompt leaves no logits, so the planner falls
+    // back to the shorter span that does leave a tail -- not to a full prefill.
     std::vector<std::uint32_t> ending = longer;
     plan = index.plan(ending, 0U, 512U);
+    REQUIRE(plan.size() == 2U);
+    REQUIRE(plan[0].mount);
+    REQUIRE(plan[0].end == span.size());
+    REQUIRE(index.record(plan[0].cartridge).tokens == span);
+    REQUIRE(!plan[1].mount);
+    REQUIRE(plan[1].end == ending.size());
+
+    // With nothing shorter to fall back to, the whole span is prefilled.
+    const std::string solo = temporary_directory("solo");
+    const auto only = sequence(7000U, 900U);
+    write_test_cartridge(solo + "/only.cart", only, CartridgeGeometry{false, true});
+    CartridgeIndex one;
+    std::vector<std::string> solo_warnings;
+    REQUIRE(CartridgeIndex::load(solo, false, kContext, one, error, &solo_warnings));
+    plan = one.plan(only, 0U, 512U);
     REQUIRE(plan.size() == 1U);
     REQUIRE(!plan[0].mount);
-    REQUIRE(plan[0].end == ending.size());
+    std::filesystem::remove_all(solo);
 
     // From a later offset the prefix is untouched.
     std::vector<std::uint32_t> tail = sequence(1U, 300U);
@@ -345,6 +377,50 @@ TEST_CASE("rows-only cartridges need a window of live text after them") {
     REQUIRE(plan[0].mount);
     REQUIRE(plan[0].end == span.size());
     REQUIRE(plan[1].end == prompt.size());
+    std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("a no-rings mount is followed by a window of appended tokens, not another mount") {
+    const std::string directory = temporary_directory("barrier");
+    const auto first = sequence(3000U, 700U);
+    const auto second = sequence(4000U, 600U);
+    write_test_cartridge(directory + "/first.cart", first, CartridgeGeometry{false, false});
+    write_test_cartridge(directory + "/second.cart", second, CartridgeGeometry{false, false});
+    CartridgeIndex index;
+    std::string error;
+    std::vector<std::string> warnings;
+    REQUIRE(CartridgeIndex::load(directory, false, 8192U, index, error, &warnings));
+    REQUIRE(index.size() == 2U);
+
+    // first ++ second ++ 1024 plain: second would start inside first's rebuild
+    // window, so it is prefilled instead.
+    std::vector<std::uint32_t> prompt = first;
+    prompt.insert(prompt.end(), second.begin(), second.end());
+    prompt.insert(prompt.end(), 1024U, 9U);
+    auto plan = index.plan(prompt, 0U, 512U);
+    REQUIRE(plan.size() == 2U);
+    REQUIRE(plan[0].mount);
+    REQUIRE(plan[0].end == first.size());
+    REQUIRE(!plan[1].mount);
+    REQUIRE(plan[1].begin == first.size());
+    REQUIRE(plan[1].end == prompt.size());
+    REQUIRE(plan[1].tokens() >= CartridgeIndex::kWindowRebuildTokens);
+
+    // 1024 appended tokens between them: both mount, each with its own window.
+    std::vector<std::uint32_t> spaced = first;
+    spaced.insert(spaced.end(), 1024U, 9U);
+    spaced.insert(spaced.end(), second.begin(), second.end());
+    spaced.insert(spaced.end(), 1024U, 9U);
+    plan = index.plan(spaced, 0U, 512U);
+    REQUIRE(plan.size() == 4U);
+    REQUIRE(plan[0].mount);
+    REQUIRE(plan[0].end == first.size());
+    REQUIRE(!plan[1].mount);
+    REQUIRE(plan[1].tokens() == CartridgeIndex::kWindowRebuildTokens);
+    REQUIRE(plan[2].mount);
+    REQUIRE(plan[2].begin == first.size() + 1024U);
+    REQUIRE(!plan[3].mount);
+    REQUIRE(plan[3].tokens() == CartridgeIndex::kWindowRebuildTokens);
     std::filesystem::remove_all(directory);
 }
 
@@ -463,5 +539,109 @@ TEST_CASE("a planned prefill consumes exactly the prompt it replaces") {
         REQUIRE(prefiller.prefill(runtime, prompt, 0U, &mounted).ok());
         REQUIRE(runtime.position() == prompt.size());
     }
+    std::filesystem::remove_all(directory);
+}
+
+namespace {
+
+// A runtime that records the token stream it is given, so the sequence loop's
+// cartridge path can be checked without CUDA. Its logits always prefer token 3.
+class LoopRuntime {
+public:
+    [[nodiscard]] ValidationResult reset() {
+        consumed.clear();
+        mounts.clear();
+        resets += 1;
+        return {};
+    }
+    [[nodiscard]] ValidationResult append(std::span<const std::uint32_t> tokens) {
+        ValidationResult result;
+        if (tokens.empty()) {
+            result.errors.emplace_back("empty append");
+            return result;
+        }
+        consumed.insert(consumed.end(), tokens.begin(), tokens.end());
+        counts.push_back(static_cast<std::uint32_t>(tokens.size()));
+        return result;
+    }
+    [[nodiscard]] ValidationResult mount_cartridge(int, std::span<const std::byte>, std::uint32_t tokens,
+                                                   std::uint32_t at) {
+        ValidationResult result;
+        if (at != consumed.size()) {
+            result.errors.emplace_back("mount at the wrong position");
+            return result;
+        }
+        mounts.push_back({at, tokens});
+        consumed.insert(consumed.end(), tokens, 0U);
+        counts.push_back(0U);
+        return result;
+    }
+    [[nodiscard]] std::span<const float> logits() const noexcept { return logits_; }
+    [[nodiscard]] std::uint64_t sequence_state_bytes() const noexcept { return 0U; }
+    [[nodiscard]] ValidationResult save_sequence(std::span<std::byte>) const { return {}; }
+    [[nodiscard]] ValidationResult restore_sequence(std::span<const std::byte>, std::uint32_t) { return {}; }
+    [[nodiscard]] std::uint32_t position() const noexcept {
+        return static_cast<std::uint32_t>(consumed.size());
+    }
+
+    struct Mount {
+        std::uint32_t at{};
+        std::uint32_t tokens{};
+    };
+    std::vector<std::uint32_t> consumed;
+    std::vector<std::uint32_t> counts;
+    std::vector<Mount> mounts;
+    std::size_t resets{};
+    std::vector<float> logits_ = [] {
+        std::vector<float> row(64U, 0.0F);
+        row[3] = 10.0F;
+        return row;
+    }();
+};
+
+}  // namespace
+
+TEST_CASE("the sequence loop mounts cartridges, reports them and still decodes") {
+    const std::string directory = temporary_directory("loop");
+    const auto span = sequence(900U, 900U);
+    write_test_cartridge(directory + "/span.cart", span, CartridgeGeometry{false, true});
+    CartridgeIndex index;
+    std::string error;
+    std::vector<std::string> warnings;
+    REQUIRE(CartridgeIndex::load(directory, false, kContext, index, error, &warnings));
+    REQUIRE(index.size() == 1U);
+
+    std::vector<std::uint32_t> prompt = sequence(1U, 200U);
+    prompt.insert(prompt.end(), span.begin(), span.end());
+    prompt.insert(prompt.end(), {5U, 6U, 7U, 8U});
+
+    CartridgePrefiller prefiller(index, 512U);
+    LoopRuntime runtime;
+    SequenceLedger ledger;
+    PromptSnapshot no_snapshot(0U);
+    GenerationOptions generation;
+    generation.maximum_new_tokens = 2U;
+    generation.sampling = strata::greedy_sampling();
+    SequencePresentation presentation;
+    presentation.vocabulary = 64U;
+    presentation.keep_frames = true;
+    presentation.decode = [](std::uint32_t) { return strata::ParseResult<std::string>{"x", {}}; };
+    const auto result = generate_sequence(runtime, ledger, no_snapshot, prompt, generation, presentation, false,
+                                          strata::TokenStreamCallback{}, &prefiller);
+    REQUIRE(result.ok());
+    REQUIRE(runtime.mounts.size() == 1U);
+    REQUIRE(runtime.mounts[0].at == 200U);
+    REQUIRE(runtime.mounts[0].tokens == span.size());
+    // prefix, mount, suffix, then the two generated tokens.
+    REQUIRE(runtime.counts.size() == 4U);
+    REQUIRE(runtime.counts[0] == 200U);
+    REQUIRE(runtime.counts[1] == 0U);
+    REQUIRE(runtime.counts[2] == 4U);
+    REQUIRE(runtime.counts[3] == 1U);
+    REQUIRE(result.generated_token_ids == std::vector<std::uint32_t>({3U, 3U}));
+    REQUIRE(result.metrics.cartridge_tokens == span.size());
+    REQUIRE(result.metrics.reused_prompt_tokens.has_value());
+    REQUIRE(*result.metrics.reused_prompt_tokens == 0U);
+    REQUIRE(result.metrics.prefill_tokens == prompt.size() - span.size());
     std::filesystem::remove_all(directory);
 }

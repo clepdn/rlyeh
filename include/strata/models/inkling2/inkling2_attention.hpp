@@ -174,6 +174,28 @@ public:
     [[nodiscard]] bool restore_state(std::span<const std::byte> in, int sequence, int position,
                                      std::string& error);
 
+    // --- KV cartridges (docs/models/inkling2-cartridges.md) ----------------
+    // A cartridge is the state of a span written in the cartridge layout of
+    // inkling2_cartridge.hpp (full-visit rows for the span, the sliding visits'
+    // last min(tokens, 1024) rows ordered oldest first, and the short-conv
+    // history), and a mount writes it back at any position. The layout is
+    // chunk-free on purpose: the device ring has min(context, 1024 + chunk - 1)
+    // slots and the chunk is admitted per machine, so a slot-ordered window
+    // would not be portable.
+    [[nodiscard]] bool kv4() const noexcept;
+    // Bytes of cartridge_state_bytes(tokens, {kv4, rings}) for this object.
+    [[nodiscard]] std::size_t cartridge_bytes(int tokens, bool rings) const noexcept;
+    // Writes the span that ends at this sequence's position: `prefix` tokens
+    // were consumed before it, `tokens` are the span. Every visit must be at
+    // prefix + tokens.
+    [[nodiscard]] bool save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                      bool rings, std::string& error) const;
+    // Places a `tokens`-long cartridge span at position `at` (the sequence must
+    // be there). Rows the cartridges does not carry -- a rows-only window -- are
+    // left as the prefix left them, so the caller must prefill the window back.
+    [[nodiscard]] bool mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                       bool rings, std::string& error);
+
 private:
     struct State;
     State* state_{};

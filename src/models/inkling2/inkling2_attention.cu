@@ -1,5 +1,6 @@
 #include "strata/models/inkling2/inkling2_attention.hpp"
 
+#include "strata/models/inkling2/inkling2_cartridge.hpp"
 #include "strata/models/inkling2/inkling2_kv4.hpp"
 
 #include "strata/kernels/ggml_q8_0.hpp"
@@ -780,6 +781,196 @@ bool Inkling2Attention::restore_state(std::span<const std::byte> in, int sequenc
     }
     std::memcpy(s.next[index].data(), in.data() + offset, sizeof(int) * kAttentionVisits);
     s.usable = true;
+    error.clear();
+    return true;
+}
+
+
+// --- KV cartridges ---------------------------------------------------------
+//
+// Layout, sizes and the reasoning live in inkling2_cartridge.hpp; this is the
+// device side. Full visits are copied row-block for row-block (the ring is
+// context-sized, so a span at `at` never wraps). A sliding visit's window is
+// copied by age -- the last min(tokens, 1024) rows, oldest first -- and mapped
+// to slots at the mount position, which keeps a cartridge independent of the
+// chunk this machine admitted.
+
+bool Inkling2Attention::kv4() const noexcept {
+    if (!state_) return false;
+    for (int visit = 0; visit < kAttentionVisits; ++visit) {
+        if (state_->compressed[visit]) return true;
+    }
+    return false;
+}
+
+std::size_t Inkling2Attention::cartridge_bytes(int tokens, bool rings) const noexcept {
+    if (!state_ || tokens <= 0) return 0U;
+    return static_cast<std::size_t>(
+        cartridge_state_bytes(static_cast<std::uint32_t>(tokens), CartridgeGeometry{kv4(), rings}));
+}
+
+bool Inkling2Attention::save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                       bool rings, std::string& error) const {
+    if (!state_ || !state_->usable) {
+        error = "Inkling 2 attention: initialize before saving a cartridge";
+        return false;
+    }
+    const auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences || prefix < 0 || tokens <= 0 ||
+        prefix + tokens > s.context || out.size() != cartridge_bytes(tokens, rings)) {
+        error = "Inkling 2 attention: a cartridge needs a valid span and a matching buffer";
+        return false;
+    }
+    for (int visit = 0; visit < kAttentionVisits; ++visit) {
+        if (s.next[static_cast<std::size_t>(sequence)][visit] != prefix + tokens) {
+            error = "Inkling 2 attention: a cartridge is saved at a chunk boundary only";
+            return false;
+        }
+    }
+    const auto layout = cartridge_state_layout(static_cast<std::uint32_t>(tokens),
+                                               CartridgeGeometry{kv4(), rings});
+    const auto index = static_cast<std::size_t>(sequence);
+    const auto kv_base = index * s.cache_stride;
+    const auto kv4_base = index * s.kv4_stride;
+    const auto rows = static_cast<std::size_t>(tokens);
+    std::uint64_t cursor = layout.full_off;
+    for (int visit = 0; visit < kAttentionVisits; ++visit) {
+        if (!is_full(visit)) continue;
+        if (s.compressed[visit]) {
+            const auto bytes = rows * kCartridgeKv4RowBytes;
+            const auto* keys = s.keys4 + kv4_base + s.kv4_offsets[visit] +
+                               static_cast<std::size_t>(prefix) * kCartridgeKv4RowBytes;
+            const auto* values = s.values4 + kv4_base + s.kv4_offsets[visit] +
+                                 static_cast<std::size_t>(prefix) * kCartridgeKv4RowBytes;
+            if (!ok(cudaMemcpyAsync(out.data() + cursor, keys, bytes, cudaMemcpyDeviceToHost, s.stream),
+                    "copy compressed cartridge keys", error)) return false;
+            cursor += bytes;
+            if (!ok(cudaMemcpyAsync(out.data() + cursor, values, bytes, cudaMemcpyDeviceToHost, s.stream),
+                    "copy compressed cartridge values", error)) return false;
+            cursor += bytes;
+            continue;
+        }
+        const auto bytes = rows * kCartridgeRowBytes;
+        const auto* keys = s.keys + kv_base + s.cache_offsets[visit] + static_cast<std::size_t>(prefix) * kKv;
+        const auto* values = s.values + kv_base + s.cache_offsets[visit] + static_cast<std::size_t>(prefix) * kKv;
+        if (!ok(cudaMemcpyAsync(out.data() + cursor, keys, bytes, cudaMemcpyDeviceToHost, s.stream),
+                "copy cartridge keys", error)) return false;
+        cursor += bytes;
+        if (!ok(cudaMemcpyAsync(out.data() + cursor, values, bytes, cudaMemcpyDeviceToHost, s.stream),
+                "copy cartridge values", error)) return false;
+        cursor += bytes;
+    }
+    const auto window = static_cast<std::size_t>(layout.window_rows);
+    cursor = layout.window_off;
+    if (window > 0) {
+        for (int visit = 0; visit < kAttentionVisits; ++visit) {
+            if (is_full(visit)) continue;
+            const auto slots = static_cast<std::size_t>(s.slots[visit]);
+            const auto first = static_cast<std::size_t>(prefix + tokens - static_cast<int>(window)) % slots;
+            const auto run = std::min(window, slots - first);
+            for (int kv = 0; kv < 2; ++kv) {
+                const auto* ring = (kv == 0 ? s.keys : s.values) + kv_base + s.cache_offsets[visit];
+                if (!ok(cudaMemcpyAsync(out.data() + cursor, ring + first * kKv,
+                                        run * kCartridgeRowBytes, cudaMemcpyDeviceToHost, s.stream),
+                        "copy cartridge window", error)) return false;
+                cursor += run * kCartridgeRowBytes;
+                if (window > run) {
+                    if (!ok(cudaMemcpyAsync(out.data() + cursor, ring, (window - run) * kCartridgeRowBytes,
+                                            cudaMemcpyDeviceToHost, s.stream),
+                            "copy cartridge window wrap", error)) return false;
+                    cursor += (window - run) * kCartridgeRowBytes;
+                }
+            }
+        }
+    }
+    if (rings) {
+        if (!ok(cudaMemcpyAsync(out.data() + layout.conv_off, s.history + index * s.history_stride,
+                                static_cast<std::size_t>(layout.conv_len), cudaMemcpyDeviceToHost, s.stream),
+                "copy cartridge conv history", error)) return false;
+    }
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for the cartridge copy", error)) return false;
+    error.clear();
+    return true;
+}
+
+bool Inkling2Attention::mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                        bool rings, std::string& error) {
+    if (!state_) {
+        error = "Inkling 2 attention: initialize before mounting a cartridge";
+        return false;
+    }
+    auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences || tokens <= 0 || at < 0 || at + tokens > s.context ||
+        in.size() != cartridge_bytes(tokens, rings)) {
+        error = "Inkling 2 attention: a mounted cartridge needs a valid span and a matching buffer";
+        return false;
+    }
+    const auto layout = cartridge_state_layout(static_cast<std::uint32_t>(tokens),
+                                               CartridgeGeometry{kv4(), rings});
+    const auto index = static_cast<std::size_t>(sequence);
+    const auto kv_base = index * s.cache_stride;
+    const auto kv4_base = index * s.kv4_stride;
+    const auto rows = static_cast<std::size_t>(tokens);
+    const auto at_rows = static_cast<std::size_t>(at);
+    std::uint64_t cursor = layout.full_off;
+    for (int visit = 0; visit < kAttentionVisits; ++visit) {
+        if (!is_full(visit)) continue;
+        if (s.compressed[visit]) {
+            const auto bytes = rows * kCartridgeKv4RowBytes;
+            auto* keys = s.keys4 + kv4_base + s.kv4_offsets[visit] + at_rows * kCartridgeKv4RowBytes;
+            auto* values = s.values4 + kv4_base + s.kv4_offsets[visit] + at_rows * kCartridgeKv4RowBytes;
+            if (!ok(cudaMemcpyAsync(keys, in.data() + cursor, bytes, cudaMemcpyHostToDevice, s.stream),
+                    "mount compressed cartridge keys", error)) return false;
+            cursor += bytes;
+            if (!ok(cudaMemcpyAsync(values, in.data() + cursor, bytes, cudaMemcpyHostToDevice, s.stream),
+                    "mount compressed cartridge values", error)) return false;
+            cursor += bytes;
+            continue;
+        }
+        const auto bytes = rows * kCartridgeRowBytes;
+        auto* keys = s.keys + kv_base + s.cache_offsets[visit] + at_rows * kKv;
+        auto* values = s.values + kv_base + s.cache_offsets[visit] + at_rows * kKv;
+        if (!ok(cudaMemcpyAsync(keys, in.data() + cursor, bytes, cudaMemcpyHostToDevice, s.stream),
+                "mount cartridge keys", error)) return false;
+        cursor += bytes;
+        if (!ok(cudaMemcpyAsync(values, in.data() + cursor, bytes, cudaMemcpyHostToDevice, s.stream),
+                "mount cartridge values", error)) return false;
+        cursor += bytes;
+    }
+    const auto window = static_cast<std::size_t>(layout.window_rows);
+    cursor = layout.window_off;
+    if (window > 0) {
+        for (int visit = 0; visit < kAttentionVisits; ++visit) {
+            if (is_full(visit)) continue;
+            const auto slots = static_cast<std::size_t>(s.slots[visit]);
+            const auto first = static_cast<std::size_t>(at + tokens - static_cast<int>(window)) % slots;
+            const auto run = std::min(window, slots - first);
+            for (int kv = 0; kv < 2; ++kv) {
+                auto* ring = (kv == 0 ? s.keys : s.values) + kv_base + s.cache_offsets[visit];
+                if (!ok(cudaMemcpyAsync(ring + first * kKv, in.data() + cursor,
+                                        run * kCartridgeRowBytes, cudaMemcpyHostToDevice, s.stream),
+                        "mount cartridge window", error)) return false;
+                cursor += run * kCartridgeRowBytes;
+                if (window > run) {
+                    if (!ok(cudaMemcpyAsync(ring, in.data() + cursor, (window - run) * kCartridgeRowBytes,
+                                            cudaMemcpyHostToDevice, s.stream),
+                            "mount cartridge window wrap", error)) return false;
+                    cursor += (window - run) * kCartridgeRowBytes;
+                }
+            }
+        }
+    }
+    if (rings) {
+        if (!ok(cudaMemcpyAsync(s.history + index * s.history_stride, in.data() + layout.conv_off,
+                                static_cast<std::size_t>(layout.conv_len), cudaMemcpyHostToDevice, s.stream),
+                "mount cartridge conv history", error)) return false;
+    }
+    std::array<int, kAttentionVisits> positions{};
+    positions.fill(at + tokens);
+    if (!ok(cudaMemcpyAsync(s.positions + index * kAttentionVisits, positions.data(), sizeof(positions),
+                            cudaMemcpyHostToDevice, s.stream), "mount cartridge positions", error)) return false;
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for the cartridge mount", error)) return false;
+    s.next[index].fill(at + tokens);
     error.clear();
     return true;
 }

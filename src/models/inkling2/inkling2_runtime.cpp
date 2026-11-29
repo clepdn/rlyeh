@@ -636,6 +636,63 @@ ValidationResult Inkling2Runtime::restore_sequence(int slot, std::span<const std
     return {};
 }
 
+std::uint64_t Inkling2Runtime::cartridge_bytes(std::uint32_t tokens, bool rings) const noexcept {
+    if (!state_ || tokens == 0U) return 0U;
+    return state_->device.cartridge_bytes(static_cast<int>(tokens), rings);
+}
+
+ValidationResult Inkling2Runtime::save_cartridge(std::span<std::byte> out, std::uint32_t prefix,
+                                                 std::uint32_t tokens, bool rings) const {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    std::string error;
+    // const_cast: the device copy only reads the sequence, but it synchronizes
+    // the runtime's stream, which is not a const operation on it.
+    if (!const_cast<State&>(*state_).device.save_cartridge(
+            out, 0, static_cast<int>(prefix), static_cast<int>(tokens), rings, error)) {
+        return failure(std::move(error));
+    }
+    return {};
+}
+
+ValidationResult Inkling2Runtime::mount_cartridge(int slot, std::span<const std::byte> in,
+                                                  std::uint32_t tokens, std::uint32_t at) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    if (tokens == 0U ||
+        static_cast<std::uint64_t>(at) + tokens > static_cast<std::uint64_t>(s.options.context)) {
+        return failure("Inkling 2: a cartridge span does not fit the context");
+    }
+    if (s.slot_position[static_cast<std::size_t>(slot)] != at) {
+        return failure("Inkling 2: a cartridge mounts at the slot's current position");
+    }
+    // The buffer's size says whether the cartridge carries its sliding window
+    // and conv histories; anything else is refused rather than guessed at.
+    const auto with_rings = cartridge_bytes(tokens, true);
+    const auto rows_only = cartridge_bytes(tokens, false);
+    bool rings{};
+    if (in.size() == with_rings) {
+        rings = true;
+    } else if (in.size() == rows_only) {
+        rings = false;
+    } else {
+        return failure("Inkling 2: a cartridge buffer does not match its span "
+                       "(" + std::to_string(in.size()) + " bytes for " + std::to_string(tokens) + " tokens)");
+    }
+    s.failed = true;
+    std::string error;
+    if (!s.device.mount_cartridge(in, slot, static_cast<int>(tokens), static_cast<int>(at), rings, error)) {
+        return failure(std::move(error));
+    }
+    s.slot_position[static_cast<std::size_t>(slot)] = at + tokens;
+    // A mount computes no logits.
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 0;
+    s.failed = false;
+    return {};
+}
+
 std::span<const float> Inkling2Runtime::logits() const noexcept { return logits(0); }
 
 std::span<const float> Inkling2Runtime::logits(int slot) const noexcept {

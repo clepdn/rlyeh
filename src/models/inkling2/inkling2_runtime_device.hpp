@@ -137,6 +137,17 @@ public:
                                         std::string& error);
     [[nodiscard]] bool restore_sequence(std::span<const std::byte> in, int position, int sequence,
                                         std::string& error);
+    // --- KV cartridges (docs/models/inkling2-cartridges.md) -----------------
+    // The same state as save_sequence/restore_sequence, but written in the
+    // cartridge layout of inkling2_cartridge.hpp (a span's full-attention rows,
+    // its sliding window ordered by age, and the two conv histories) so it can
+    // be pasted at a position other than the one it was built at.
+    [[nodiscard]] bool kv4() const noexcept;
+    [[nodiscard]] std::size_t cartridge_bytes(int tokens, bool rings) const noexcept;
+    [[nodiscard]] bool save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                      bool rings, std::string& error);
+    [[nodiscard]] bool mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                       bool rings, std::string& error);
     [[nodiscard]] bool forward(const RuntimeWeights& w, int position,
                                std::span<const std::uint32_t> tokens, std::span<float> logits,
                                const ResidualTrace& trace, std::string& error);

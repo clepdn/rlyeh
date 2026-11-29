@@ -84,15 +84,15 @@ of the serving path is unchanged.
   `at .. at+length-1` with no wrap (the planner guarantees
   `at + length <= context`). That is one host-to-device copy per visit (two
   with `kv4`, K and V).
-- **Sliding visits.** The cartridge window is ordered by *age*, not by slot,
-  because the device ring has `min(context, 1024 + chunk - 1)` slots and the
-  chunk is admitted per machine (it may be halved at load for VRAM). Window
-  entry `d = 0..W-1` is the row of position `length - 1 - d`, and after the
-  mount that row must sit at slot `(at + length - 1 - d) % slots`. In slot order
-  that is one or two contiguous runs, so a mount is at most four copies per
-  visit and is **independent of the build machine's chunk**. Storing the window
-  age-ordered is what makes a cartridge portable between a 1024-token build and
-  a 512-token runtime.
+- **Sliding visits.** The cartridge window is ordered by *age*, oldest first,
+  not by slot, because the device ring has `min(context, 1024 + chunk - 1)` slots
+  and the chunk is admitted per machine (it may be halved at load for VRAM).
+  Window entry `d = 0..W-1` (`W = min(length, 1024)`) is the row of position
+  `length - W + d`, and after the mount that row must sit at slot
+  `(at + length - W + d) % slots`. In slot order that is one or two contiguous
+  runs, so a mount is at most four copies per visit and is **independent of the
+  build machine's chunk**. Storing the window age-ordered is what makes a
+  cartridge portable between a 1024-token build and a 512-token runtime.
 - **Conv histories.** Copied verbatim: a width-4 conv's state is the last three
   taps of each channel, which is position-independent.
 - **Positions.** Every visit's device position counter is set to `at + length`,
@@ -190,10 +190,15 @@ format, the index and the planner, with no CUDA in them so
    the context) is ignored with a warning; its state is never read.
 2. **Match.** The planner walks the prompt's token ids and, at each position,
    tries the cartridges whose first four tokens hash to the same bucket,
-   verifying the full span. It takes the **leftmost-longest** match of at least
-   `--cartridge-min-tokens` (default 512) tokens, and repeats. Matches are on
-   tokens, so the harness's framing (line numbers, fences, JSON escaping) is
-   either present in the cartridge or not — never half-matched.
+   verifying the full span, longest first. It takes the **leftmost-longest**
+   match of at least `--cartridge-min-tokens` (default 512) tokens that the
+   context and the rebuild rule allow, and repeats; a longest match that cannot
+   be used does not hide a shorter usable one. Matches are on tokens, so the
+   harness's framing (line numbers, fences, JSON escaping) is either present in
+   the cartridge or not — never half-matched. The tokenizer encodes the text
+   after a control token as its own byte segment, so a file packed behind the
+   tool frame's `<|content_text|>` tokenizes exactly as it does inside a
+   request: the frame is what makes a byte-identical match possible at all.
 3. **Plan.** The result is a list of `Plain[a,b)` and `Mount(i at at)` segments.
    A mount needs `position() == at`; a plain run is one `append`. Two cartridges
    may abut (one mount ends exactly where the next begins) and the same

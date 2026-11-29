@@ -111,6 +111,24 @@ struct CartridgeLayout {
 };
 
 [[nodiscard]] CartridgeLayout cartridge_layout(std::uint32_t tokens, CartridgeGeometry geometry);
+
+// Offsets inside the state blob: the four non-token sections concatenated with
+// NO alignment padding. That is what a save fills and a mount reads; the file's
+// section offsets are different because every section there starts on a 4 KiB
+// boundary (the header and token table come first). Mixing the two is a heap
+// overflow, so the device code uses this type only.
+struct CartridgeStateLayout {
+    std::uint64_t full_off{}, full_len{};
+    std::uint64_t window_off{}, window_len{};
+    std::uint64_t conv_off{}, conv_len{};
+    std::uint64_t ffn_off{}, ffn_len{};
+    std::uint64_t total_bytes{};
+    // Rows of the window section per sliding visit: min(tokens, 1024), or 0.
+    std::uint32_t window_rows{};
+};
+
+[[nodiscard]] CartridgeStateLayout cartridge_state_layout(std::uint32_t tokens,
+                                                          CartridgeGeometry geometry);
 // Bytes of the state sections alone (everything after the tokens): what a mount
 // reads and writes.
 [[nodiscard]] std::uint64_t cartridge_state_bytes(std::uint32_t tokens, CartridgeGeometry geometry);
@@ -204,10 +222,11 @@ public:
     [[nodiscard]] std::uint32_t context() const noexcept { return context_; }
 
     // Greedy leftmost-longest plan over `prompt[from..]`. Every mount is at a
-    // position its own length and the context allow, every no-rings mount has
-    // `window_rebuild_tokens` prefilled tokens after it, and the plan always
-    // ends with a non-empty plain run so the request has logits at its last
-    // position. No match yields one plain segment covering [from, prompt.size()).
+    // position its own length and the context allow; every no-rings mount is
+    // followed by `kWindowRebuildTokens` tokens that are actually prefilled (no
+    // other mount starts inside that window, because a mount writes no sliding
+    // rows and so rebuilds nothing); and the plan always ends with a non-empty
+    // plain run so the request has logits at its last position. No match yields one plain segment covering [from, prompt.size()).
     [[nodiscard]] std::vector<CartridgeSegment> plan(std::span<const std::uint32_t> prompt,
                                                      std::size_t from, std::size_t minimum_tokens) const;
 
@@ -215,8 +234,11 @@ public:
     static constexpr std::size_t kWindowRebuildTokens = kCartridgeWindowRows;
 
 private:
-    // Longest cartridge starting at prompt[i], or npos.
-    [[nodiscard]] std::size_t match_at(std::span<const std::uint32_t> prompt, std::size_t i) const;
+    // Every cartridge that starts at prompt[i], longest first, appended to
+    // `out` (which is cleared). The planner walks these in order so a longest
+    // match that cannot be used does not hide a shorter usable one.
+    void match_candidates(std::span<const std::uint32_t> prompt, std::size_t i,
+                          std::vector<std::size_t>& out) const;
 
     std::vector<CartridgeRecord> records_;
     // First four token ids -> record indices, so the per-position walk is a

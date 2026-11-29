@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sys/types.h>
 #include <system_error>
 
 namespace strata::inkling2 {
@@ -17,22 +18,30 @@ constexpr std::array<char, 4> kMagic{'S', 'T', 'R', 'K'};
     return (value + alignment - 1U) / alignment * alignment;
 }
 
+// The format is little-endian on disk whatever the host is. The FP16/F32 state
+// sections are written by the device, which is little-endian everywhere this
+// runs; keeping the header and token table explicit makes the file portable
+// without a byte-swapped tail.
 void put_u32(std::byte* dst, std::uint32_t value) noexcept {
-    std::memcpy(dst, &value, sizeof(value));
+    for (int i = 0; i < 4; ++i) dst[i] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
 }
 void put_u64(std::byte* dst, std::uint64_t value) noexcept {
-    std::memcpy(dst, &value, sizeof(value));
+    for (int i = 0; i < 8; ++i) dst[i] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
 }
 [[nodiscard]] std::uint32_t get_u32(const std::byte* src) noexcept {
-    std::uint32_t value{};
-    std::memcpy(&value, src, sizeof(value));
+    std::uint32_t value = 0U;
+    for (int i = 0; i < 4; ++i) value |= static_cast<std::uint32_t>(src[i]) << (8 * i);
     return value;
 }
 [[nodiscard]] std::uint64_t get_u64(const std::byte* src) noexcept {
-    std::uint64_t value{};
-    std::memcpy(&value, src, sizeof(value));
+    std::uint64_t value = 0U;
+    for (int i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(src[i]) << (8 * i);
     return value;
 }
+void put_tokens(std::byte* dst, std::span<const std::uint32_t> tokens) noexcept {
+    for (std::size_t i = 0; i < tokens.size(); ++i) put_u32(dst + 4U * i, tokens[i]);
+}
+[[nodiscard]] std::uint32_t get_token(const std::byte* src) noexcept { return get_u32(src); }
 
 // FNV-1a over raw bytes, stable across builds (the cache key).
 [[nodiscard]] std::uint64_t fnv1a(const void* data, std::size_t bytes) noexcept {
@@ -48,7 +57,8 @@ void put_u64(std::byte* dst, std::uint64_t value) noexcept {
 }
 
 [[nodiscard]] std::size_t read_at(std::FILE* file, void* dst, std::size_t bytes, std::uint64_t offset) {
-    if (std::fseek(file, static_cast<long>(offset), SEEK_SET) != 0) return 0U;
+    // fseeko takes off_t, which is 64-bit here; a cartridge can exceed 2 GiB.
+    if (::fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) return 0U;
     return std::fread(dst, 1, bytes, file);
 }
 
@@ -78,9 +88,24 @@ CartridgeLayout cartridge_layout(std::uint32_t tokens, CartridgeGeometry geometr
     return layout;
 }
 
+CartridgeStateLayout cartridge_state_layout(std::uint32_t tokens, CartridgeGeometry geometry) {
+    const auto file = cartridge_layout(tokens, geometry);
+    CartridgeStateLayout state;
+    state.full_off = 0U;
+    state.full_len = file.full_len;
+    state.window_off = state.full_off + state.full_len;
+    state.window_len = file.window_len;
+    state.conv_off = state.window_off + state.window_len;
+    state.conv_len = file.conv_len;
+    state.ffn_off = state.conv_off + state.conv_len;
+    state.ffn_len = file.ffn_len;
+    state.total_bytes = state.ffn_off + state.ffn_len;
+    state.window_rows = file.window_rows;
+    return state;
+}
+
 std::uint64_t cartridge_state_bytes(std::uint32_t tokens, CartridgeGeometry geometry) {
-    const auto layout = cartridge_layout(tokens, geometry);
-    return layout.full_len + layout.window_len + layout.conv_len + layout.ffn_len;
+    return cartridge_state_layout(tokens, geometry).total_bytes;
 }
 
 std::uint64_t cartridge_mount_bytes(std::uint32_t tokens, CartridgeGeometry geometry) {
@@ -186,12 +211,15 @@ bool read_cartridge(const std::string& path, CartridgeRecord& record, std::strin
         error += " (" + path + ")";
         return false;
     }
-    std::vector<std::uint32_t> tokens(header.tokens);
     const auto layout = cartridge_layout(header.tokens, header.geometry());
-    if (read_at(file, tokens.data(), tokens.size() * sizeof(std::uint32_t), layout.tokens_off) !=
-        tokens.size() * sizeof(std::uint32_t)) {
+    std::vector<std::byte> token_bytes(static_cast<std::size_t>(layout.tokens_len));
+    if (read_at(file, token_bytes.data(), token_bytes.size(), layout.tokens_off) != token_bytes.size()) {
         error = "cartridge: truncated token section in " + path;
         return false;
+    }
+    std::vector<std::uint32_t> tokens(header.tokens);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = get_token(token_bytes.data() + 4U * i);
     }
     if (cartridge_token_hash(tokens) != header.token_hash) {
         error = "cartridge: token hash mismatch in " + path;
@@ -263,14 +291,16 @@ bool write_cartridge(const std::string& path, const CartridgeHeader& header,
     bool ok = true;
     auto write_section = [&](const void* data, std::size_t bytes, std::uint64_t offset) {
         if (!ok || bytes == 0U) return;
-        if (std::fseek(file, static_cast<long>(offset), SEEK_SET) != 0 ||
+        if (::fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0 ||
             std::fwrite(data, 1, bytes, file) != bytes) {
             ok = false;
         }
     };
     const auto header_bytes = header.encode();
     write_section(header_bytes.data(), header_bytes.size(), 0);
-    write_section(tokens.data(), tokens.size() * sizeof(std::uint32_t), layout.tokens_off);
+    std::vector<std::byte> token_bytes(static_cast<std::size_t>(layout.tokens_len));
+    put_tokens(token_bytes.data(), tokens);
+    write_section(token_bytes.data(), token_bytes.size(), layout.tokens_off);
     std::size_t offset = 0U;
     const std::pair<std::uint64_t, std::uint64_t> sections[] = {
         {layout.full_off, layout.full_len},
@@ -364,22 +394,23 @@ bool CartridgeIndex::load(const std::string& directory, bool kv4, std::uint32_t 
     return true;
 }
 
-std::size_t CartridgeIndex::match_at(std::span<const std::uint32_t> prompt, std::size_t i) const {
-    if (i + 4U > prompt.size()) return std::string::npos;
+void CartridgeIndex::match_candidates(std::span<const std::uint32_t> prompt, std::size_t i,
+                                      std::vector<std::size_t>& out) const {
+    out.clear();
+    if (i + 4U > prompt.size()) return;
     const auto key = fnv1a(prompt.data() + i, 4U * sizeof(std::uint32_t));
     auto it = std::lower_bound(buckets_.begin(), buckets_.end(), key,
                                [](const auto& lhs, std::uint64_t rhs) { return lhs.first < rhs; });
-    if (it == buckets_.end() || it->first != key) return std::string::npos;
-    std::size_t best = std::string::npos;
-    std::size_t best_tokens = 0U;
+    if (it == buckets_.end() || it->first != key) return;
     for (const auto candidate : it->second) {
         const auto& tokens = records_[candidate].tokens;
-        if (tokens.size() <= best_tokens || i + tokens.size() > prompt.size()) continue;
+        if (i + tokens.size() > prompt.size()) continue;
         if (!std::equal(tokens.begin(), tokens.end(), prompt.begin() + static_cast<std::ptrdiff_t>(i))) continue;
-        best = candidate;
-        best_tokens = tokens.size();
+        out.push_back(candidate);
     }
-    return best;
+    std::sort(out.begin(), out.end(), [&](std::size_t a, std::size_t b) {
+        return records_[a].tokens.size() > records_[b].tokens.size();
+    });
 }
 
 std::vector<CartridgeSegment> CartridgeIndex::plan(std::span<const std::uint32_t> prompt, std::size_t from,
@@ -388,26 +419,44 @@ std::vector<CartridgeSegment> CartridgeIndex::plan(std::span<const std::uint32_t
     if (from >= prompt.size()) return segments;
     std::size_t plain_start = from;
     std::size_t i = from;
+    // A no-rings mount writes no sliding rows, so the next 1024 positions must
+    // be appended rather than mounted; this is the earliest a later mount may
+    // start.
+    std::size_t mountable_from = from;
+    std::vector<std::size_t> candidates;
     while (i < prompt.size()) {
-        const auto candidate = match_at(prompt, i);
-        if (candidate == std::string::npos) {
+        if (i < mountable_from) {
             ++i;
             continue;
         }
-        const auto& record = records_[candidate];
-        const std::size_t length = record.tokens.size();
-        const bool rings = record.header.geometry().rings;
-        // A mount must fit the context, leave the request with at least one
-        // prefilled token after it (logits), and -- without rings -- leave
-        // enough live tokens after it to rebuild the sliding window.
-        const bool fits = length >= minimum_tokens && i + length <= context_ && i + length < prompt.size();
-        const bool rebuilds = rings || prompt.size() - (i + length) >= kWindowRebuildTokens;
-        if (!fits || !rebuilds) {
+        match_candidates(prompt, i, candidates);
+        std::size_t chosen = std::string::npos;
+        std::size_t length = 0U;
+        bool rings = false;
+        for (const auto candidate : candidates) {
+            const auto& record = records_[candidate];
+            const auto candidate_length = record.tokens.size();
+            const auto candidate_rings = record.header.geometry().rings;
+            // A mount must fit the context, leave the request with at least one
+            // prefilled token after it (logits), and -- without rings -- leave
+            // enough appended tokens after it to rebuild the sliding window.
+            const bool fits = candidate_length >= minimum_tokens && i + candidate_length <= context_ &&
+                              i + candidate_length < prompt.size();
+            const bool rebuilds = candidate_rings ||
+                                  prompt.size() - (i + candidate_length) >= kWindowRebuildTokens;
+            if (!fits || !rebuilds) continue;
+            chosen = candidate;
+            length = candidate_length;
+            rings = candidate_rings;
+            break;
+        }
+        if (chosen == std::string::npos) {
             ++i;
             continue;
         }
         if (i > plain_start) segments.push_back({false, plain_start, i, 0U});
-        segments.push_back({true, i, i + length, candidate});
+        segments.push_back({true, i, i + length, chosen});
+        if (!rings) mountable_from = i + length + kWindowRebuildTokens;
         i += length;
         plain_start = i;
     }

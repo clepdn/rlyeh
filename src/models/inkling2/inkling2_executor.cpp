@@ -1,6 +1,8 @@
 #include "inkling2_batch.hpp"
 #include "inkling2_sequence.hpp"
 
+#include "strata/models/inkling2/inkling2_cartridge.hpp"
+
 #include "strata/engine/model_executor.hpp"
 #include "strata/engine/runtime_support.hpp"
 #include "strata/models/inkling2/inkling2_chat.hpp"
@@ -113,6 +115,37 @@ public:
         // A fresh runtime holds no history, whatever the previous executor did.
         ledger_.invalidate();
         continuation_ = cfg.enable_incremental_kv_continuation;
+        // KV cartridges (docs/models/inkling2-cartridges.md): opt-in through the
+        // directory of `*.cart` files, and off with --batch-slots > 1 because a
+        // batch slot would need its own cartridge reads inside the generation
+        // thread.
+        if (const char* directory = std::getenv("STRATA_INKLING2_CARTRIDGES"); directory && *directory) {
+            std::size_t minimum = 512U;
+            if (const char* tokens = std::getenv("STRATA_INKLING2_CARTRIDGE_MIN_TOKENS"); tokens && *tokens) {
+                char* end{};
+                const unsigned long value = std::strtoul(tokens, &end, 10);
+                if (end != tokens && *end == '\0') minimum = static_cast<std::size_t>(value);
+            }
+            inkling2::CartridgeIndex index;
+            std::string error;
+            std::vector<std::string> warnings;
+            const bool kv4 = runtime_.options().kv4;
+            if (!inkling2::CartridgeIndex::load(directory, kv4, context_, index, error, &warnings)) {
+                std::cerr << "[inkling2] cartridges: " << error << '\n';
+            } else {
+                for (const auto& warning : warnings) std::cerr << "[inkling2] cartridges: " << warning << '\n';
+                if (scheduler_) {
+                    std::cerr << "[inkling2] cartridges: ignored while continuous batching holds the device\n";
+                } else if (!index.empty()) {
+                    cartridges_ = std::make_unique<inkling2::CartridgePrefiller>(std::move(index), minimum);
+                    if (cfg.verbose || cfg.load_progress) {
+                        std::cerr << "[inkling2] cartridges: " << cartridges_->index().size()
+                                  << " spans from " << directory << " (minimum "
+                                  << cartridges_->minimum_tokens() << " tokens)\n";
+                    }
+                }
+            }
+        }
         return {};
     }
 
@@ -166,7 +199,7 @@ public:
             return scheduler_->pump(ticket, on_token);
         }
         return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
-                                           presentation, continuation_, on_token);
+                                           presentation, continuation_, on_token, cartridges_.get());
     }
 
 private:
@@ -199,6 +232,9 @@ private:
     // Present when the runtime holds several slots: the admission queue and the
     // generation thread that shares one batched decode step between requests.
     std::unique_ptr<inkling2::BatchScheduler<inkling2::Inkling2Runtime>> scheduler_;
+    // Precomputed spans for the parts of a prompt a cartridge covers; null when
+    // the directory is unset or empty. Not shared between executors.
+    std::unique_ptr<inkling2::CartridgePrefiller> cartridges_;
     bool continuation_{true};
     std::uint32_t context_{};
 };
