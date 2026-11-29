@@ -179,6 +179,24 @@ Measured on the real checkpoint with the 3k-token long-context gate
 | prefill logit max abs / rel-L2 vs the default CUDA path | 0.220 / 0.0020 | 0.693 / 0.0072 |
 | greedy top-1 agreement with the golden trajectory | 17/17 | 17/17 |
 
+What the smaller ring buys, measured on an RTX 2080 SUPER (8 GiB) with
+`strata-chat --model-type inkling2 --devices 0 --max-new 64 --temperature 0`,
+one turn per run, expert arena from free VRAM after the reserve:
+
+| Context / prompt | KV mode | attention + KV | expert arena | prefill tok/s | decode tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 34,816 / 32,816 tok | exact FP16 | 1.60 GiB (full visits 1.06) | 1.63 GiB, 376 slots | 181.25 | 26.65 |
+| 34,816 / 32,816 tok | `STRATA_INKLING2_KV4=1` | 858 MiB (full visits 306) | 2.32 GiB, 537 slots | 172.49 | 28.13 |
+| 131,072 / 105,156 tok | exact FP16 | refused at admission: the context does not fit | - | - | - |
+| 131,072 / 105,156 tok | `STRATA_INKLING2_KV4=1` | 1.66 GiB (full visits 1.13) | 1.60 GiB, 370 slots | 163.75 | 20.38 |
+
+At 32k the four-bit ring frees ~0.8 GiB of VRAM, the arena grows 42% and
+decode is 5.6% faster; prefill is 4.8% slower, because each stored row is now
+rotated and quantized. At 128k the exact path does not fit on an 8 GiB card at
+all (the eight full-attention rings alone are 4.29 GiB), while the compressed
+cache runs with 1.66 GiB of attention and KV. The 128k prompt is the 32k
+public-domain Alice text repeated to ~105k tokens.
+
 The gate's own caps still pass with the compressed cache, so its errors stay
 inside the envelope the runtime already ships. A multi-token full visit stages
 each dequantized row into the tensor-core tile's binary16, which is a further

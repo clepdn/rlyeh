@@ -350,7 +350,7 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
                 // is on.
                 const std::uint64_t full_rows = 8ULL * options.context;
                 s->totals.full_kv_bytes = options.kv4
-                    ? full_rows * kAttentionKvHeads * kKv4VectorBytes
+                    ? 2U * full_rows * kAttentionKvHeads * kKv4VectorBytes
                     : full_rows * (kAttentionKvHeads * kAttentionHeadSize) * 2 * sizeof(std::uint16_t);
                 options.chunk = page;
                 break;
