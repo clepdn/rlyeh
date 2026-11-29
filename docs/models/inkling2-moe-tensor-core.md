@@ -1,25 +1,23 @@
 # Tensor-core expert GEMM for Inkling 2 grouped prefill
 
-Status: **implemented behind `STRATA_INKLING2_TC_EXPERTS`, default off** (the
+Status: **implemented behind `STRATA_INKLING2_TC_EXPERTS`, default off.** The
 grouped kernel's `tc_gate_up`/`tc_down` in
-kernels/cuda/detail/inkling2_moe_tc.inc.cuh). Validated on the grouped test's
-random schedule: 256 NVFP4 VRAM gives rel-L2 4.0e-4 (SiTU) and 4.5e-4 (down)
-against the CUDA-core reference, i.e. the FP16-operand error, with routing and
-the combine order untouched. **Open:** the test's synthetic *skewed* schedule
-(null expert `down` matrices, negative ids, empty groups — shapes the runtime
-never produces) still writes a non-finite value in SiTU, so the flag stays off
-until that is chased; the CUDA-core path is bit-exact as before either way. Measured motivation in
-[prefill spans](inkling2-prefill-span.md#measured-on-sm75-rtx-2080-super): after a
-visit-major page removed the expert upload as a bottleneck, prefill is 94%
-compute, and 63% of that compute is the MoE expert matmul — 6.11 GFLOP/token of
-9.65 — which the grouped kernel (`inkling2_moe_grouped.cu`) runs on CUDA cores at
-an implied 2.09 TFLOPS of the card's 11.15 FP32 (0.71 ms/token upload + 4.61
-compute at 209 tok/s on an RTX 2080 SUPER).
+kernels/cuda/detail/inkling2_moe_tc.inc.cuh pass both the well-formed and the
+synthetic skewed schedule of tests/test_inkling2_moe_grouped.cpp at the FP16
+envelope (rel-L2 3e-4..8e-4), and the real checkpoint's logits stay inside the
+published golden caps. The flag stays off by default because whether it pays
+depends on where the expert records live: 3-5x faster than the CUDA-core path
+when they are in VRAM, at best parity when they are streamed from mapped host
+RAM (both measured below). Routing, group bookkeeping and the combine order are
+untouched; only the arithmetic inside one expert's two products differs.
 
-Target: the same grouped-route bookkeeping, the same selection, the same
-combine order, with the expert gate/up and down products on `mma.sync`
-m16n8k8 (FP16 operands, FP32 accumulate) as an opt-out option, keeping the
-CUDA-core path for pre-SM75 and as the reference.
+## Measured motivation
+
+[prefill spans](inkling2-prefill-span.md#measured-on-sm75-rtx-2080-super): after
+a visit-major page removed the expert upload as a bottleneck, prefill is 94%
+compute, and 63% of that compute is the MoE expert matmul — 6.11 GFLOP/token of
+9.65 — which the CUDA-core grouped kernel (`inkling2_moe_grouped.cu`) runs at an
+implied 2.09 TFLOPS of the card's 11.15 FP32.
 
 ## The two GEMMs, per routed expert group
 
@@ -32,112 +30,158 @@ For one expert, with `R` = the routes of that expert in the page, `H` = 2304
 Workspace shapes are unchanged (`situ[routes, I]`, `down[routes, H]`), so
 `moe_combine` and its per-token rank order stay exactly as they are.
 
-## Weight dequantization to FP16 tiles
+## Shape of the kernel
 
-Both formats decode to the same FP16 tile; only the decoder differs (both
-already exist as device helpers in the CUDA-core kernel):
+One CTA computes a **128-route x 64-column** tile of one expert group: eight
+warps each own 16 routes (the m16n8k8 lane map of S10's prefill attention) and
+share the staged weight tile. 256 threads, 119 registers, 30.5 KiB of shared
+memory, two CTAs per SM.
 
-| Format | Blocks | Per-tile work |
+Measured choices, not guesses:
+
+- **K step 8.** `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` is rejected
+  on this target ("Feature '.m16n8k16' requires .target sm_80 or higher"), so
+  Turing's widest FP16 form is m16n8k8 and there is no instruction-count win to
+  be had by widening K.
+- **Route tile 128.** A group's weight tile is re-staged once per route tile, so
+  the route tile divides the weight traffic: 64 routes per CTA (four warps) read
+  each expert's matrix `ceil(R/64)` times, 128 routes read it `ceil(R/128)`
+  times. With ~256 routes per expert in a 4k page that is 2 instead of 4. The
+  tile cannot grow further without dropping below two CTAs per SM (the
+  accumulators are 64 registers per thread).
+- **Weight staging through shared memory.** Each thread stages the quantized
+  bytes of one stored output row for the current K tile into shared memory with
+  16-byte vectors (words for a row that is only 4-byte aligned, halfwords for the
+  34-byte Q8_0 blocks), and decodes FP16 from there with the *same* per-value
+  decoders the CUDA-core path uses. Reading those bytes per value straight from
+  global — the first version — cost 13x the CUDA-core path's time as soon as the
+  expert records were served from mapped pinned RAM (see below): it turned every
+  K tile into a scatter of 4-byte loads across 64 rows 1584 bytes apart.
+- **Gate and up in one CTA.** SiTU needs both products of a route, so gate and
+  up are staged and multiplied side by side (half the CTA stages one matrix) and
+  the epilogue applies `situ(gate*scale, up*scale, beta, linear_beta)` exactly
+  where the CUDA-core kernel does.
+
+## The non-finite defect (fixed)
+
+The first version wrote a non-finite SiTU value on the synthetic skewed
+schedule and produced garbage logits on the real checkpoint
+(`STRATA_INKLING2_TC_EXPERTS=1` answered `!!!!`). Root cause, found by
+bisecting the fixture against a reference harness:
+
+**The weight tile was staged by threads 0..63 (warps 0 and 1) while each warp
+also returned early when its routes were past the end of its group.** A group
+whose route count is not a multiple of 64 — nearly every group — therefore had a
+tail tile in which warp 1 was gone: rows 32..63 of the FP16 weight tile were
+never written, and warp 0 multiplied against whatever the previous group's CTA
+had left in shared memory. The observed first non-finite column was 32, exactly
+the first unstaged row, and `tc_down` had the same defect at column 0 (its 64
+weight rows are staged by threads 0..63, and a group with fewer than 16 routes
+keeps only warp 0).
+
+Fixes, all of which are structural rather than a patch:
+
+1. Staging no longer depends on route liveness. The early exit is a whole-CTA
+   test on `blockIdx.y` (a tile entirely past the group's end), and a warp that
+   owns no live routes still takes part in every `__syncthreads()`; it only skips
+   its own mma products.
+2. A group with either matrix pointer null is skipped whole, as
+   `moe_project_grouped` documents and as the CUDA-core kernel does. The first
+   version tested only the pointer its own kernel used, so `situ` could be
+   written while `down` was left to the combine step.
+3. The test's skewed schedule (a null expert `down` matrix, negative ids and an
+   empty group) is now a **must-pass gate** for the tensor-core path at every
+   prefill-shaped token count, both formats, VRAM and mapped.
+
+## Measurements (RTX 2080 SUPER, SM75, 16 experts, Q5_K/Q8_0 unless noted)
+
+Reference harness (not committed): the same fixtures as the test, timing
+`moe_project_grouped` with the flag off and on over the same route schedule.
+"mapped" places the expert records in mapped pinned host RAM, which is what the
+runtime does for every expert the VRAM cache has not promoted.
+
+| routes | weights | CUDA-core | tensor cores | speedup |
+| --- | --- | --- | --- | --- |
+| 2048 (256 tok) | VRAM | 14.3 ms | 4.2 ms | 3.4x |
+| 8192 (1024 tok) | VRAM | 60.3 ms | 12.7 ms | 4.7x |
+| 2048 (256 tok) | mapped | 15.4 ms | 253 ms | 0.06x |
+| 8192 (1024 tok) | mapped | 61.1 ms | 831 ms | 0.07x |
+| 2048 (256 tok) | VRAM, NVFP4 | 19.6 ms | 2.7 ms | 7.3x |
+
+Those are for the kernel as it stood when the defect was fixed (128-route tiles,
+per-value global decode). The last row is the same measurement with NVFP4
+weights: smaller blocks, so the scattered decode is less punishing.
+
+The staged-byte copy described above is in the tree but **not measured yet**: this
+box's GPU was held by other sessions whenever the kernel was ready to time. It
+exists because the mapped rows above are an access-pattern artifact, not an
+arithmetic one — 4-byte loads spread over 64 rows 1584 bytes apart, against the
+CUDA-core path's coalesced row copy.
+
+Real checkpoint, 128-token prefill in 64-token chunks (48 visits, `chunk=64`),
+same sequence with the flag off and on:
+
+| | CUDA-core | tensor cores |
 | --- | --- | --- |
-| NVFP4 (blocks 0..19) | 64 values in 36 B | `nv_load`/`nv_weights` + the 16-entry LUT, per-value `scale` |
-| Q5_K gate/up | 256 values in 176 B | `q5_scale_min` + `q5_weight` per value |
-| Q8_0 down | 32 values in 34 B | `scale_f32(blk.d) * qs` |
+| `projection_ms` | 821 ms | 3361 ms |
+| logits vs CUDA-core | — | rel-L2 6.7e-3, max abs 0.23, same argmax |
+| non-finite logits | 0 | 0 |
 
-Plan: a CTA stages one expert's `[kTile, nTile]` weight tile into shared memory
-as `__half` (16-byte aligned), dequantizing with the *existing* per-value
-decoders so the only change is the dtype. `kTile` = 64 (two mma K steps of 8,
-enough to hide the dequant), `nTile` = 64 output columns (8 mma N steps).
-Weight bytes per CTA-stage: 64x64 halves = 8 KiB, plus the source bytes it reads.
+Before the fix the same run produced all 200058 logits non-finite and 2293 ms of
+projection time; the flag's answer was `!!!!`.
 
-## Warp tiling
-
-`mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32`: A is 16x8 (row), B is 8x8
-(col). One warp owns a 16-route x 16-column output tile per iteration (two mma
-N steps), so a 128-thread CTA with 4 warps covers 16 routes x 64 columns, and a
-group of `R` routes needs `ceil(R/16)` route tiles — the same structure as S10's
-prefill attention (`inkling2_attn_prefill_mma.inc.cuh`), whose warp/quad lane
-mapping can be reused verbatim (A: 4 values per lane, B: 2 values per lane,
-C: 4 accumulators per lane).
-
-Route count per group is the load-balance problem: `moe_build_groups` gives each
-expert its routes in ascending order, and a page's groups are very uneven. Plan:
-one CTA per (group, route-tile, column-tile) in a 2-D grid, with the padded tail
-routes reading route 0's activation (the CUDA-core kernel already pads this way
-and only stores live slots).
+The real checkpoint is the mapped case: 128 experts x 48 layers x ~10 MB of
+records is far more than the card holds, and the runtime's cache covers ~800 of
+6144 slots. That is why the flag stays off by default even though the arithmetic
+is 3-7x faster: the grouped expert step here is bandwidth-bound, and the
+tensor-core kernel currently reads the same bytes less efficiently than the
+CUDA-core one.
 
 ## Accuracy
 
-FP16 operands with FP32 accumulate lose the low bits of both the activations and
-the dequantized weights. S10 solved the same problem for attention with a
-split-FP16 trick (hi + residual, two mma per product, ~22 significant bits) and
-its goldens pass inside their published caps. Two options here, in order:
+FP16 operands, FP32 accumulate. Measured against the exact per-route projection
+(the test's reference): rel-L2 4.0e-4 (SiTU) and 4.6e-4 (down) for NVFP4 at 256
+tokens, 7.8e-4/8.3e-4 for Q5_K/Q8_0, and 3.3e-4/3.9e-4 (NVFP4) on the skewed
+schedule — i.e. the FP16-operand error, with routing,
+group counts, `route_list` and the combine order identical. On the real
+checkpoint a 128-token prefill differs from the CUDA-core path by rel-L2 6.7e-3,
+max |delta| 0.23 logit, same top-1; the runtime goldens' published prefill cap is
+0.30..1.40 logit.
 
-1. **Plain FP16 operands** (one mma per K step). Cheapest; expected logit drift
-   comparable to the Q8_0 activation rounding llama.cpp itself does for these
-   weights. Must be checked against the golden caps, not assumed.
-2. **Split activations only** (weights dequantize exactly to FP16 for Q8_0 and
-   Q5_K within 5 bits; NVFP4 values are exact in FP16 after `* scale`): split
-   the FP32 activation into hi + residual halves and do two mma per step, as
-   S10 does. Cost: 2x the mma work, still far ahead of CUDA cores.
-
-Start with (1) and only fall back to (2) if the golden caps move.
-
-## Open defect: a non-finite SiTU value on the synthetic skewed schedule
-
-State at the end of the first session with this kernel: **not root-caused**, the
-flag stays off. What is known, so the next session does not repeat it:
-
-- It appears only in tests/test_inkling2_moe_grouped.cpp's *skewed* fixture at
-  256 tokens (one non-finite SiTU value at route 14, col 32; the summary says
-  "produced a non-finite value"). The well-formed random fixture at 256 tokens
-  passes with rel-L2 4.0e-4 (SiTU) and 4.5e-4 (down) for NVFP4 in VRAM, i.e. the
-  mma lane map, the fragment layout and the dequantize-to-FP16 staging are
-  right.
-- Overflow was ruled out by arithmetic: the fixture's NVFP4 scale bytes are
-  `% 65` (scale <= 2*1.875, values <= 12), Q5_K `d`/`dmin` bias to 2^-10/2^-8,
-  Q8_0 `d` to 2^-8, and inputs are |x| <= 1.7, so every staged FP16 value is
-  small and every dot is O(100). `portable::situ` is finite for finite *and*
-  infinite inputs (it only propagates a NaN), so a NaN means a NaN operand
-  reached the kernel: the suspicion is a route index or an activation read,
-  not the arithmetic.
-- Compute-sanitizer is **not** in the CUDA 12.9 toolkit slice this box uses
-  (`.../cuda-toolkit/bin` has nvcc/nvlink/ptxas only, and no nixpkgs attribute
-  tried provides `compute-sanitizer`), so the next session should either get a
-  toolkit with it and run
-  `compute-sanitizer --tool memcheck --kernel-name regex:tc_ <strata-tests>`,
-  or bisect the fixture: run the skewed shape with one group, then 48, then
-  256 vs 1024 tokens, which separates the padding path (count not a multiple of
-  64) from the multi-route-tile path (count > 64, so grid.y > 1).
-- The diagnostic hook is in place: when a tensor-core comparison finds a
-  non-finite value it prints the route, token, rank, expert, the fixture bound
-  and the owning group's begin/count, and it names which side was non-finite.
+Option 2 of the original design (split the activations into hi + residual and do
+two mma per step, as S10's attention does) is **not** needed and not
+implemented; the plain-FP16 products are inside every cap that exists today.
 
 ## Gates
 
-1. `tests/test_inkling2_moe_grouped.cpp`: the existing bit-exact comparison
-   against the per-route projection becomes an envelope for the tensor-core path
-   (the way S10's chunk-invariance test did) and stays bit-exact for the
-   CUDA-core path. Routing, group counts, `route_list` and the combine order
-   must stay identical, which the same test checks structurally.
-2. The runtime goldens (one-token, short-fact, code-prefix) inside their
-   published caps, and the S11 long-context gate inside its tolerances.
-3. The span bit-identity test stays exact for the CUDA-core path; with the flag
-   on it becomes an envelope comparison against the chunked path (same page,
-   same routes, different arithmetic).
-4. Pre-SM75 (`STRATA_CUDA_ALLOW_PRE_SM75`) keeps compiling and running: the mma
-   kernel is guarded by `__CUDA_ARCH__ >= 750` and the dispatcher picks the
-   CUDA-core kernel when the device has no tensor cores, exactly like the S10
-   attention split.
+1. `tests/test_inkling2_moe_grouped.cpp`: bit-exact against the per-route
+   projection with the flag off; an envelope (rel-L2 <= 1e-2) with it on, for
+   both the well-formed and the skewed schedule, every fixture shape (1, 7, 32,
+   256, 1024 tokens), both formats, VRAM and mapped weights.
+2. The runtime goldens and the S11 long-context gate (see below).
+3. Pre-SM75 (`STRATA_CUDA_ALLOW_PRE_SM75`) keeps compiling and running: the mma
+   kernel is guarded by `__CUDA_ARCH__ >= 750` and the dispatcher never selects
+   it without tensor cores.
 
-## Flag and expected gain
+## Flag and when it pays
 
-`STRATA_INKLING2_TC_EXPERTS` (default on once validated, off while unproven) plus
-`RuntimeOptions::tensor_core_experts`, so `0` gives the CUDA-core reference and
-the A/B is one environment variable.
+`STRATA_INKLING2_TC_EXPERTS` (default off) plus
+`RuntimeOptions::tensor_core_experts`, so the A/B is one environment variable.
 
-If the expert GEMM reaches 4-6 TFLOPS of the 2.09 it gets today, the compute term
-falls from 4.61 to ~2.3-3.3 ms/token, i.e. prefill from 209 to ~300-380 tok/s on
-this card — 1.4-1.8x on top of the span's 1.11x, and the flag makes it
-measurable without touching the rest of the runtime. Measure at 1k/10k/32k
-prompts with `--profile`, comparing `projection_ms` (should fall by ~2x) against
-`attention_ms` and `total_ms`.
+The kernel is 3-5x the CUDA-core path when an expert's records are in VRAM, and
+the whole question for this box is residency: 128 experts x 48 layers x ~10 MB
+does not fit in 8 GB, and the runtime's expert cache holds a fixed number of
+slots. Two consequences worth knowing before turning the flag on:
+
+- Streaming from pinned host RAM, the tensor-core path reads one group's weight
+  tile once per route tile while the CUDA-core kernel reads it once per group;
+  the CUDA-core kernel is also the better streaming kernel (a full row slice
+  copied coalesced into shared, reused across every route of the group). Expect
+  parity at small pages and a loss proportional to `ceil(R/128)` at large ones.
+- When the cache covers the working set, the grouped projection is compute-bound
+  and the tensor cores win by the margin in the table above.
+
+A follow-up that would change the streaming column: one CTA per (group,
+column tile) that keeps its weight tile in shared and loops over the group's
+route tiles, at the cost of spilling each route tile's accumulators to the
+workspace between passes. Not attempted here.

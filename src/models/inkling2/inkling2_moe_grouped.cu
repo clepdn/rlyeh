@@ -14,6 +14,7 @@ namespace strata::inkling2 {
 namespace {
 
 using ggml_quant_detail::q5_scale_min;
+using ggml_quant_detail::q5_scale_min_of;
 using ggml_quant_detail::q5_weight;
 using ggml_quant_detail::scale_f32;
 using ggml_quant_detail::warp_sum;
