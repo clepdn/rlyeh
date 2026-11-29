@@ -212,6 +212,7 @@ add_library(strata_models STATIC
     src/models/inkling2/inkling2_reference.cpp
     src/models/inkling2/inkling2_cpu_experts.cpp
     src/models/inkling2/inkling2_cpu_workers.cpp
+    src/models/inkling2/inkling2_prefill_span.cpp
     src/models/deepseek/deepseek_manifest.cpp
     src/models/deepseek/deepseek_kv_cache.cpp
     src/models/deepseek/deepseek_attention_kv.cpp
@@ -576,6 +577,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_runtime.cpp
+        tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
         tests/test_inkling2_reference.cpp
