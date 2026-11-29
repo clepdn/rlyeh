@@ -357,6 +357,16 @@ and the harvest path applies the same rule), the gain is free enough to take,
 and the real advice for very large spans is to cut them into file- or
 function-sized cartridges instead.
 
+The harness above is the offline path. The served path was checked end to end
+against the real checkpoint: a server started with
+`STRATA_INKLING2_CARTRIDGES=/tmp/cart-http/carts` and a 2 GiB budget answered a
+request whose tool body is 2433 tokens (2493 prompt tokens, 17.0 s) and logged
+`harvested 1 spans, 1 in the directory (76.03 MiB of 2.00 GiB)`; the next request
+repeated that body with 2500 tokens after it (5787 prompt tokens, 22.8 s) and
+logged `2433 prompt tokens mounted, 3354 prefilled`, ending with two files,
+178.9 MiB, in the directory. So the server builds its own cache, the index is
+live, and the mount happens without a restart.
+
 `qa` is the check that is not a logit metric: both paths answer the question —
 `72 bytes, 4 groups` — while their greedy continuations agree for only 6 of 48
 tokens after that, which is what an approximation with KL 1e-4 at the decision

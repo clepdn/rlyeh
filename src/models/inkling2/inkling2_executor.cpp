@@ -246,10 +246,12 @@ public:
                                              presentation, continuation_, on_token, cartridges_.get(),
                                              harvest_);
         if (cartridges_ && cartridges_->library().harvested() != harvested_before) {
-            std::cerr << "[inkling2] cartridges: harvested " << harvest_.size() << " spans, "
+            std::cerr << "[inkling2] cartridges: harvested "
+                      << cartridges_->library().harvested() - harvested_before << " spans, "
                       << cartridges_->library().index().size() << " in the directory ("
                       << format_bytes(cartridges_->library().bytes()) << " of "
-                      << format_bytes(cartridges_->library().budget_bytes()) << ")\n";
+                      << format_bytes(cartridges_->library().budget_bytes()) << ", "
+                      << cartridges_->library().evicted() << " evicted)\n";
         }
         if (cartridges_ && result.metrics.cartridge_tokens != 0U) {
             std::cerr << "[inkling2] cartridges: " << result.metrics.cartridge_tokens
