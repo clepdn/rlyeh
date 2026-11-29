@@ -1,5 +1,6 @@
 #include "test.hpp"
 
+#include "strata/kernels/ggml_q8_0.hpp"
 #include "strata/models/inkling2/inkling2_mtp.hpp"
 #include "strata/platform/numerics.hpp"
 
@@ -7,9 +8,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // Model-free tests of the DSpark drafter's CPU reference
@@ -521,6 +526,141 @@ TEST_CASE("Inkling2 MTP reference reads exactly the written context rows") {
     REQUIRE(reset_zero.hidden == at_zero.hidden);
     REQUIRE(reset_zero.drafts == at_zero.drafts);
     REQUIRE(at_zero.hidden != first.hidden);
+}
+
+
+// ---------------------------------------------------------------------------
+// (g) The device's weight path, on the real checkpoint, as a precision budget:
+// every one of the 27 projections is rounded to Q8_0 exactly as MtpDevice does
+// it, and the block is compared against the same reference with the widened
+// weights. The device also stores its context K/V in BF16 and its final hidden
+// in BF16, so this is a floor for the device/reference difference, not an
+// equality: it answers whether a device run's hidden rows are explainable by
+// the quantized weights alone (docs/models/inkling2-mtp.md, "What works").
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<std::byte> to_bf16_bytes(const std::vector<float>& values) {
+    std::vector<std::byte> bytes(values.size() * 2U);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        std::uint32_t bits{};
+        std::memcpy(&bits, &values[i], sizeof(bits));
+        bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+        const auto word = static_cast<std::uint16_t>(bits);
+        std::memcpy(bytes.data() + i * 2U, &word, sizeof(word));
+    }
+    return bytes;
+}
+
+// One [rows][k] projection through the device's load-time path.
+void quantize_q8_0_in_place(std::vector<float>& matrix, int rows, int k) {
+    const auto packed = mtp_quantize_q8_0(to_bf16_bytes(matrix), rows, k);
+    const auto dequantized = strata::ggml_q8_0_dequantize_rows(packed.data(), rows, k, matrix.data());
+    if (!dequantized.ok()) throw std::runtime_error("q8_0 dequantization rejected a packed matrix");
+}
+
+// The (rows, k) pairs MtpDevice::initialize passes for each projection.
+void quantize_all_projections(MtpFloatWeights& weights) {
+    const MtpGeometry& g = weights.geometry;
+    const int hidden = g.hidden;
+    const int q_width = g.heads * g.head_dim;
+    const int kv_width = g.kv_heads * g.head_dim;
+    for (MtpFloatWeights::Layer& layer : weights.layer) {
+        quantize_q8_0_in_place(layer.q, q_width, hidden);
+        quantize_q8_0_in_place(layer.k, kv_width, hidden);
+        quantize_q8_0_in_place(layer.v, kv_width, hidden);
+        quantize_q8_0_in_place(layer.o, hidden, q_width);
+        quantize_q8_0_in_place(layer.k_ctx, kv_width, hidden);
+        quantize_q8_0_in_place(layer.v_ctx, kv_width, hidden);
+        quantize_q8_0_in_place(layer.gate, g.intermediate, hidden);
+        quantize_q8_0_in_place(layer.up, g.intermediate, hidden);
+        quantize_q8_0_in_place(layer.down, hidden, g.intermediate);
+    }
+}
+
+double worst_difference(std::span<const float> a, std::span<const float> b) {
+    double worst = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        worst = std::max(worst, std::abs(static_cast<double>(a[i]) - b[i]));
+    }
+    return worst;
+}
+
+double peak(std::span<const float> values) {
+    double scale = 0.0;
+    for (const float value : values) scale = std::max(scale, std::abs(static_cast<double>(value)));
+    return scale;
+}
+
+}  // namespace
+
+TEST_CASE("Inkling 2 DSpark drafter: Q8_0 projections explain the device's hidden error") {
+    const char* configured = std::getenv("STRATA_INKLING2_MTP");
+    std::filesystem::path path;
+    if (configured != nullptr && *configured != '\0') {
+        path = configured;
+    } else if (const char* home = std::getenv("HOME")) {
+        path = std::filesystem::path(home) / "models/inkling2/mtp.safetensors";
+    }
+    if (path.empty() || !std::filesystem::exists(path)) {
+        SKIP("set STRATA_INKLING2_MTP to run the drafter's precision budget");
+    }
+    auto loaded = load_mtp_checkpoint(path.string());
+    REQUIRE(loaded.ok());
+    const auto& checkpoint = loaded.value;
+    const MtpGeometry& g = checkpoint.geometry;
+
+    // A small synthetic head: the hidden rows do not depend on it, and the
+    // drafts only need some head the two runs share.
+    Rng rng{0x9a11U};
+    std::vector<float> head(static_cast<std::size_t>(512) * static_cast<std::size_t>(g.hidden), 0.0F);
+    for (float& value : head) {
+        value = rng.uniform(-1.0F, 1.0F) / std::sqrt(static_cast<float>(g.hidden));
+    }
+    MtpFloatWeights plain = mtp_float_weights(checkpoint, head.data(), 512);
+    MtpFloatWeights quantized = plain;
+    quantize_all_projections(quantized);
+
+    MtpReference exact(plain);
+    MtpReference approx(quantized);
+    // The two widened copies are 1.2 GB each; the references hold their own.
+    plain = MtpFloatWeights{};
+    quantized = MtpFloatWeights{};
+
+    // 33 rows: the local layers see the whole window, the full layer the lot.
+    constexpr int kRows = 33;
+    const std::vector<float> taps = random_taps(rng, g, kRows);
+    exact.write_context(taps, kRows, 0);
+    approx.write_context(taps, kRows, 0);
+    const std::vector<float> anchor_embedding = random_vector(rng, static_cast<std::size_t>(g.hidden));
+    const std::vector<float> f_rnn = exact.compute_f_rnn(tap_row(taps, g, kRows - 1));
+    const auto position = static_cast<std::uint32_t>(kRows);
+    const auto anchor = static_cast<std::uint32_t>(g.vocab / 2);
+    const BlockResult reference = run_block(exact, anchor, position, anchor_embedding, f_rnn);
+    const BlockResult quantized_block = run_block(approx, anchor, position, anchor_embedding, f_rnn);
+
+    std::size_t matching = 0;
+    for (std::size_t i = 0; i < reference.drafts.size(); ++i) {
+        matching += reference.drafts[i] == quantized_block.drafts[i] ? 1U : 0U;
+    }
+    const double difference = worst_difference(quantized_block.hidden, reference.hidden);
+    const double hidden_error = difference / peak(reference.hidden);
+    std::cout << "  q8_0-only block: hidden " << hidden_error << " (worst " << difference << " of "
+              << peak(reference.hidden) << "), drafts " << matching << "/" << reference.drafts.size()
+              << '\n';
+    // Per row, so a single bad row (the anchor) cannot hide inside the mask rows.
+    const auto row_span = [&](const std::vector<float>& values, std::size_t row) {
+        return std::span<const float>(values).subspan(row * static_cast<std::size_t>(g.hidden),
+                                                     static_cast<std::size_t>(g.hidden));
+    };
+    for (std::size_t row = 0; row < static_cast<std::size_t>(g.block); ++row) {
+        std::cout << "    row " << row << ": worst "
+                  << worst_difference(row_span(quantized_block.hidden, row), row_span(reference.hidden, row))
+                  << " of " << peak(row_span(reference.hidden, row)) << '\n';
+    }
+    REQUIRE(hidden_error < 5e-2);
+    REQUIRE(matching + 2U >= reference.drafts.size());
 }
 
 }  // namespace
