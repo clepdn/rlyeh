@@ -355,25 +355,32 @@ TEST_CASE("Inkling 2 CUDA runtime: LoopCD matches the F32 CPU reference and keep
         options.loopcd = spec;
         Inkling2Runtime runtime;
         check(runtime.initialize(model.string(), options));
+        const auto chunk = runtime.options().chunk;
         check(runtime.append(prompt));
         std::vector<float> first(runtime.first_loop_logits().begin(), runtime.first_loop_logits().end());
         const double weight = runtime.loopcd_weight();
         std::vector<float> logits(runtime.logits().begin(), runtime.logits().end());
         check(runtime.append(std::span(&teacher, 1)));
-        // The guided logits of the prefill's last row, its reference logits, and
-        // the weight that produced them.
-        return std::tuple{std::move(logits), std::move(first), weight};
+        // The guided logits of the prefill's last row, its reference logits, the
+        // weight that produced them, and the prefill page the device admitted
+        // (two runs may only be compared bitwise on the same page).
+        return std::tuple{std::move(logits), std::move(first), weight, chunk};
     };
-    const auto [off_logits, off_first, off_weight] = run_device(LoopcdSpec{});
+    const auto [off_logits, off_first, off_weight, off_chunk] = run_device(LoopcdSpec{});
     REQUIRE(off_first.empty());
     REQUIRE(off_weight == 0.0);
-    const auto [zero_logits, zero_first, zero_weight] = run_device(LoopcdSpec{LoopcdMode::Fixed, 0.0});
-    REQUIRE(std::memcmp(off_logits.data(), zero_logits.data(), off_logits.size() * sizeof(float)) == 0);
+    const auto [zero_logits, zero_first, zero_weight, zero_chunk] = run_device(LoopcdSpec{LoopcdMode::Fixed, 0.0});
+    if (off_chunk != zero_chunk) {
+        std::cout << "LoopCD identity gate skipped: admitted prefill chunks " << off_chunk << " and "
+                  << zero_chunk << '\n';
+    } else {
+        REQUIRE(std::memcmp(off_logits.data(), zero_logits.data(), off_logits.size() * sizeof(float)) == 0);
+    }
     REQUIRE(zero_weight == 0.0);
     REQUIRE(zero_first.size() == off_logits.size());
 
     for (const auto& spec : specs) {
-        const auto [guided, first, weight] = run_device(spec);
+        const auto [guided, first, weight, chunk] = run_device(spec);
         auto reference = Inkling2Reference::open(
             model.string(), {.threads = 4, .numerics = Inkling2Numerics::Fp32, .round_kv_to_f16 = true,
                              .loopcd = spec});
@@ -386,7 +393,8 @@ TEST_CASE("Inkling 2 CUDA runtime: LoopCD matches the F32 CPU reference and keep
         const Error first_error(first, expected_first);
         const Error guided_error(guided, expected.value);
         const double expected_weight = reference.value->loopcd_weight();
-        std::cout << "LoopCD " << loopcd_spec_name(spec) << ": z1 rel-L2=" << first_error.relative_l2
+        std::cout << "LoopCD " << loopcd_spec_name(spec) << " (page " << chunk << "): z1 rel-L2="
+                  << first_error.relative_l2
                   << " max abs=" << first_error.max_abs << "; guided rel-L2=" << guided_error.relative_l2
                   << " max abs=" << guided_error.max_abs << "; weight device=" << weight
                   << " reference=" << expected_weight << '\n';

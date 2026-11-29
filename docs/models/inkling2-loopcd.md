@@ -74,7 +74,7 @@ reference could not be computed without either a second set of rings or
 corrupting the ones the next token reads.
 
 So `z1` here is the *loop-exit* prediction: the state after 36 of the effective
-48 visits, through Incling 2's own output interface (depth mix, `output_norm`,
+48 visits, through Inkling 2's own output interface (depth mix, `output_norm`,
 head, softcap). The depth mix at the pass-1 exit mixes 4 states instead of 5,
 and the post block is missing. That is a weaker reference than the paper's, and
 the paper's own reduced-depth experiments (guiding a half-depth model with its

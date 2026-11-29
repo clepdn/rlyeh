@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
@@ -34,30 +35,91 @@ std::vector<float> guided(std::span<const float> final_logits, std::span<const f
     return out;
 }
 
-std::vector<float> prefixed_logits(SyntheticModel& model, RuntimeDevice& device, RuntimeWeights& w,
-                                   LoopcdSpec spec, std::span<const std::uint32_t> prompt,
-                                   std::vector<float>* reference = nullptr, double* weight = nullptr) {
+// Comparisons below are bitwise, so every configuration of a test must run with
+// the same prefill page: a page halved under VRAM pressure walks different tile
+// lengths and therefore a different FP32 accumulation order. A four-token page
+// always fits, so the two runs of a comparison always agree on it even when the
+// card is busy with someone else's model.
+constexpr std::uint32_t kSmallChunk = 4;
+
+// One forward of the fixture: what the runtime returned, the reference logits and
+// guidance weights it staged, and the prefill chunk the device admitted.
+struct Run {
+    std::vector<float> logits;
+    std::vector<float> reference;
+    std::vector<float> weights;
+    int chunk{};
+    int span{};
+};
+
+// Runs one configuration on its own device and destroys the device before
+// returning, so two configurations in one test never hold VRAM at the same time.
+Run run_chunked(SyntheticModel& model, const LoopcdSpec& spec, std::span<const std::uint32_t> prompt,
+                const std::function<void(RuntimeWeights&)>& tune = {}, std::uint32_t chunk = kSmallChunk) {
+    Run run;
+    RuntimeDevice device;
+    RuntimeWeights w{};
     std::string error;
     auto options = device_options(1);
+    options.chunk = chunk;
+    options.loopcd = spec;
+    REQUIRE(device.initialize(options, model.upload_bytes(), error));
+    model.upload(device, w, error);
+    REQUIRE(error.empty());
+    if (tune) tune(w);
+    std::array<std::size_t, 2> slots{};
+    REQUIRE(device.configure_experts(w, options, slots, error));
+    run.logits = append_chunked(device, w, 0, prompt, error);
+    REQUIRE(run.logits.size() == kVocab);
+    if (spec.enabled()) {
+        const auto reference = device.first_loop_logits(1);
+        const auto weights = device.loopcd_weights(1);
+        REQUIRE(reference.size() == kVocab);
+        REQUIRE(weights.size() == 1U);
+        run.reference.assign(reference.begin(), reference.end());
+        run.weights.assign(weights.begin(), weights.end());
+    }
+    run.chunk = static_cast<int>(device.profile().prefill_chunk_tokens);
+    return run;
+}
+
+// A visit-major page for the whole prompt (every row in one span call).
+Run run_page(SyntheticModel& model, const LoopcdSpec& spec, std::span<const std::uint32_t> prompt,
+             std::uint32_t chunk, std::uint32_t span) {
+    Run run;
+    RuntimeDevice device;
+    RuntimeWeights w{};
+    std::string error;
+    auto options = device_options(1);
+    options.chunk = chunk;
+    options.prefill_span = span;
     options.loopcd = spec;
     REQUIRE(device.initialize(options, model.upload_bytes(), error));
     model.upload(device, w, error);
     REQUIRE(error.empty());
     std::array<std::size_t, 2> slots{};
     REQUIRE(device.configure_experts(w, options, slots, error));
-    std::vector<float> logits = append_chunked(device, w, 0, prompt, error);
-    REQUIRE(logits.size() == kVocab);
-    if (reference != nullptr) {
-        const auto staged = device.first_loop_logits(1);
-        REQUIRE(staged.size() == kVocab);
-        reference->assign(staged.begin(), staged.end());
+    run.logits.assign(kVocab, 0.0F);
+    REQUIRE(device.forward_span(w, 0, prompt, run.logits, {}, error));
+    if (spec.enabled()) {
+        const auto reference = device.first_loop_logits(1);
+        REQUIRE(reference.size() == kVocab);
+        run.reference.assign(reference.begin(), reference.end());
     }
-    if (weight != nullptr) {
-        const auto staged = device.loopcd_weights(1);
-        REQUIRE(staged.size() == 1U);
-        *weight = staged.front();
+    run.chunk = static_cast<int>(device.profile().prefill_chunk_tokens);
+    run.span = static_cast<int>(device.profile().prefill_page_tokens);
+    return run;
+}
+
+// Two configurations may only be compared bitwise when the device admitted the
+// same prefill page for both: a page halved under VRAM pressure walks different
+// tile lengths and therefore different FP32 accumulation orders, which is the
+// documented behaviour of --prefill-page-tokens, not a bug in either path.
+void require_same_chunk(const Run& a, const Run& b) {
+    if (a.chunk != b.chunk) {
+        SKIP("free VRAM admitted prefill chunks " + std::to_string(a.chunk) + " and " +
+             std::to_string(b.chunk) + " tokens; the bit comparison needs the same page");
     }
-    return logits;
 }
 
 }  // namespace
@@ -161,43 +223,22 @@ TEST_CASE("Inkling 2 device: LoopCD's loop exit reproduces the final logits when
     SyntheticModel model;
     model.build_sources();
     const std::uint32_t prompt[] = {1, 2, 3, 4, 5, 6, 7, 1, 2, 3};
-
     // A single core pass with no post block: visits 0..47 are the core, so the
     // pass-1 exit is visit 47 and LoopCD's reference is the model's own output.
-    const auto run = [&](LoopcdSpec spec, std::vector<float>* reference, double* weight) {
-        RuntimeDevice device;
-        RuntimeWeights w{};
-        std::string error;
-        auto options = device_options(1);
-        options.loopcd = spec;
-        REQUIRE(device.initialize(options, model.upload_bytes(), error));
-        model.upload(device, w, error);
-        REQUIRE(error.empty());
+    const auto single_pass = [](RuntimeWeights& w) {
         w.core_begin = 0;
         w.core_end = kAttentionVisits;
         w.core_loops = 1;
         w.residual_block_size = 12;
-        std::array<std::size_t, 2> slots{};
-        REQUIRE(device.configure_experts(w, options, slots, error));
-        std::vector<float> logits = append_chunked(device, w, 0, prompt, error);
-        REQUIRE(logits.size() == kVocab);
-        if (reference != nullptr) {
-            const auto staged = device.first_loop_logits(1);
-            REQUIRE(staged.size() == kVocab);
-            reference->assign(staged.begin(), staged.end());
-        }
-        if (weight != nullptr) *weight = device.loopcd_weights(1).front();
-        return logits;
     };
-
-    std::vector<float> unguided = run(LoopcdSpec{}, nullptr, nullptr);
-    std::vector<float> reference;
-    double weight = 0.0;
-    std::vector<float> adaptive = run(LoopcdSpec{LoopcdMode::Adaptive, 0.5}, &reference, &weight);
-    REQUIRE(reference.size() == unguided.size());
-    REQUIRE(same_bits(reference, unguided));
-    REQUIRE(same_bits(adaptive, unguided));
-    REQUIRE_NEAR(weight, loopcd_weight(LoopcdSpec{LoopcdMode::Adaptive, 0.5}, unguided), 1e-5);
+    const Run off = run_chunked(model, LoopcdSpec{}, prompt, single_pass);
+    const Run on = run_chunked(model, LoopcdSpec{LoopcdMode::Adaptive, 0.5}, prompt, single_pass);
+    require_same_chunk(off, on);
+    REQUIRE(on.reference.size() == off.logits.size());
+    REQUIRE(same_bits(on.reference, off.logits));
+    REQUIRE(same_bits(on.logits, off.logits));
+    const double expected = loopcd_weight(LoopcdSpec{LoopcdMode::Adaptive, 0.5}, off.logits);
+    REQUIRE_NEAR(on.weights.front(), expected, 1e-5);
 }
 
 // The flag's identity gate: the capture and the combine run, and the logits are
@@ -208,23 +249,15 @@ TEST_CASE("Inkling 2 device: LoopCD with a zero weight keeps every logit bit") {
     SyntheticModel model;
     model.build_sources();
     const std::uint32_t prompt[] = {3, 1, 4, 1, 5, 9, 2, 6, 5};
-
-    RuntimeDevice off;
-    RuntimeWeights off_weights{};
-    const auto off_logits = prefixed_logits(model, off, off_weights, LoopcdSpec{}, prompt);
-
-    RuntimeDevice zero;
-    RuntimeWeights zero_weights{};
-    std::vector<float> reference;
-    double weight = -1.0;
-    const auto zero_logits = prefixed_logits(model, zero, zero_weights, LoopcdSpec{LoopcdMode::Fixed, 0.0},
-                                             prompt, &reference, &weight);
-    REQUIRE(same_bits(zero_logits, off_logits));
-    REQUIRE(weight == 0.0);
-    REQUIRE(reference.size() == off_logits.size());
-    // The reference is not the final logits (the post block and the extra bank
-    // stream change the state the output interface reads).
-    REQUIRE(!same_bits(reference, off_logits));
+    const Run off = run_chunked(model, LoopcdSpec{}, prompt);
+    const Run zero = run_chunked(model, LoopcdSpec{LoopcdMode::Fixed, 0.0}, prompt);
+    require_same_chunk(off, zero);
+    REQUIRE(same_bits(zero.logits, off.logits));
+    REQUIRE(zero.weights.front() == 0.0F);
+    // The reference is not the final logits: the post block and the extra bank
+    // stream change the state the output interface reads.
+    REQUIRE(zero.reference.size() == off.logits.size());
+    REQUIRE(!same_bits(zero.reference, off.logits));
 }
 
 // The guided logits the runtime reports must be exactly the combine of the two
@@ -235,36 +268,24 @@ TEST_CASE("Inkling 2 device: the guided logits are the device weight applied to 
     SyntheticModel model;
     model.build_sources();
     const std::uint32_t prompt[] = {2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5};
-
-    RuntimeDevice plain;
-    RuntimeWeights plain_weights{};
-    const auto z3 = prefixed_logits(model, plain, plain_weights, LoopcdSpec{LoopcdMode::Fixed, 0.0}, prompt);
-
     const LoopcdSpec adaptive{LoopcdMode::Adaptive, 0.5};
-    RuntimeDevice guided_device;
-    RuntimeWeights guided_weights{};
-    std::vector<float> z1;
-    double weight = -1.0;
-    const auto logits = prefixed_logits(model, guided_device, guided_weights, adaptive, prompt, &z1, &weight);
-    REQUIRE(z1.size() == z3.size());
-    REQUIRE(!same_bits(z1, z3));
-
+    const Run z3 = run_chunked(model, LoopcdSpec{LoopcdMode::Fixed, 0.0}, prompt);
+    const Run on = run_chunked(model, adaptive, prompt);
+    require_same_chunk(z3, on);
+    REQUIRE(on.reference.size() == z3.logits.size());
+    REQUIRE(!same_bits(on.reference, z3.logits));
+    const float weight = on.weights.front();
     // The device's own weight reproduces the guided logits bit for bit...
-    const auto expected = guided(z3, z1, static_cast<float>(weight));
-    REQUIRE(same_bits(logits, expected));
+    REQUIRE(same_bits(on.logits, guided(z3.logits, on.reference, weight)));
     // ...and the weight is the host's formula on the same z3 (the device sums in
     // fp32, the host in double).
-    const double host_weight = loopcd_weight(adaptive, z3);
-    REQUIRE_NEAR(weight, host_weight, 1e-5);
+    REQUIRE_NEAR(weight, loopcd_weight(adaptive, z3.logits), 1e-5);
     REQUIRE(weight > 0.0);
     REQUIRE(weight <= 0.5);
-    // Guidance of a fixed strength is the constant.
-    RuntimeDevice fixed_device;
-    RuntimeWeights fixed_weights{};
-    double fixed_weight = -1.0;
-    prefixed_logits(model, fixed_device, fixed_weights, LoopcdSpec{LoopcdMode::Fixed, 0.25}, prompt, nullptr,
-                    &fixed_weight);
-    REQUIRE_NEAR(fixed_weight, 0.25, 1e-12);
+    const Run fixed = run_chunked(model, LoopcdSpec{LoopcdMode::Fixed, 0.25}, prompt);
+    require_same_chunk(z3, fixed);
+    REQUIRE_NEAR(fixed.weights.front(), 0.25, 1e-12);
+    REQUIRE(same_bits(fixed.logits, guided(z3.logits, fixed.reference, 0.25F)));
 }
 
 // A batched decode step carries one (z3, z1) pair and one weight per row, through
@@ -282,18 +303,19 @@ TEST_CASE("Inkling 2 device: a batched decode step guides every row with its own
     }};
     const LoopcdSpec adaptive{LoopcdMode::Adaptive, 0.5};
 
-    const auto run = [&](LoopcdSpec spec, int rows, std::vector<float>* reference, std::vector<double>* weights) {
+    const auto run = [&](const LoopcdSpec& spec, std::vector<float>* reference, std::vector<double>* weights) {
         RuntimeDevice device;
         RuntimeWeights w{};
         std::string error;
         auto options = device_options(kSequences);
+        options.chunk = kSmallChunk;
         options.loopcd = spec;
         REQUIRE(device.initialize(options, model.upload_bytes(), error));
         model.upload(device, w, error);
         REQUIRE(error.empty());
         std::array<std::size_t, 2> slots{};
         REQUIRE(device.configure_experts(w, options, slots, error));
-        for (int s = 0; s < rows; ++s) {
+        for (int s = 0; s < sequences; ++s) {
             const auto& prompt = prompts[static_cast<std::size_t>(s)];
             if (prompt.size() > 1U) {
                 std::string step;
@@ -302,34 +324,33 @@ TEST_CASE("Inkling 2 device: a batched decode step guides every row with its own
                                                 {}, {}, step));
             }
         }
-        std::vector<int> positions(static_cast<std::size_t>(rows));
-        std::vector<int> slot_rows(static_cast<std::size_t>(rows));
-        std::vector<std::uint32_t> tokens(static_cast<std::size_t>(rows));
-        for (int s = 0; s < rows; ++s) {
+        std::vector<int> positions(sequences);
+        std::vector<int> slot_rows(sequences);
+        std::vector<std::uint32_t> tokens(sequences);
+        for (int s = 0; s < sequences; ++s) {
             positions[static_cast<std::size_t>(s)] = device.position(s);
             slot_rows[static_cast<std::size_t>(s)] = s;
-            tokens[static_cast<std::size_t>(s)] =
-                prompts[static_cast<std::size_t>(s)].back();
+            tokens[static_cast<std::size_t>(s)] = prompts[static_cast<std::size_t>(s)].back();
         }
-        std::vector<float> logits(static_cast<std::size_t>(rows) * kVocab, 0.0F);
+        std::vector<float> logits(static_cast<std::size_t>(sequences) * kVocab, 0.0F);
         REQUIRE(device.forward_batch(w, positions, slot_rows, tokens, logits, error));
         if (reference != nullptr) {
-            const auto staged = device.first_loop_logits(rows);
+            const auto staged = device.first_loop_logits(sequences);
             REQUIRE(staged.size() == logits.size());
             reference->assign(staged.begin(), staged.end());
         }
         if (weights != nullptr) {
-            const auto staged = device.loopcd_weights(rows);
-            REQUIRE(staged.size() == static_cast<std::size_t>(rows));
+            const auto staged = device.loopcd_weights(sequences);
+            REQUIRE(staged.size() == static_cast<std::size_t>(sequences));
             weights->assign(staged.begin(), staged.end());
         }
         return logits;
     };
 
-    std::vector<float> z3 = run(LoopcdSpec{LoopcdMode::Fixed, 0.0}, sequences, nullptr, nullptr);
+    const std::vector<float> z3 = run(LoopcdSpec{LoopcdMode::Fixed, 0.0}, nullptr, nullptr);
     std::vector<float> z1;
     std::vector<double> weights;
-    std::vector<float> logits = run(adaptive, sequences, &z1, &weights);
+    const std::vector<float> logits = run(adaptive, &z1, &weights);
     REQUIRE(z3.size() == static_cast<std::size_t>(sequences) * kVocab);
     REQUIRE(z1.size() == z3.size());
     REQUIRE(weights.size() == static_cast<std::size_t>(sequences));
@@ -342,63 +363,28 @@ TEST_CASE("Inkling 2 device: a batched decode step guides every row with its own
         REQUIRE(same_bits(row_logits, guided(row_z3, row_z1, static_cast<float>(weights[static_cast<std::size_t>(s)]))));
         REQUIRE_NEAR(weights[static_cast<std::size_t>(s)], loopcd_weight(adaptive, row_z3), 1e-5);
     }
+    // Rows of the batch are distinct tokens of distinct sequences, so their
+    // guidance must differ: a per-row weight that leaked across rows would show
+    // up as three identical values.
+    REQUIRE((weights[0] != weights[1] || weights[1] != weights[2]));
 }
 
 // The prefill path on a visit-major page goes through forward_span, which has its
 // own visit loop: its capture must land on the same state, so the page's last row
-// is guided by the same logits a chunked prefill of the same tokens produces.
+// is guided like the same prompt prefilled in chunks. The two partitions walk
+// different tile lengths only if the admitted chunk differs; when it does not,
+// the page path is explicitly bit-identical to the chunked one (that is the span
+// invariant), so the comparison here is exact.
 TEST_CASE("Inkling 2 device: a visit-major page guides its last row like the chunked path") {
     if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     SyntheticModel model;
     model.build_sources();
     const std::uint32_t prompt[] = {1, 3, 5, 7, 2, 4, 6, 0, 1, 3, 5, 7, 2, 4, 6, 0};
     const LoopcdSpec adaptive{LoopcdMode::Adaptive, 0.5};
-
-    const auto run = [&](bool page, std::vector<float>* reference) {
-        RuntimeDevice device;
-        RuntimeWeights w{};
-        std::string error;
-        auto options = device_options(1);
-        options.loopcd = adaptive;
-        options.chunk = 4;
-        options.prefill_span = page ? 16 : 0;
-        REQUIRE(device.initialize(options, model.upload_bytes(), error));
-        model.upload(device, w, error);
-        REQUIRE(error.empty());
-        std::array<std::size_t, 2> slots{};
-        REQUIRE(device.configure_experts(w, options, slots, error));
-        std::vector<float> logits(kVocab, 0.0F);
-        if (page) {
-            REQUIRE(device.forward_span(w, 0, prompt, logits, {}, error));
-        } else {
-            std::string chunk_error;
-            REQUIRE(device.forward_sequence(w, 0, 0, std::span<const std::uint32_t>(prompt).first(4U), {}, {},
-                                            chunk_error));
-            REQUIRE(device.forward_sequence(w, 0, 4, std::span<const std::uint32_t>(prompt).subspan(4U, 4U), {}, {},
-                                            chunk_error));
-            REQUIRE(device.forward_sequence(w, 0, 8, std::span<const std::uint32_t>(prompt).subspan(8U, 4U), {}, {},
-                                            chunk_error));
-            REQUIRE(device.forward_sequence(w, 0, 12, std::span<const std::uint32_t>(prompt).subspan(12U, 4U),
-                                            logits, {}, chunk_error));
-        }
-        if (reference != nullptr) {
-            const auto staged = device.first_loop_logits(1);
-            REQUIRE(staged.size() == kVocab);
-            reference->assign(staged.begin(), staged.end());
-        }
-        return logits;
-    };
-    std::vector<float> page_reference;
-    std::vector<float> page_logits = run(true, &page_reference);
-    std::vector<float> chunk_reference;
-    std::vector<float> chunk_logits = run(false, &chunk_reference);
-    // The two partitions walk different tile lengths, which changes FP32
-    // accumulation order (docs/models/inkling2.md measures the same effect on the
-    // guided logits of the real checkpoint), so both visit logits and the
-    // reference pair are compared within that envelope.
-    for (std::size_t i = 0; i < page_logits.size(); ++i) {
-        REQUIRE(std::fabs(page_logits[i] - chunk_logits[i]) <= 1e-3F * (1.0F + std::fabs(chunk_logits[i])));
-        REQUIRE(std::fabs(page_reference[i] - chunk_reference[i]) <= 1e-3F * (1.0F + std::fabs(chunk_reference[i])));
-    }
-    REQUIRE(!same_bits(page_reference, page_logits));
+    const Run chunked = run_chunked(model, adaptive, prompt);
+    const Run page = run_page(model, adaptive, prompt, kSmallChunk, 16);
+    require_same_chunk(chunked, page);
+    REQUIRE(!same_bits(page.reference, page.logits));
+    REQUIRE(same_bits(page.reference, chunked.reference));
+    REQUIRE(same_bits(page.logits, chunked.logits));
 }
