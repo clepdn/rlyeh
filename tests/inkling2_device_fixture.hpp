@@ -342,10 +342,11 @@ inline std::uint32_t argmax(std::span<const float> values) {
 // Consumes tokens at the sequence's own position, one chunk at a time, and
 // returns the logits of the last chunk.
 inline std::vector<float> append_chunked(RuntimeDevice& device, const RuntimeWeights& w, int sequence,
-                                  std::span<const std::uint32_t> tokens, std::string& error) {
+                                         std::span<const std::uint32_t> tokens, std::string& error,
+                                         std::size_t chunk = kChunk) {
     std::vector<float> final_logits;
     while (!tokens.empty()) {
-        const auto n = std::min<std::size_t>(tokens.size(), kChunk);
+        const auto n = std::min<std::size_t>(tokens.size(), chunk);
         const bool last = n == tokens.size();
         std::vector<float> logits(last ? kVocab : 0U, 0.0F);
         const auto out = last ? std::span<float>(logits) : std::span<float>{};

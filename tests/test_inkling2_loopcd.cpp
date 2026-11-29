@@ -69,7 +69,7 @@ Run run_chunked(SyntheticModel& model, const LoopcdSpec& spec, std::span<const s
     if (tune) tune(w);
     std::array<std::size_t, 2> slots{};
     REQUIRE(device.configure_experts(w, options, slots, error));
-    run.logits = append_chunked(device, w, 0, prompt, error);
+    run.logits = append_chunked(device, w, 0, prompt, error, chunk);
     REQUIRE(run.logits.size() == kVocab);
     if (spec.enabled()) {
         const auto reference = device.first_loop_logits(1);
