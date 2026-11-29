@@ -61,6 +61,37 @@ __global__ void combine_conv(const float* conv, float* history, float* out, int 
     history[2] = newest;
 }
 
+// Batched decode across sequences (moe_combine_rows). Identical arithmetic to
+// combine_conv, but every row loads and stores the taps of its own sequence
+// from an [sequences][hidden][3] table, so no history slides across rows.
+__global__ void combine_conv_rows(const float* conv, float* history, const int* row_sequence,
+                                  float* out, int tokens, MoeWorkspace w) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= kMoeHidden) return;
+    const float* taps = conv + channel * kMoeConvTaps;
+    for (int t = 0; t < tokens; ++t) {
+        const std::size_t state_offset =
+            (static_cast<std::size_t>(row_sequence[t]) * kMoeHidden + channel) * (kMoeConvTaps - 1);
+        float* state = history + state_offset;
+        const float oldest = state[0], prev = state[1], newest = state[2];
+        const int offset = t * kMoeTop;
+        float combined = 0.0F;
+#pragma unroll
+        for (int r = 0; r < kMoeTop; ++r) {
+            const std::size_t idx = static_cast<std::size_t>(offset + r) * kMoeHidden + channel;
+            combined += __fmul_rn(w.weights[offset + r], w.down[idx]);
+        }
+        float s = taps[0] * oldest;
+        s = fmaf(taps[1], prev, s);
+        s = fmaf(taps[2], newest, s);
+        s = fmaf(taps[3], combined, s);
+        out[t * kMoeHidden + channel] = (combined + s) * 0.44721359549995793928F;  // 1/sqrt(5)
+        state[0] = prev;
+        state[1] = newest;
+        state[2] = combined;
+    }
+}
+
 bool fail(std::string& error, const char* message) {
     error = message;
     return false;
@@ -114,10 +145,16 @@ bool valid_combine(const float* conv, const float* history, const float* out, in
 bool moe_cuda_available() noexcept {
     int device = 0;
     int major = 0, minor = 0;
-    return cudaGetDevice(&device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-           10 * major + minor >= 75;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+        return false;
+    }
+#if defined(STRATA_CUDA_ALLOW_PRE_SM75)
+    return 10 * major + minor >= 60;   // validation-only build; see CMakeLists.txt
+#else
+    return 10 * major + minor >= 75;
+#endif
 }
 
 bool moe_route(const MoeRouterWeights& router, const float* x, int tokens, const MoeWorkspace& w,
@@ -157,6 +194,18 @@ bool moe_combine(const float* conv, float* history, float* out, int tokens, cons
     combine_conv<<<kMoeHidden / kThreads, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         conv, history, out, tokens, w, trace);
     return launch_status(error, "Inkling 2 MoE combine and post-conv");
+}
+
+bool moe_combine_rows(const float* conv, float* history, const int* row_sequence, float* out,
+                      int tokens, const MoeWorkspace& w, void* stream, std::string& error) {
+    if (!valid_tokens(tokens) || !aligned(conv, 4) || !aligned(history, 4) ||
+        !aligned(row_sequence, 4) || !aligned(out, 4) || !aligned(w.weights, 4) ||
+        !aligned(w.down, 4)) {
+        return fail(error, "Inkling 2 MoE: invalid batched combine arguments");
+    }
+    combine_conv_rows<<<kMoeHidden / kThreads, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        conv, history, row_sequence, out, tokens, w);
+    return launch_status(error, "Inkling 2 MoE batched combine and post-conv");
 }
 
 bool moe_forward(const MoeRouterWeights& router, const MoeExpertAccess& a, const float* x,

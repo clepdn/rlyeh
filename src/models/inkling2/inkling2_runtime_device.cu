@@ -120,6 +120,11 @@ struct VisitEvents {
     cudaEvent_t visit_begin{};
 };
 
+// FFN post-conv history of one sequence: three taps per visit.
+constexpr std::size_t ffn_history_bytes() noexcept {
+    return sizeof(float) * kAttentionVisits * (kMoeConvTaps - 1) * kHidden;
+}
+
 }  // namespace
 
 struct RuntimeDevice::State {
@@ -208,6 +213,9 @@ struct RuntimeDevice::State {
     int route_tokens{};
     float* logits{};
     std::vector<float> trace_buffer;
+    // Position of the sequence the last forward ran at, i.e. how many tokens it
+    // has consumed. forward() is the only writer.
+    std::uint32_t position_in_use{};
 
     // Shared inventory for planning and allocating the runtime's device buffers.
     // Attention allocates and accounts for its own visit caches and workspace.
@@ -580,6 +588,9 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
     const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
     const int size = tokens * kHidden;
+    // The sequence's consumed length after this call, which is what a state
+    // snapshot's size is computed from.
+    s.position_in_use = static_cast<std::uint32_t>(position + tokens);
     bool idle{};
     if (!ok(cudaSetDevice(s.device), "select device", error) || !promotions_idle(idle, error)) return false;
     // On launch failure or a throwing trace callback, no publication may
@@ -778,6 +789,66 @@ void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
     t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = t.pre_attention_ms = t.pre_moe_ms = t.launch_ms = 0.0;
     t.promotions = t.promoted_bytes = 0;
+}
+
+// Prompt-boundary snapshots of one sequence. The layout is the attention state
+// followed by the FFN post-conv history, which together are every piece of
+// per-token state a forward carries across calls: the residual banks, loop
+// controllers, rank buffers and MoE workspace are all scratch inside one
+// forward. Size follows the consumed position (see Inkling2Attention::state_bytes).
+std::size_t RuntimeDevice::sequence_state_bytes() const noexcept {
+    return sequence_state_bytes(state_ ? static_cast<int>(state_->position_in_use) : 0);
+}
+
+std::size_t RuntimeDevice::sequence_state_bytes(int position) const noexcept {
+    if (!state_ || !state_->attention) return 0U;
+    return state_->attention->state_bytes(0, position) + ffn_history_bytes();
+}
+
+bool RuntimeDevice::save_sequence(std::span<std::byte> out, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before saving sequence state";
+        return false;
+    }
+    if (out.size() != sequence_state_bytes()) {
+        error = "Inkling 2: sequence state buffer has the wrong size for this position";
+        return false;
+    }
+    auto& s = *state_;
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    const auto attention_bytes = s.attention->state_bytes(0, static_cast<int>(s.position_in_use));
+    if (!s.attention->save_state(out.first(attention_bytes), 0,
+                                 static_cast<int>(s.position_in_use), error)) return false;
+    if (!ok(cudaMemcpyAsync(out.data() + attention_bytes, s.ffn_history, ffn_history_bytes(),
+                            cudaMemcpyDeviceToHost, s.stream), "copy FFN conv history to host", error) ||
+        !ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) {
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before restoring sequence state";
+        return false;
+    }
+    if (in.size() != sequence_state_bytes(position)) {
+        error = "Inkling 2: sequence state buffer has the wrong size for this position";
+        return false;
+    }
+    auto& s = *state_;
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    const auto attention_bytes = s.attention->state_bytes(0, position);
+    if (!s.attention->restore_state(in.first(attention_bytes), 0, position, error)) return false;
+    if (!ok(cudaMemcpyAsync(s.ffn_history, in.data() + attention_bytes, ffn_history_bytes(),
+                            cudaMemcpyHostToDevice, s.stream), "copy FFN conv history back", error) ||
+        !ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) {
+        return false;
+    }
+    s.position_in_use = static_cast<std::uint32_t>(position);
+    error.clear();
+    return true;
 }
 
 }  // namespace strata::inkling2

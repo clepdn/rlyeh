@@ -430,3 +430,125 @@ TEST_CASE("Inkling2 CUDA MoE matches isolated llama.cpp nodes at all 48 visits i
     SKIP("Inkling 2 CUDA kernels were not built");
 #endif
 }
+
+TEST_CASE("Inkling2 CUDA MoE batched combine matches one call per sequence bit for bit") {
+#if STRATA_HAS_INKLING2_CUDA
+    if (!moe_cuda_available()) SKIP("no CUDA device at SM75 or newer");
+    constexpr int sequences = 3;
+    std::string error;
+    // A distinct tap filter and distinct route weights per row: cross-wiring a
+    // row to another sequence's taps or weights changes the value.
+    std::vector<float> filter(kMoeHidden * kMoeConvTaps, 0.0F);
+    for (int s = 0; s < sequences; ++s) {
+        const int channel = s * 7;
+        const std::array<float, 4> taps{1.0F, 2.0F, 4.0F, 8.0F};
+        for (int tap = 0; tap < kMoeConvTaps; ++tap) {
+            filter[static_cast<std::size_t>(channel) * kMoeConvTaps + tap] =
+                taps[static_cast<std::size_t>(tap)] * static_cast<float>(s + 1);
+        }
+    }
+    Buffer<float> conv(kMoeHidden * kMoeConvTaps);
+    conv.put(filter);
+
+    const std::vector<int> row_sequence{2, 0, 1};   // one decode step, three requests
+    Buffer<int> rows(static_cast<std::size_t>(sequences));
+    rows.put(row_sequence);
+
+    const std::size_t stride = static_cast<std::size_t>(kMoeHidden) * (kMoeConvTaps - 1);
+    std::vector<float> initial(stride * sequences, 0.0F);
+    for (int s = 0; s < sequences; ++s) {
+        for (int channel = 0; channel < 3; ++channel) {
+            for (int tap = 0; tap < kMoeConvTaps - 1; ++tap) {
+                initial[s * stride + static_cast<std::size_t>(channel) * (kMoeConvTaps - 1) + tap] =
+                    static_cast<float>(0.5 + s) + static_cast<float>(tap) * 0.25F;
+            }
+        }
+    }
+
+    Scratch shared(sequences);
+    std::vector<float> weights(sequences * kMoeTop, 0.0F);
+    std::vector<float> down(sequences * kMoeTop * kMoeHidden, 0.0F);
+    for (int t = 0; t < sequences; ++t) {
+        for (int r = 0; r < kMoeTop; ++r) {
+            weights[static_cast<std::size_t>(t) * kMoeTop + r] =
+                0.125F * static_cast<float>(t + 1) * static_cast<float>(r + 1);
+            for (int channel = 0; channel < 4; ++channel) {
+                down[(static_cast<std::size_t>(t) * kMoeTop + r) * kMoeHidden + channel] =
+                    static_cast<float>(t) + static_cast<float>(r) * 0.5F +
+                    static_cast<float>(channel) * 0.25F;
+            }
+        }
+    }
+    shared.weights.put(weights);
+    shared.down.put(down);
+    const auto workspace = shared.workspace();
+
+    // Reference: one moe_combine call per row, each with its own sequence's
+    // taps and its own workspace slice.
+    Buffer<float> reference(stride * sequences);
+    reference.put(initial);
+    std::vector<float> expected(static_cast<std::size_t>(sequences) * kMoeHidden, 0.0F);
+    for (int t = 0; t < sequences; ++t) {
+        const auto sequence = static_cast<std::size_t>(row_sequence[static_cast<std::size_t>(t)]);
+        const MoeWorkspace single{shared.logits.get(), shared.ids.get(),
+                                  shared.weights.get() + t * kMoeTop,
+                                  shared.situ.get(),
+                                  shared.down.get() + static_cast<std::ptrdiff_t>(t) * kMoeTop * kMoeHidden};
+        ok(moe_combine(conv.get(), reference.get() + static_cast<std::ptrdiff_t>(sequence * stride),
+                       shared.out.get() + t * kMoeHidden, 1, single, {}, nullptr, error), error);
+    }
+    const auto reference_state = reference.read(stride * sequences);
+    expected = shared.out.read(static_cast<std::size_t>(sequences) * kMoeHidden);
+
+    // Batched: one call for the whole step.
+    Buffer<float> batched(stride * sequences);
+    batched.put(initial);
+    ok(moe_combine_rows(conv.get(), batched.get(), rows.get(), shared.out.get(), sequences, workspace,
+                        nullptr, error), error);
+    const auto got = shared.out.read(expected.size());
+    for (std::size_t i = 0; i < got.size(); ++i) REQUIRE(got[i] == expected[i]);
+    const auto got_state = batched.read(stride * sequences);
+    for (std::size_t i = 0; i < got_state.size(); ++i) REQUIRE(got_state[i] == reference_state[i]);
+
+    // A batch of one must reproduce moe_combine exactly, which is what keeps
+    // decode bit-identical when only one request is active.
+    std::vector<float> one_taps(stride, 0.0F);
+    for (int channel = 0; channel < 3; ++channel) {
+        for (int tap = 0; tap < kMoeConvTaps - 1; ++tap) {
+            one_taps[static_cast<std::size_t>(channel) * (kMoeConvTaps - 1) + tap] =
+                1.0F + static_cast<float>(tap);
+        }
+    }
+    Buffer<int> one_row(1);
+    one_row.put(std::vector<int>{0});
+    Buffer<float> batched_one(stride);
+    batched_one.put(one_taps);
+    Buffer<float> plain_one(stride);
+    plain_one.put(one_taps);
+    Scratch single(1);
+    single.weights.put(std::vector<float>(weights.begin(), weights.begin() + kMoeTop));
+    single.down.put(std::vector<float>(down.begin(), down.begin() + kMoeTop * kMoeHidden));
+    ok(moe_combine_rows(conv.get(), batched_one.get(), one_row.get(), single.out.get(), 1,
+                        single.workspace(), nullptr, error), error);
+    const auto batched_one_out = single.out.read(kMoeHidden);
+    Scratch plain(1);
+    plain.weights.put(std::vector<float>(weights.begin(), weights.begin() + kMoeTop));
+    plain.down.put(std::vector<float>(down.begin(), down.begin() + kMoeTop * kMoeHidden));
+    ok(moe_combine(conv.get(), plain_one.get(), plain.out.get(), 1, plain.workspace(), {}, nullptr,
+                   error), error);
+    const auto plain_out = plain.out.read(kMoeHidden);
+    for (std::size_t i = 0; i < batched_one_out.size(); ++i) {
+        REQUIRE(batched_one_out[i] == plain_out[i]);
+    }
+    const auto batched_one_state = batched_one.read(stride);
+    const auto plain_one_state = plain_one.read(stride);
+    for (std::size_t i = 0; i < stride; ++i) REQUIRE(batched_one_state[i] == plain_one_state[i]);
+
+    REQUIRE(!moe_combine_rows(conv.get(), batched.get(), rows.get(), shared.out.get(), 0, workspace,
+                              nullptr, error));
+#else
+    std::string error;
+    REQUIRE(!moe_combine_rows(nullptr, nullptr, nullptr, nullptr, 1, {}, nullptr, error));
+    REQUIRE(!error.empty());
+#endif
+}

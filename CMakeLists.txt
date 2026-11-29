@@ -27,6 +27,11 @@ set(STRATA_NCCL_LIBRARY "" CACHE FILEPATH
 
 # Inkling 2 can use Turing CUDA while leaving the shared SM86/SM120 backend off.
 option(STRATA_ENABLE_INKLING2_CUDA "Build the Inkling 2 CUDA kernels" ON)
+# Validation-only: admit a pre-SM75 device (Pascal GTX 1080, SM61) that the
+# shipping build rejects. Every CUDA kernel compiles for sm_61 unchanged, so
+# this turns a Pascal box into a way to run the CUDA unit tests and small
+# prompts; it is not a supported deployment target and is off by default.
+option(STRATA_CUDA_ALLOW_PRE_SM75 "Admit pre-SM75 CUDA devices for local validation" OFF)
 set(STRATA_INKLING2_CUDA_ARCHITECTURES "75" CACHE STRING
     "CUDA architectures for the Inkling 2 kernels")
 include(CheckLanguage)
@@ -135,6 +140,11 @@ if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
     # projections belong to strata_kernels in either CUDA profile.
     set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 20
         CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY None)
+    if(STRATA_CUDA_ALLOW_PRE_SM75)
+        # Validation-only: the shared quant kernels need SM61 code too, or a
+        # Pascal device fails with "no kernel image is available for execution".
+        set_property(TARGET strata_kernels PROPERTY CUDA_ARCHITECTURES 75 61)
+    endif()
     if(STRATA_HAS_INKLING2_CUDA AND NOT STRATA_HAS_CUDA)
         target_link_libraries(strata_kernels PUBLIC
             "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
@@ -332,6 +342,10 @@ if(STRATA_HAS_INKLING2_CUDA)
         CUDA_RUNTIME_LIBRARY None
         POSITION_INDEPENDENT_CODE ON)
     target_compile_options(strata_inkling2_device PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+    if(STRATA_CUDA_ALLOW_PRE_SM75)
+        target_compile_definitions(strata_inkling2_device PRIVATE STRATA_CUDA_ALLOW_PRE_SM75=1)
+        target_compile_definitions(strata_kernels PRIVATE STRATA_CUDA_ALLOW_PRE_SM75=1)
+    endif()
     target_link_libraries(strata_inkling2_device PUBLIC
         "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
     target_link_directories(strata_inkling2_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
@@ -579,6 +593,7 @@ if(BUILD_TESTING)
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
         tests/test_inkling2_reference.cpp
+        tests/test_inkling2_prefix.cpp
         tests/test_qwen4exp.cpp
         tests/test_flint_device.cpp
         tests/test_flint.cpp

@@ -64,8 +64,65 @@ and reuses the expert weights across routed tokens; misses read mapped RAM.
 Both paths preserve selection, FP32 expert arithmetic and combine order.
 There is no expert substitution or reduced-precision activation mode.
 
-Each request starts a fresh sequence; the expert cache survives between
-requests. Context capacity and prefill scratch are fixed at load. The generic
+### Cross-request prefix reuse
+
+The one sequence a runtime owns survives between requests. A request whose
+prompt is an **exact token extension** of what that sequence already consumed
+prefills only its suffix; anything else resets first. Since a turn that is
+appended to a conversation renders the previous prompt unchanged, a coding
+agent's second and later turns are the case this covers, and `usage.cache_n`
+in the HTTP response reports how many prompt tokens were reused.
+
+Only extension, never a rewind, is sound here: the sliding-window visits -- two
+of every three -- keep a 1024-slot ring, so the runtime cannot be handed a
+mid-conversation rewind point at all. One sequence also holds 4 KiB of FP16 K/V
+per token per visit over 48 visits, 192 KiB per token of context, so keeping a
+second *live* sequence in VRAM (the way GLM-5.3's prefix ring keeps several) is
+not affordable next to this model's expert arena. An identical repeat of the same
+prompt is recomputed too, because the runtime only holds logits for the position
+it just consumed. `strata-server --full-reprefill` (or
+`RuntimeConfig::enable_incremental_kv_continuation = false`) restores a fresh
+sequence per request; `strata-chat` spells the same switch `--full-reprefill`.
+
+A reused request therefore runs its suffix through whatever chunking that suffix
+implies rather than through the chunking of a full prefill, so its logits can
+differ from a fresh prefill's in the last bits, exactly as changing
+`--prefill-page-tokens` does. Selection, arithmetic and combine order are
+untouched.
+
+The reused prefix is everything the sequence consumed, i.e. the previous prompt
+*plus* the tokens the model generated for it, and the next prompt has to
+reproduce those bytes exactly. Three normalizations break that in practice, all
+of them on the client's side of the wire:
+
+- reasoning. The template renders an assistant turn's reasoning only when the
+  client sends it back in `reasoning_content` (which this server returns by
+  default). A client that replays only `content` loses the thinking block, so
+  the re-render is no longer an extension and nothing is reused.
+- tool calls. Call arguments re-render with sorted keys and compact separators,
+  so a turn whose generated argument JSON was not already canonical stops
+  matching.
+- text. The prompt is tokenized from bytes, and the byte-level BPE of the
+  concatenated pieces is not guaranteed to return the model's own piece
+  sequence, so even a faithful echo can differ from what the model emitted.
+
+  So the end of the request's own prompt -- the one boundary a client cannot
+  rewrite -- is kept as well: a host snapshot of the sequence state taken right
+  after prefill. It holds the consumed rows of the eight full-attention visits
+  (32 KiB per token), the 40 sliding rings whole (~320 MiB at a 1024-token prefill
+  chunk), and the short-conv and FFN post-conv histories: ~400 MiB at a 2k-token
+  prompt, ~2 GiB at 50k. When the next prompt extends that prompt but
+  not the tokens generated after it, the snapshot is restored and the client's
+  own version of the suffix is prefilled. That is what covers an agent that
+  replays `content` only or re-renders its tool calls, and it costs one
+  restore plus a suffix prefill instead of the whole prompt. Extension reuse
+  still wins when it applies, because it prefills less. One snapshot is kept, and
+  `STRATA_INKLING2_SNAPSHOT_GIB` (`0` disables, `2` default) bounds it: a state
+  larger than the budget is not snapshotted, and the request then only reuses the
+  live sequence by exact extension.
+
+The expert cache survives between requests either way. Context capacity and
+prefill scratch are fixed at load. The generic
 placement planner does not model these allocations; verbose load output reports
 reserved device memory and pinned expert weights.
 
@@ -78,6 +135,7 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_PROMOTE_DECODE` | `8` | Maximum new resident records per one-token forward. `0` disables these promotions. |
 | `STRATA_INKLING2_PROMOTE_PREFILL` | `96` | Maximum new resident records per multi-token chunk. `0` disables these promotions. |
 | `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
+| `STRATA_INKLING2_SNAPSHOT_GIB` | `2` | Host budget for one prompt-boundary snapshot of the live sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies); a prompt whose state exceeds it is prefilled in full. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 

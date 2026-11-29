@@ -34,6 +34,13 @@ struct RuntimeOptions {
     bool grouped_prefill{true};
     // Fill the VRAM cache at load, whole layers by passes per token.
     bool preload_experts{true};
+    // Host budget for one prompt-boundary snapshot of the sequence state, which
+    // costs the consumed rows of the eight full-attention visits (32 KiB per
+    // token) plus the 40 sliding rings (~320 MiB with a 1024-token prefill
+    // chunk): ~2 GiB at a 50k-token prompt. 0 disables snapshots; a state larger
+    // than the budget is not kept, and the request then only reuses the live
+    // sequence by exact extension.
+    double snapshot_gib{2.0};
 };
 
 struct RuntimeProfile {
@@ -89,6 +96,18 @@ public:
     // validation does not advance the sequence or invalidate previous logits.
     [[nodiscard]] ValidationResult append(std::span<const std::uint32_t> tokens,
                                           const ResidualTrace& trace = {});
+    // Host copy of the state of the live sequence (attention rings, short-conv
+    // histories, FFN post-conv history) at position(). A later
+    // restore_sequence() puts the sequence back exactly there, so a request can
+    // restart from the end of an earlier request's prompt instead of prefilling
+    // it again. sequence_state_bytes() is fixed by initialize().
+    [[nodiscard]] std::uint64_t sequence_state_bytes() const noexcept;
+    [[nodiscard]] ValidationResult save_sequence(std::span<std::byte> out) const;
+    // `position` must be the position the state was saved at; logits are
+    // invalid afterwards until the next append.
+    [[nodiscard]] ValidationResult restore_sequence(std::span<const std::byte> in,
+                                                    std::uint32_t position);
+
     [[nodiscard]] std::span<const float> logits() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
     [[nodiscard]] RuntimeProfile profile() const noexcept;
