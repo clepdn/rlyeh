@@ -108,6 +108,18 @@ public:
     void set_hybrid(bool enabled) noexcept;
     // Blocks until the promotion copies in flight have completed.
     [[nodiscard]] bool wait_promotions(std::string& error);
+    // Arena slots per record class that a prefill page can borrow as its staging
+    // ring (RuntimeOptions::staging_gib). Zero when staging is off. They are the
+    // highest-indexed slots of each class, so the caller hands them to and takes
+    // them back from ExpertFrequencyCache::reserve_slots/release_slots.
+    [[nodiscard]] std::array<std::size_t, 2> staged_slots() const noexcept;
+    // Start a prefill page that owns the ring: from here until end_staging() the
+    // borrowed slots hold this page's staged records and must stay out of the
+    // cache. `drop_slots` first, with what reserve_slots() reported.
+    [[nodiscard]] bool begin_staging(std::string& error);
+    void end_staging() noexcept;
+    // Stop reading these experts from VRAM; their slots are the ring's now.
+    [[nodiscard]] bool drop_slots(std::span<const ExpertSlotRelease> released, std::string& error);
     // Whether (layer, expert) is currently read from VRAM.
     [[nodiscard]] bool vram_resident(int layer, int expert) const noexcept;
     [[nodiscard]] bool reset(std::string& error);

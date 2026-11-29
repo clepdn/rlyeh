@@ -90,11 +90,37 @@ that. So the runtime now copies a visit's non-resident records *whole* into a
 VRAM ring before the projection and reads them from there.
 
 `RuntimeOptions::staging_gib` (`STRATA_INKLING2_STAGING_GIB`, default 0 = off)
-sets the ring's budget, which comes out of the same VRAM budget as the expert
-arena: every GiB the ring holds is a GiB the arena does not. It is clamped to that
-budget, and an explicit `expert_cache_gib` splits it in half, so a capped run
-still leaves the arena half of what it asked for (`STRATA_INKLING2_EXPERT_CACHE_GIB=0`
-or `0.5` stay exactly the mixed configurations the runtime tests compare).
+sizes the ring, and the ring is a **loan, not an allocation**: a prompt borrows
+the highest-indexed arena slots of each record class for its pages and hands them
+back -- empty, still scored -- when it is done, so decode runs against exactly the
+arena it would have had with staging off. `ExpertFrequencyCache::reserve_slots`
+records which residents lose their slot (the device stops reading them from VRAM)
+and stops `plan()` from placing new ones there; `release_slots()` gives them back.
+A first version carved the ring out of free VRAM instead, and the measurements
+below show what that cost: the arena halved permanently, which is a 22% decode
+regression and is not shippable.
+
+Most of the loan is not the ring at all. A visit-major page also needs the
+page-sized sweep buffers -- the residual streams, the FFN input, the `situ`/`down`
+workspace for `span x top-k` routes -- and a *chunk-sized* forward or a decode token
+only ever touches their first `chunk` rows. Their tails are therefore idle outside
+a page, and they are registered as arena slots too: with the page on, decode sees
+the slot count a page-less run has, and asking for a page costs decode nothing.
+Per class the arena list is `[allocated chunks][page-tail slots][ring slots]`, so
+`reserve_slots`' "top n" takes exactly the page and the ring and nothing else.
+
+Three things follow from the loan. A promotion copy in flight may be writing a
+slot the page is about to take, so `begin_staging` lands it first. The released
+slots come back empty, and a decode step promotes only eight records per token, so
+`end_staging` plans one refill wave into them (the copies overlap the first decode
+tokens) -- without it a prompt would leave the arena it lent half empty for dozens
+of tokens. And an explicit `expert_cache_gib` caps the loan, so a capped run stays
+the mixed arena/CPU-worker configuration the runtime tests compare
+(`STRATA_INKLING2_EXPERT_CACHE_GIB=0` borrows nothing at all).
+
+The first version carved the ring out of free VRAM instead of borrowing it, which
+is what the review caught: the arena halved permanently (557 -> 271 slots) and
+decode lost 22% (29.6 -> 23.1 tok/s). Nothing in the tables below has that cost.
 
 **No routing round trip.** The obvious implementation reads the visit's routed
 ids back and copies only those experts. That costs a device-to-host copy plus a
