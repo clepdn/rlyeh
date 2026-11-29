@@ -344,26 +344,71 @@ template <class Runtime>
 }
 
 
-// The greedy benchmark plan's number: how long a draft block has to be. The
-// acceptance estimate is a decaying mean of the last blocks' land rate; the
-// draft count follows it, so a drafter that stops landing costs one wasted slot
-// per block instead of seven, and a verify never straddles the attention split
-// shape's band (a row's one-token partition changes when its span crosses a
-// multiple of 8192, see docs/models/inkling2-mtp.md).
+// How long a draft block has to be, from measured rates rather than a fixed
+// guess: a block's rate is (anchor + landed drafts) over (draft + verify), a
+// plain append's is one token over (append), and the width follows the ratio.
+// 0 drafts means "append one token at a time" -- the plain path -- so a prompt
+// the drafter cannot help with costs at most the width's exploration, and a
+// drafter that stops paying is retried after kProbeTokens plain appends (a new
+// prompt, or a new phase of the same one, can land drafts where the last did
+// not). See docs/models/inkling2-mtp.md ("Verify and accept").
 struct SpeculationPlan {
-    double acceptance{2.0};      // tokens landed per block, drafts included
-    double decay{0.75};
-    int drafts(int position, std::uint32_t remaining) const noexcept {
-        int count = static_cast<int>(acceptance * 1.3) + 1;
-        count = std::clamp(count, 1, 7);
-        // Keep every candidate row inside one split band.
+    static constexpr int kMaximum = 7;         // drafts() of the block geometry
+    static constexpr int kCalibration = 4;     // plain appends before the first block
+    static constexpr int kProbeTokens = 64;    // plain appends before retrying
+    static constexpr double kBackOff = 0.97;   // a block this much worse is waste
+    static constexpr double kGrow = 1.10;      // a full block this much better grows
+
+    int width{0};                 // drafts per block; 0 = plain appends only
+    double acceptance{0.0};       // landed drafts per proposal, an EMA
+    double plain_ms{0.0};         // one-token append, an EMA
+    int probes{0};
+    int threshold{kCalibration};
+
+    [[nodiscard]] int drafts(int position, std::uint32_t remaining) const noexcept {
+        int count = width;
+        // Keep every candidate row inside one attention split band: a row's
+        // one-token partition changes where its span crosses a multiple of 8192.
         const int room = 8192 - (position % 8192);
-        count = std::min(count, std::max(1, room - 1));
-        count = std::min<int>(count, static_cast<int>(remaining) - 1);
-        return std::max(count, 0);
+        count = std::min(count, std::max(0, room - 1));
+        count = std::min(count, static_cast<int>(remaining) - 1);
+        return std::clamp(count, 0, kMaximum);
     }
-    void observe(int /*drafts*/, int landed) noexcept {
-        acceptance = decay * acceptance + (1.0 - decay) * static_cast<double>(landed);
+
+    // One block: what it proposed and landed, and what the two halves cost.
+    void observe_block(int proposed, int landed, double draft_ms, double verify_ms,
+                       double plain_step_ms) noexcept {
+        if (plain_step_ms > 0.0) {
+            plain_ms = plain_ms > 0.0 ? 0.7 * plain_ms + 0.3 * plain_step_ms : plain_step_ms;
+        }
+        if (proposed <= 0) return;
+        acceptance = 0.7 * acceptance + 0.3 * static_cast<double>(landed) / static_cast<double>(proposed);
+        const double spent = draft_ms + verify_ms;
+        if (spent <= 0.0 || plain_ms <= 0.0) return;
+        const double block_rate = static_cast<double>(1 + landed) / spent;
+        const double plain_rate = 1.0 / plain_ms;
+        if (width > 0 && block_rate < kBackOff * plain_rate) {
+            width = width > 2 ? width - 2 : 0;
+            if (width == 0) {
+                probes = 0;
+                threshold = kProbeTokens;
+            }
+        } else if (block_rate > kGrow * plain_rate && landed == proposed && width < kMaximum) {
+            ++width;
+        }
+    }
+
+    // A plain append happened: it is the baseline the blocks are measured
+    // against, and enough of them in a row retry a drafter that stopped paying.
+    void observe_plain(double step_ms) noexcept {
+        if (step_ms > 0.0) {
+            plain_ms = plain_ms > 0.0 ? 0.7 * plain_ms + 0.3 * step_ms : step_ms;
+        }
+        if (width == 0 && ++probes >= threshold) {
+            width = 2;
+            probes = 0;
+            threshold = kProbeTokens;
+        }
     }
 };
 
@@ -519,11 +564,15 @@ struct SpeculationPlan {
                                ? plan.drafts(static_cast<int>(start_position), remaining + 1)
                                : 0;
         if (drafts == 0) {
+            const auto plain_started = Clock::now();
             checked = runtime.append(std::span<const std::uint32_t>(&best, 1));
             if (!checked.ok()) {
                 result.errors = std::move(checked.errors);
                 break;
             }
+            // The baseline a block is measured against, and the probe counter for
+            // a drafter that stopped paying (docs/models/inkling2-mtp.md).
+            plan.observe_plain(std::chrono::duration<double, std::milli>(Clock::now() - plain_started).count());
             consumed.push_back(best);
             last_row = 0;
             last_stride = runtime.tap_stride();
@@ -540,6 +589,7 @@ struct SpeculationPlan {
         }
         candidates[0] = best;
         std::vector<std::uint32_t> proposed(static_cast<std::size_t>(drafts), 0U);
+        const auto draft_started = Clock::now();
         if (!drafter->draft_block(static_cast<int>(start_position), best, anchor.data(), f_rnn.data(),
                                   proposed.data(), nullptr, error)) {
             result.errors.push_back(error);
@@ -549,11 +599,14 @@ struct SpeculationPlan {
             candidates[static_cast<std::size_t>(i) + 1] = proposed[static_cast<std::size_t>(i)];
         }
         const auto width = static_cast<std::size_t>(drafts) + 1;
+        const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - draft_started).count();
+        const auto verify_started = Clock::now();
         checked = runtime.verify(std::span(candidates).first(width), std::span(rows).first(width * vocab));
         if (!checked.ok()) {
             result.errors = std::move(checked.errors);
             break;
         }
+        const double verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - verify_started).count();
         std::size_t keep = 0;
         while (keep < static_cast<std::size_t>(drafts) &&
                argmax(std::span(rows).subspan(keep * vocab, vocab)) == candidates[keep + 1]) {
@@ -576,7 +629,7 @@ struct SpeculationPlan {
         last_stride = runtime.tap_stride();
         blocks += 1;
         landed_total += keep;
-        plan.observe(drafts, static_cast<int>(keep));
+        plan.observe_block(drafts, static_cast<int>(keep), draft_ms, verify_ms, 0.0);
         bool keep_going = true;
         for (std::size_t i = 0; i < keep && keep_going; ++i) {
             keep_going = emit(candidates[i + 1], step + 1 == options.maximum_new_tokens);

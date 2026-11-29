@@ -145,9 +145,22 @@ Given the sequence at `p` (positions `0..p-1` consumed) and the pending logits
    sequence at `p+k+1` with `L(p+k+1)` as the pending logits.
 
 `k = 0` is possible (the block was useless): one token per verify. The number of
-drafts is adaptive: an exponential moving average of the acceptance rate bounds
-it to about `1.4 x` the recent acceptance, so a bad drafter costs one wasted
-slot instead of seven (SGLang does the same with a survival-probability budget).
+drafts is adaptive and driven by *measured* rates, so speculation cannot lose to
+plain decode by more than one exploration step:
+
+- the first `SpeculationPlan::kCalibration` tokens are appended one at a time,
+  which measures a plain decode step (`plain_ms`);
+- every block records `draft_ms` (drafter), `verify_ms` (target) and `k`, and its
+  rate `(1 + k) / (draft_ms + verify_ms)` is compared with `1 / plain_ms`;
+- a block below `kBackOff` (0.97x) of the plain rate drops the width by two and
+  reaches 0 if it was 3 or less, which switches the loop to plain appends;
+- a *full* block (`k == drafts`) above `kGrow` (1.10x) adds one draft, up to 7;
+- while the width is 0 every `kProbeTokens` (64) plain appends retry with two
+  drafts, so a prompt (or a phase of one) the drafter can help with is not lost
+  to an earlier bad stretch.
+
+Only the first probe of a turn costs anything: dropping to 0 happens after a
+worse-than-plain block, and each block it wastes is bounded by its own width.
 
 ## State rollback
 
