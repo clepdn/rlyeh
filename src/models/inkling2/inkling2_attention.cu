@@ -408,19 +408,19 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         }
         const auto shape = split_shape(position, tokens, full);
         // Multi-token chunks use tensor cores (split-FP16, FP32 accumulate);
-        // one-token forwards and short sliding chunks with several splits
-        // use the FP32 CUDA-core kernel. Tensor cores are a runtime property of the device and a compile-time
-        // property of the build: the kernels exist only where the SM75+ target
-        // was configured, and are used only on an SM75+ device.
-        bool mma = false;
+        // one-token forwards and short sliding chunks with several splits use the
+        // FP32 CUDA-core kernel. Tensor cores are a runtime property of the
+        // device and a compile-time property of the build: the kernels exist only
+        // where an SM75+ target was configured, and are used only on an SM75+
+        // device.
 #if defined(STRATA_HAS_INKLING2_TENSOR_CORES)
-        mma = tokens >= kMinMmaTokens && s.tensor_cores && (full || shape.splits == 1);
-#endif
-        if (mma) {
+        if (tokens >= kMinMmaTokens && s.tensor_cores && (full || shape.splits == 1)) {
             prefill_mma<<<dim3(full ? shape.splits : 1, ceil_div(tokens, kMmaTokens), kKvHeads), kMmaThreads, 0, stream>>>(
                 compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, position, tokens, slots,
                 shape.splits, shape.keys_per_split, full);
-        } else {
+        } else
+#endif
+        {
             attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
                 compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, position, slots,
                 shape.splits, shape.keys_per_split, full);
