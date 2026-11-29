@@ -144,6 +144,10 @@ std::vector<SparseSubSketch> host_sketches(const Ring& ring) {
     return out;
 }
 
+float round_kv(float x) {
+    return __half2float(__float2half_rn(x));
+}
+
 // The kernel's monotone image of a score.
 unsigned sparse_key_bits(float value) {
     unsigned bits = 0;
@@ -190,6 +194,7 @@ void run(int slots, int position) {
     int* d_positions{};
     int* d_lists{};
     unsigned* d_debug{};
+    int* d_splits{};
     float* d_partials{};
     float* d_mix{};
     float* d_gated{};
@@ -204,6 +209,7 @@ void run(int slots, int position) {
     check(cudaMalloc(&d_lists, rows * kKvHeads * kMaxSplits * sizeof(int)), "alloc lists");
     check(cudaMalloc(&d_debug, static_cast<std::size_t>(kKvHeads) * (pages + 4) * sizeof(unsigned)),
           "alloc debug keys");
+    check(cudaMalloc(&d_splits, static_cast<std::size_t>(kMaxSplits) * 4 * sizeof(int)), "alloc debug splits");
     check(cudaMalloc(&d_partials, rows * kHeads * kMaxSplits * kSplitStride * sizeof(float)), "alloc partials");
     check(cudaMalloc(&d_mix, rows * kQ * sizeof(float)), "alloc mix");
     check(cudaMalloc(&d_gated, rows * kQ * sizeof(float)), "alloc gated");
@@ -363,14 +369,122 @@ void run(int slots, int position) {
     // Both rows read the same ring, so the per-sequence stride is zero here.
     decode_attention_splits_pages<<<dim3(kMaxSplits, rows, kKvHeads), kThreads>>>(
         d_q, d_bias, d_keys, d_values, nullptr, nullptr, d_partials, d_lists, d_positions, row_map,
-        0 /* cache_stride */, 0, slots, kAttentionVisits);
+        0 /* cache_stride */, 0, slots, kAttentionVisits, d_splits);
     check(cudaDeviceSynchronize(), "page splits");
+    std::vector<int> splits(static_cast<std::size_t>(kMaxSplits) * 4);
+    check(cudaMemcpy(splits.data(), d_splits, splits.size() * sizeof(int), cudaMemcpyDeviceToHost), "read splits");
+    std::printf("split blocks: start %d count %d | block 0: page %d len %d | block 60: page %d len %d | block 61: page %d"
+                " len %d | block 124: page %d len %d\n",
+                splits[0], splits[1], splits[2], splits[3], splits[60 * 4 + 2], splits[60 * 4 + 3],
+                splits[61 * 4 + 2], splits[61 * 4 + 3], splits[124 * 4 + 2], splits[124 * 4 + 3]);
+    std::vector<float> parts(static_cast<std::size_t>(rows) * kHeads * kMaxSplits * kSplitStride);
+    check(cudaMemcpy(parts.data(), d_partials, parts.size() * sizeof(float), cudaMemcpyDeviceToHost),
+          "read partials");
+    if (position > 4 * kSparsePageTokens) {
+        for (int split = 0; split < 2; ++split) {
+            const int page = device_lists[split];
+            const int first = page * kSparsePageTokens;
+            const int query = position;
+            const int length = std::min(kSparsePageTokens, query - first + 1);
+            double logits[64];
+            double largest = 0.0;
+            for (int i = 0; i < length; ++i) {
+                const int key = first + i;
+                double dot = 0.0;
+                for (int d = 0; d < kDim; ++d) {
+                    dot += static_cast<double>(q[static_cast<std::size_t>(d)]) *
+                           round_kv(ring.keys_f[static_cast<std::size_t>(key % ring.slots) * kKv + d]);
+                }
+                logits[i] = dot * 0.08838834764831845 + bias[std::min(query - key, kExtent)];
+                largest = std::max(largest, logits[i]);
+            }
+            double denominator = 0.0;
+            for (int i = 0; i < length; ++i) denominator += std::exp(logits[i] - largest);
+            const float* row = parts.data() + (0 * kMaxSplits + split) * kSplitStride;
+            double worst = 0.0;
+            for (int d = 0; d < kDim; ++d) {
+                double acc = 0.0;
+                for (int i = 0; i < length; ++i) {
+                    acc += std::exp(logits[i] - largest) *
+                           round_kv(ring.values_f[static_cast<std::size_t>((first + i) % ring.slots) * kKv + d]);
+                }
+                // The kernel keeps the softmax unnormalized: acc / 1, with the
+                // max and sum travelling alongside.
+                worst = std::max(worst, std::fabs(acc - static_cast<double>(row[d])));
+            }
+            std::printf("split %d page %d: |acc-host| max %.6g, max %.6g vs %.6g, sum %.6g vs %.6g (length %d)\n",
+                        split, page, worst, static_cast<double>(row[kDim]), largest,
+                        static_cast<double>(row[kDim + 1]), denominator, length);
+        }
+        // The split bookkeeping of every selected page against the host's own
+        // reduction, and the merge of those partials on the host.
+        const int row_need = std::min(kSparseTopPages, position / kSparsePageTokens + 1);
+        int bad_max = 0, bad_sum = 0;
+        std::vector<double> host_max(static_cast<std::size_t>(row_need));
+        std::vector<double> host_sum(static_cast<std::size_t>(row_need));
+        for (int split = 0; split < row_need; ++split) {
+            const int page = device_lists[split];
+            const int first = page * kSparsePageTokens;
+            const int length = std::min(kSparsePageTokens, position - first + 1);
+            std::vector<double> logits(static_cast<std::size_t>(length));
+            double largest = 0.0;
+            for (int i = 0; i < length; ++i) {
+                const int key = first + i;
+                double dot = 0.0;
+                for (int d = 0; d < kDim; ++d) {
+                    dot += static_cast<double>(q[static_cast<std::size_t>(d)]) *
+                           round_kv(ring.keys_f[static_cast<std::size_t>(key % ring.slots) * kKv + d]);
+                }
+                logits[static_cast<std::size_t>(i)] = dot * 0.08838834764831845 + bias[std::min(position - key, kExtent)];
+                largest = std::max(largest, logits[static_cast<std::size_t>(i)]);
+            }
+            double denominator = 0.0;
+            for (int i = 0; i < length; ++i) denominator += std::exp(logits[static_cast<std::size_t>(i)] - largest);
+            host_max[static_cast<std::size_t>(split)] = largest;
+            host_sum[static_cast<std::size_t>(split)] = denominator;
+            const float* split_row = parts.data() + split * kSplitStride;
+            if (std::fabs(static_cast<double>(split_row[kDim]) - largest) > 1e-4) ++bad_max;
+            if (std::fabs(static_cast<double>(split_row[kDim + 1]) - denominator) > 1e-3 * denominator) ++bad_sum;
+            if (split < 4 || (split > 60 && split < 64) || split + 4 > row_need) {
+                std::printf("  split %d page %d: device max %.6g host max %.6g device sum %.6g host sum %.6g\n",
+                            split, page, static_cast<double>(split_row[kDim]), largest,
+                            static_cast<double>(split_row[kDim + 1]), denominator);
+            }
+        }
+        std::printf("splits with a wrong max: %d, wrong sum: %d of %d\n", bad_max, bad_sum, row_need);
+    }
     decode_attention_merge_pages<<<dim3(kHeads, rows), kThreads>>>(d_partials, d_gated /* gate is not checked */,
                                                                   d_mix, d_gated, d_positions, row_map, false,
                                                                   kAttentionVisits);
     check(cudaDeviceSynchronize(), "page merge");
     std::vector<float> mix(static_cast<std::size_t>(rows) * kQ);
     check(cudaMemcpy(mix.data(), d_mix, mix.size() * sizeof(float), cudaMemcpyDeviceToHost), "read mix");
+    if (position > 4 * kSparsePageTokens) {
+        // Merge the device's own partials on the host, with the same formula
+        // attention_merge_pages uses (double here). If this disagrees with the
+        // device mix, the merge is at fault rather than a split.
+        const int row_need = std::min(kSparseTopPages, position / kSparsePageTokens + 1);
+        double worst = 0.0;
+        for (int head = 0; head < 3; ++head) {
+            const float* base = parts.data() + static_cast<std::size_t>(head) * row_need * kSplitStride;
+            double mx = 0.0;
+            for (int s = 0; s < row_need; ++s) mx = std::max(mx, static_cast<double>(base[s * kSplitStride + kDim]));
+            double denom = std::exp(-mx);
+            for (int s = 0; s < row_need; ++s) {
+                denom += static_cast<double>(base[s * kSplitStride + kDim + 1]) *
+                         std::exp(static_cast<double>(base[s * kSplitStride + kDim]) - mx);
+            }
+            for (int d = 0; d < kDim; ++d) {
+                double value = 0.0;
+                for (int s = 0; s < row_need; ++s) {
+                    value += static_cast<double>(base[s * kSplitStride + d]) *
+                             std::exp(static_cast<double>(base[s * kSplitStride + kDim]) - mx);
+                }
+                worst = std::max(worst, std::fabs(value / denom - static_cast<double>(mix[static_cast<std::size_t>(head) * kDim + d])));
+            }
+        }
+        std::printf("device mix vs host merge of the same partials: worst %.6g\n", worst);
+    }
     for (int row = 0; row < rows; ++row) {
         const int at = row == 0 ? position : second;
         SparseAttentionInputs inputs{q.data(), bias.data(), ring.keys_f.data(), ring.values_f.data(), ring.slots, at};
@@ -394,9 +508,19 @@ void run(int slots, int position) {
                 worst = std::max(worst, std::fabs(static_cast<double>(mix[static_cast<std::size_t>(row) * kQ + i]) - expected[i]));
             }
             const bool all_pages = selection.size() == static_cast<std::size_t>(at / kSparsePageTokens + 1);
-            const double tolerance = all_pages ? 2e-5 : 1.0;  // per head, relative to unit-scale keys
+            // The host oracle accumulates in double, the device merges F32 split
+            // partials, so the two agree to a few 1e-6 whether or not the
+            // selection prunes: the same keys must produce the same mix.
+            const double tolerance = 1e-4;
             if (worst > tolerance) {
-                std::printf("row %d head %d worst mix delta %.6g (pages %zu)\n", row, head, worst, selection.size());
+                double against_dense = 0.0;
+                for (int d = 0; d < kDim; ++d) {
+                    const auto i = static_cast<std::size_t>(head) * kDim + d;
+                    against_dense = std::max(against_dense,
+                                             std::fabs(static_cast<double>(mix[static_cast<std::size_t>(row) * kQ + i]) - dense[i]));
+                }
+                std::printf("row %d head %d worst mix delta %.6g vs paged oracle, %.6g vs dense oracle (pages %zu)\n",
+                            row, head, worst, against_dense, selection.size());
             }
             require(worst <= tolerance, "device page attention matches the host oracle");
             if (all_pages) {

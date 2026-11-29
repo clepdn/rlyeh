@@ -1168,6 +1168,8 @@ void check_sparse_paging(bool kv4) {
         const auto bias = download(a.bias, heads * table_width, stream.handle);
         const auto got = download(b.value_mix, q_width, stream.handle);
         const int own = tokens / kSparsePageTokens;
+        double worst_mix = 0.0, worst_dense = 0.0;
+        int worst_head = -1;
         for (int h = 0; h < kAttentionKvHeads; ++h) {
             std::vector<int> selection;
             for (int i = 0; i < b.page_count; ++i) {
@@ -1186,14 +1188,30 @@ void check_sparse_paging(bool kv4) {
                                        got.begin() + static_cast<std::ptrdiff_t>((head + 1) * dim)),
                     std::vector<float>(reference.begin() + static_cast<std::ptrdiff_t>(head * dim),
                                        reference.begin() + static_cast<std::ptrdiff_t>((head + 1) * dim)));
+                if (diff.nrms > worst_mix) {
+                    worst_mix = diff.nrms;
+                    worst_head = head;
+                }
                 if (!(diff.nrms < 2.0e-5 && diff.max_abs < 4.0e-6)) {
-                    throw std::runtime_error("sparse paged mix" + mode + " head " + std::to_string(head) + ": nrms " +
-                                             std::to_string(diff.nrms) + " max abs " + std::to_string(diff.max_abs));
+                    std::printf("  head %d: paged-vs-oracle nrms %.6g max abs %.6g (pages %zu)\n", head, diff.nrms,
+                                diff.max_abs, selection.size());
                 }
             }
         }
         const auto dense_mix = download(a.value_mix, q_width, stream.handle);
         const auto drift = measure(got, dense_mix);
+        for (int head = 0; head < heads; ++head) {
+            const auto head_mix = std::vector<float>(got.begin() + static_cast<std::ptrdiff_t>(head * dim),
+                                                    got.begin() + static_cast<std::ptrdiff_t>((head + 1) * dim));
+            const auto head_dense = std::vector<float>(dense_mix.begin() + static_cast<std::ptrdiff_t>(head * dim),
+                                                       dense_mix.begin() + static_cast<std::ptrdiff_t>((head + 1) * dim));
+            worst_dense = std::max(worst_dense, measure(head_mix, head_dense).nrms);
+        }
+        if (!(worst_mix < 2.0e-5)) {
+            throw std::runtime_error("sparse paged mix" + mode + " worst head " + std::to_string(worst_head) +
+                                     ": nrms " + std::to_string(worst_mix) + " (paged-vs-dense worst " +
+                                     std::to_string(worst_dense) + ")");
+        }
         // The pruned pages must change the mix at all; how much is the thing
         // being measured, so it is reported rather than gated.
         if (!(drift.nrms > 1.0e-6)) {

@@ -300,13 +300,21 @@ __global__ void decode_attention_splits_pages(const float* q, const float* bias,
                                               const std::uint8_t* values4, float* partials,
                                               const int* lists, const int* positions, DecodeRows rows,
                                               std::size_t cache_stride, std::size_t kv4_stride,
-                                              int slots, int sequence_stride) {
+                                              int slots, int sequence_stride, int* debug_splits = nullptr) {
     const auto row = static_cast<std::size_t>(blockIdx.y);
     const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
     const int start = positions[sequence * sequence_stride];
     const int count = min(kSparseTopPages, start / kSparsePageTokens + 1);
     if (static_cast<int>(blockIdx.x) >= count) return;
     const int page = lists[(row * kKvHeads + blockIdx.z) * kMaxSplits + blockIdx.x];
+    if (debug_splits != nullptr && threadIdx.x == 0) {
+        // [split][4]: start, count, page, length of the visible part of the page
+        int* at = debug_splits + (static_cast<std::size_t>(blockIdx.x) * 4);
+        at[0] = start;
+        at[1] = count;
+        at[2] = page;
+        at[3] = min(kSparsePageTokens, start - page * kSparsePageTokens + 1);
+    }
     const auto ring = sequence * cache_stride;
     const auto ring4 = sequence * kv4_stride;
     attention_split_fast(q + row * kQ, bias + row * kHeads * kTable, keys ? keys + ring : nullptr,

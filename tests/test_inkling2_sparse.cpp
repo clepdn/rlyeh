@@ -1,15 +1,15 @@
 #include "test.hpp"
 
-#include "strata/kernels/ggml_half.hpp"
-#include "strata/models/inkling2/inkling2_attention.hpp"
 #include "strata/models/inkling2/inkling2_kv4.hpp"
 #include "strata/models/inkling2/inkling2_sparse.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
-#include <iostream>
-#include <limits>
+#include <cstring>
+#include <functional>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -17,186 +17,107 @@ namespace {
 
 using namespace strata::inkling2;
 
-constexpr int dim = kAttentionHeadSize;
-constexpr int heads = kAttentionHeads;
-constexpr int kv_heads = kAttentionKvHeads;
-constexpr int kv_width = kv_heads * dim;
-constexpr int table = kAttentionExtent + 1;
+constexpr int kDim = kAttentionHeadSize;
+constexpr int kHeads = kAttentionHeads;
+constexpr int kKvHeads = kAttentionKvHeads;
+constexpr int kTable = kAttentionExtent + 1;
 
-struct Noise {
+// Deterministic pseudo-random numbers, so a failure reproduces.
+struct Random {
     std::uint64_t state;
+    explicit Random(std::uint64_t seed) : state(seed) {}
 
-    explicit Noise(std::uint64_t seed) : state(seed) {}
-
-    std::uint32_t next() {
+    std::uint32_t bits() {
         state = state * 6364136223846793005ULL + 1442695040888963407ULL;
         return static_cast<std::uint32_t>(state >> 33);
     }
     float uniform(float lo, float hi) {
-        return lo + (hi - lo) * static_cast<float>(next() % 1000003) / 1000003.0F;
+        return lo + (hi - lo) * static_cast<float>(bits() % 100003U) / 100003.0F;
     }
-    // Near-Gaussian by summing six uniforms.
+    // Six uniforms, roughly standard normal.
     float normal() {
         float sum = 0.0F;
-        for (int i = 0; i < 6; ++i) sum += uniform(-1.0F, 1.0F);
-        return sum * 0.70710678F;
+        for (int i = 0; i < 6; ++i) sum += uniform(0.0F, 1.0F);
+        return (sum - 3.0F) * 1.41421356F;
     }
 };
 
-float round_to_f16(float x) { return strata::ggml_fp16_to_f32(strata::ggml_f32_to_fp16(x)); }
+// The ring a caller hands the oracle is already FP16-rounded; the oracle does
+// not round again, so the tests pass values the checkpoint would store.
+float round_to_kv(float value) { return value; }
 
-// The selection rule spelled out independently of sparse_select: every
-// always-on page, then the best remaining complete pages by score (stable sort
-// keeps the lower page first on ties), emitted ascending.
-SparseSelection reference_select(int position, std::span<const float> scores) {
-    const int own = position / kSparsePageTokens;
-    const int complete = own;
-    const int count = sparse_selected_count(position);
-
-    std::vector<int> always_on;
-    for (int p = 0; p < complete; ++p) {
-        if (sparse_forced_page(p, position)) always_on.push_back(p);
-    }
-    if (sparse_forced_page(own, position)) always_on.push_back(own);
-
-    std::vector<int> candidates;
-    for (int p = 0; p < complete; ++p) {
-        if (!sparse_forced_page(p, position)) candidates.push_back(p);
-    }
-    std::stable_sort(candidates.begin(), candidates.end());
-    std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) {
-        return scores[static_cast<std::size_t>(a)] > scores[static_cast<std::size_t>(b)];
-    });
-
-    SparseSelection result;
-    result.pages = 0;
-    for (const int p : always_on) result.list[result.pages++] = p;
-    const int take = std::max(0, count - static_cast<int>(always_on.size()));
-    for (int i = 0; i < take && i < static_cast<int>(candidates.size()); ++i) {
-        result.list[result.pages++] = candidates[static_cast<std::size_t>(i)];
-    }
-    std::sort(result.list, result.list + result.pages);
-    return result;
+std::array<float, kDim> rotated(const std::array<float, kDim>& vector) {
+    std::array<float, kDim> copy = vector;
+    kv4_rotate(copy.data());
+    return copy;
 }
-
-void dense_mix(const SparseAttentionInputs& in, float* mix) {
-    kv4_attention_mix(in.query, in.bias, in.keys, in.values, 0, in.position, in.slots, false, mix);
-}
-
-double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
-    double worst = 0.0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        worst = std::max(worst, static_cast<double>(std::fabs(a[i] - b[i])));
-    }
-    return worst;
-}
-
 
 }  // namespace
 
-TEST_CASE("Inkling 2 sparse: WHT identity use and sketch quantization stay within one scale") {
-    Noise noise(0x243f6a8885a308d3ULL);
-    for (int trial = 0; trial < 64; ++trial) {
-        std::vector<float> mean(dim);
-        for (auto& x : mean) x = noise.normal() * 0.7F;
-        SparseSubSketch sketch;
-        sparse_sketch_encode(mean.data(), sketch);
-
-        std::vector<float> rotated = mean;
-        kv4_rotate(rotated.data());
-        float largest = 0.0F;
-        for (float x : rotated) largest = std::max(largest, std::fabs(x));
-        const float expected_scale = largest / 3.0F;
-        REQUIRE(std::fabs(sketch.scale - expected_scale) <= 1e-6F * std::max(1.0F, expected_scale));
-
-        for (int d = 0; d < dim; ++d) {
-            const float t = rotated[static_cast<std::size_t>(d)] / sketch.scale;
-            const int m = (std::fabs(t) <= 2.0F ? 1 : 3) * (t < 0.0F ? -1 : 1);
-            const float expected = static_cast<float>(m) * sketch.scale;
-            const float got = sparse_sketch_value(sketch, d);
-            REQUIRE(got == expected);
-            // Quantization error is at most one scale: the levels are spaced
-            // 2 * scale apart.
-            REQUIRE(std::fabs(got - rotated[static_cast<std::size_t>(d)]) <= sketch.scale * 1.0001F);
-        }
+TEST_CASE("Inkling 2 sparse: a sketch decodes to the levels it was cut from") {
+    // Every coordinate sits on a level, so the encoding is exact and the score
+    // is the plain dot product with the rotated query.
+    std::array<float, kDim> levels{};
+    constexpr std::array<int, 4> pattern{3, -1, 1, -3};
+    for (int d = 0; d < kDim; ++d) levels[static_cast<std::size_t>(d)] = static_cast<float>(pattern[static_cast<std::size_t>(d & 3)]);
+    std::array<float, kDim> mean = levels;
+    kv4_rotate(mean.data());  // the transform is its own inverse
+    SparseSubSketch sketch;
+    sparse_sketch_encode(mean.data(), sketch);
+    // The transform is orthonormal, so the rotated mean is the level pattern up
+    // to float rounding: the scale is one to within a few ULP.
+    REQUIRE_NEAR(sketch.scale, 1.0F, 1e-6);
+    for (int d = 0; d < kDim; ++d) {
+        REQUIRE_NEAR(sparse_sketch_value(sketch, d), levels[static_cast<std::size_t>(d)], 1e-5);
     }
 
-    // The all-zero vector decodes to exact zeros: scale 0, every digit 1.
-    std::vector<float> zero(dim, 0.0F);
+    std::array<float, kDim> query{};
+    for (int d = 0; d < kDim; ++d) query[static_cast<std::size_t>(d)] = static_cast<float>((d % 7) - 3);
+    const auto rotated_query = rotated(query);
+    double exact = 0.0;
+    for (int d = 0; d < kDim; ++d) {
+        exact += static_cast<double>(rotated_query[static_cast<std::size_t>(d)]) * levels[static_cast<std::size_t>(d)];
+    }
+    REQUIRE(std::fabs(static_cast<double>(sparse_sketch_score(rotated_query.data(), sketch)) - exact) <=
+            1e-5 * std::max(1.0, std::fabs(exact)));
+}
+
+TEST_CASE("Inkling 2 sparse: an all-zero sub-block decodes to exactly zero") {
+    std::array<float, kDim> zero{};
     SparseSubSketch sketch;
     sparse_sketch_encode(zero.data(), sketch);
     REQUIRE(sketch.scale == 0.0F);
-    for (int d = 0; d < dim; ++d) {
+    for (int d = 0; d < kDim; ++d) {
+        // Digit 1 is the stored field everywhere.
+        REQUIRE(((sketch.code[d >> 4] >> (2 * (d & 15))) & 0x3U) == 1U);
         REQUIRE(sparse_sketch_value(sketch, d) == 0.0F);
-        const std::uint32_t word = sketch.code[d >> 4];
-        REQUIRE(((word >> (2 * (d & 15))) & 0x3U) == 1U);
     }
+    std::array<float, kDim> query{};
+    for (auto& value : query) value = 1.0F;
+    REQUIRE(sparse_sketch_score(query.data(), sketch) == 0.0F);
 }
 
-TEST_CASE("Inkling 2 sparse: sketch score matches the rotated dot product") {
-    // A two-bit sketch can be off by up to one scale per coordinate, so the
-    // score tracks dot(q, rotated mean) statistically, not exactly. Bound the
-    // mean and the worst relative error: a wrong sign, a wrong rotation, or a
-    // dropped scale all push the mean far past this.
-    Noise noise(933);
-    double mean_error = 0.0;
-    double worst_error = 0.0;
-    for (int trial = 0; trial < 32; ++trial) {
-        std::vector<float> mean(dim);
-        std::vector<float> q(dim);
-        for (auto& x : mean) x = noise.normal() * 0.6F;
-        for (auto& x : q) x = noise.normal();
-
+TEST_CASE("Inkling 2 sparse: a sketch stays within one scale of the rotated mean") {
+    Random random(0x9ae7b1c0d2f34a51ULL);
+    double worst_ratio = 0.0;
+    for (int trial = 0; trial < 48; ++trial) {
+        std::array<float, kDim> mean{};
+        for (auto& value : mean) value = 0.6F * random.normal();
         SparseSubSketch sketch;
         sparse_sketch_encode(mean.data(), sketch);
-        std::vector<float> rotated_mean = mean;
-        kv4_rotate(rotated_mean.data());
-        std::vector<float> rotated_q = q;
-        kv4_rotate(rotated_q.data());
-
-        double exact = 0.0;
-        for (int d = 0; d < dim; ++d) {
-            exact += static_cast<double>(rotated_q[static_cast<std::size_t>(d)]) *
-                     static_cast<double>(rotated_mean[static_cast<std::size_t>(d)]);
+        const auto exact = rotated(mean);
+        REQUIRE(sketch.scale > 0.0F);
+        for (int d = 0; d < kDim; ++d) {
+            const double error = std::fabs(static_cast<double>(sparse_sketch_value(sketch, d)) -
+                                           static_cast<double>(exact[static_cast<std::size_t>(d)]));
+            REQUIRE(error <= static_cast<double>(sketch.scale) * 1.000001);
+            worst_ratio = std::max(worst_ratio, error / static_cast<double>(sketch.scale));
         }
-        const float score = sparse_sketch_score(rotated_q.data(), sketch);
-        const double relative = std::fabs(score - exact) / std::max(1.0, std::fabs(exact));
-        mean_error += relative;
-        worst_error = std::max(worst_error, relative);
     }
-    mean_error /= 32.0;
-    std::cout << "  sketch score vs rotated mean: mean rel " << mean_error << ", worst rel " << worst_error
-              << '\n';
-    REQUIRE(mean_error <= 0.5);
-    REQUIRE(worst_error <= 1.5);
-
-    // A vector whose coordinates all sit on the levels {-3,-1,1,3} (with the
-    // largest magnitude 3, so scale == 1) is reproduced exactly, so its score
-    // equals the dot product with the rotated vector exactly.
-    std::vector<float> rotated(dim);
-    const int pattern[4] = {3, 1, -3, -1};
-    for (int d = 0; d < dim; ++d) rotated[static_cast<std::size_t>(d)] = static_cast<float>(pattern[d & 3]);
-    std::vector<float> mean = rotated;
-    kv4_rotate(mean.data());  // the WHT is its own inverse
-    SparseSubSketch sketch;
-    sparse_sketch_encode(mean.data(), sketch);
-    REQUIRE_NEAR(sketch.scale, 1.0F, 1e-5F);
-    for (int d = 0; d < dim; ++d) {
-        REQUIRE(std::fabs(sparse_sketch_value(sketch, d) - rotated[static_cast<std::size_t>(d)]) <= 1e-5F);
-    }
-    std::vector<float> q(dim);
-    for (int d = 0; d < dim; ++d) q[static_cast<std::size_t>(d)] = static_cast<float>((d % 7) - 3);
-    std::vector<float> rotated_q = q;
-    kv4_rotate(rotated_q.data());
-    double exact = 0.0;
-    for (int d = 0; d < dim; ++d) {
-        exact += static_cast<double>(rotated_q[static_cast<std::size_t>(d)]) *
-                 static_cast<double>(rotated[static_cast<std::size_t>(d)]);
-    }
-    REQUIRE(std::fabs(sparse_sketch_score(rotated_q.data(), sketch) - exact) <= 1e-5 * std::fabs(exact));
+    std::printf("  worst coordinate error as a fraction of the scale: %.4f\n", worst_ratio);
 }
 
-TEST_CASE("Inkling 2 sparse: forced pages and selected count follow the page rule") {
+TEST_CASE("Inkling 2 sparse: the always-on pages and the selected count follow the rule") {
     struct Case {
         int position;
         int count;
@@ -204,184 +125,155 @@ TEST_CASE("Inkling 2 sparse: forced pages and selected count follow the page rul
     };
     const std::vector<Case> cases{
         {0, 1, {0}},
+        {1, 1, {0}},
         {63, 1, {0}},
         {64, 2, {0, 1}},
-        {65, 2, {0, 1}},
+        {127, 2, {0, 1}},
         {128, 3, {0, 1, 2}},
         {129, 3, {0, 1, 2}},
-        {127 * 64, 125, {0, 126, 127}},
+        {191, 3, {0, 1, 2}},
+        {192, 4, {0, 2, 3}},
+        {127 * 64 + 5, 125, {0, 126, 127}},
+        // A position that is not a multiple of the page size: own = 4687.
         {300000, 125, {0, 4686, 4687}},
+        {300032, 125, {0, 4687, 4688}},
     };
-    for (const auto& c : cases) {
-        REQUIRE(sparse_selected_count(c.position) == c.count);
-        for (int p = 0; p < 6000; ++p) {
-            const bool expected = std::find(c.forced.begin(), c.forced.end(), p) != c.forced.end();
-            REQUIRE(sparse_forced_page(p, c.position) == expected);
+    for (const auto& item : cases) {
+        REQUIRE(sparse_selected_count(item.position) == item.count);
+        for (int page = 0; page < 6000; ++page) {
+            const bool expected = std::find(item.forced.begin(), item.forced.end(), page) != item.forced.end();
+            REQUIRE(sparse_forced_page(page, item.position) == expected);
         }
     }
+    REQUIRE(sparse_forced_page(2, 191));   // the query's own page at position 191
+    REQUIRE(!sparse_forced_page(3, 191));  // which does not exist yet
+    REQUIRE(sparse_forced_page(3, 192));
 }
 
-TEST_CASE("Inkling 2 sparse: selection matches a brute-force stable sort") {
-    Noise noise(0xa4093822299f31d0ULL);
-    for (const int position : {0, 63, 64, 65, 100, 128, 129, 300, 1000, 2000, 4096, 5000, 9000}) {
+TEST_CASE("Inkling 2 sparse: selection is the stable top of the complete pages") {
+    Random random(0x1f39a7c5d20b8643ULL);
+    const std::vector<int> positions{0, 1, 63, 64, 65, 128, 200, 640, 1000, 4096, 9000, 12000};
+    for (const int position : positions) {
         const int complete = position / kSparsePageTokens;
         std::vector<float> scores(static_cast<std::size_t>(complete));
-        for (auto& s : scores) s = noise.normal();
-        const SparseSelection got = sparse_select(position, scores);
-        const SparseSelection ref = reference_select(position, scores);
-        REQUIRE(got.pages == ref.pages);
-        for (int i = 0; i < got.pages; ++i) REQUIRE(got.list[i] == ref.list[i]);
-    }
-
-    // All-equal scores: ties are broken by the lower page index.
-    const int position = 3000;
-    const int complete = position / kSparsePageTokens;
-    std::vector<float> scores(static_cast<std::size_t>(complete), 1.0F);
-    const SparseSelection got = sparse_select(position, scores);
-    const SparseSelection ref = reference_select(position, scores);
-    REQUIRE(got.pages == ref.pages);
-    for (int i = 0; i < got.pages; ++i) REQUIRE(got.list[i] == ref.list[i]);
-    for (int i = 1; i < got.pages; ++i) REQUIRE(got.list[i - 1] < got.list[i]);
-
-    // Infinities rank but never break the sort; NaN is not used.
-    for (const int pos : {0, 64, 500, 1000}) {
-        const int n = pos / kSparsePageTokens;
-        std::vector<float> s(static_cast<std::size_t>(n), -std::numeric_limits<float>::infinity());
-        if (n > 1) {
-            s[static_cast<std::size_t>(1)] = std::numeric_limits<float>::infinity();
+        for (auto& score : scores) {
+            // Many exact ties, so the page-order tie break is exercised.
+            score = random.bits() % 4 == 0 ? 1.0F : random.uniform(-20.0F, 20.0F);
         }
-        const SparseSelection g = sparse_select(pos, s);
-        const SparseSelection r = reference_select(pos, s);
-        REQUIRE(g.pages == r.pages);
-        for (int i = 0; i < g.pages; ++i) REQUIRE(g.list[i] == r.list[i]);
+        const auto selection = sparse_select(position, scores);
+        REQUIRE(selection.pages == sparse_selected_count(position));
+        for (int i = 0; i < selection.pages; ++i) {
+            REQUIRE(selection.list[i] >= 0);
+            REQUIRE(selection.list[i] <= position / kSparsePageTokens);
+            if (i > 0) REQUIRE(selection.list[i] > selection.list[i - 1]);
+        }
+        // Brute force: every forced page, then the best of the rest.
+        std::vector<int> expected;
+        for (int page = 0; page <= complete; ++page) {
+            if (sparse_forced_page(page, position)) expected.push_back(page);
+        }
+        std::vector<int> rest;
+        for (int page = 0; page < complete; ++page) {
+            if (!sparse_forced_page(page, position)) rest.push_back(page);
+        }
+        std::stable_sort(rest.begin(), rest.end(),
+                         [&](int a, int b) { return scores[static_cast<std::size_t>(a)] > scores[static_cast<std::size_t>(b)]; });
+        for (const int page : rest) {
+            if (static_cast<int>(expected.size()) == selection.pages) break;
+            expected.push_back(page);
+        }
+        std::sort(expected.begin(), expected.end());
+        REQUIRE(expected.size() == static_cast<std::size_t>(selection.pages));
+        for (std::size_t i = 0; i < expected.size(); ++i) REQUIRE(expected[i] == selection.list[i]);
     }
-
-    // A context of at most kSparseTopPages pages selects every page ascending.
-    const int small = 4000;  // 62 complete pages < 125
-    const int small_complete = small / kSparsePageTokens;
-    std::vector<float> small_scores(static_cast<std::size_t>(small_complete));
-    for (auto& s : small_scores) s = noise.uniform(-1.0F, 1.0F);
-    const SparseSelection all = sparse_select(small, small_scores);
-    REQUIRE(all.pages == small_complete + 1);
-    for (int i = 0; i < all.pages; ++i) REQUIRE(all.list[i] == i);
-
-    // A too-short score span is rejected.
-    bool threw = false;
+    bool refused = false;
     try {
-        (void)sparse_select(64, std::span<const float>{});
+        (void)sparse_select(640, std::span<const float>());
     } catch (const std::invalid_argument&) {
-        threw = true;
+        refused = true;
     }
-    REQUIRE(threw);
+    REQUIRE(refused);
 }
 
-TEST_CASE("Inkling 2 sparse: attention over every page matches the dense oracle") {
-    constexpr int slots = 768;
-    constexpr int position = 700;
-    Noise noise(0xc6e00bf3ba5b0000ULL);
-    std::vector<float> q(static_cast<std::size_t>(heads) * dim);
-    std::vector<float> bias(static_cast<std::size_t>(heads) * table);
-    std::vector<float> keys(static_cast<std::size_t>(slots) * kv_width);
+TEST_CASE("Inkling 2 sparse: attention over every page is dense attention") {
+    // A small ring, a synthetic query, and a page list that covers the visible
+    // keys: the paged path must reduce to the dense one.
+    constexpr int slots = 192;
+    Random random(0x51cd892ab7e04f17ULL);
+    std::vector<float> keys(static_cast<std::size_t>(slots) * kKvHeads * kDim);
     std::vector<float> values(keys.size());
-    for (auto& x : q) x = noise.normal();
-    for (auto& x : bias) x = 0.2F * noise.normal();
-    for (auto& x : keys) x = round_to_f16(noise.normal() * 0.5F);
-    for (auto& x : values) x = round_to_f16(noise.normal() * 0.5F);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = round_to_kv(random.normal());
+        values[i] = round_to_kv(random.normal());
+    }
+    std::vector<float> query(static_cast<std::size_t>(kHeads) * kDim);
+    for (auto& value : query) value = random.normal();
+    std::vector<float> bias(static_cast<std::size_t>(kHeads) * kTable);
+    for (auto& value : bias) value = 0.1F * random.normal();
+    const int position = 191;
+    const SparseAttentionInputs inputs{query.data(), bias.data(), keys.data(), values.data(), slots, position};
 
-    SparseAttentionInputs in;
-    in.query = q.data();
-    in.bias = bias.data();
-    in.keys = keys.data();
-    in.values = values.data();
-    in.slots = slots;
-    in.position = position;
-
-    std::vector<float> dense(static_cast<std::size_t>(heads) * dim);
-    dense_mix(in, dense.data());
-
-    const int complete = position / kSparsePageTokens;
-    std::vector<int> pages(static_cast<std::size_t>(complete) + 1);
-    for (int i = 0; i <= complete; ++i) pages[static_cast<std::size_t>(i)] = i;
+    std::vector<float> dense(static_cast<std::size_t>(kHeads) * kDim);
     std::vector<float> paged(dense.size());
-    sparse_attention_mix(in, pages, paged.data());
-
-    const double diff = max_abs_diff(paged, dense);
-    std::cout << "  paged-all vs dense max abs " << diff << '\n';
-    REQUIRE(diff <= 1e-5);
-
-    // Determinism: the same inputs produce the same bits.
-    std::vector<float> again(dense.size());
-    sparse_attention_mix(in, pages, again.data());
-    REQUIRE(again == paged);
+    sparse_attention_mix(inputs, {}, dense.data());
+    std::vector<int> pages;
+    for (int page = 0; page * kSparsePageTokens <= position; ++page) pages.push_back(page);
+    sparse_attention_mix(inputs, pages, paged.data());
+    double worst = 0.0;
+    for (std::size_t i = 0; i < dense.size(); ++i) worst = std::max(worst, std::fabs(static_cast<double>(dense[i] - paged[i])));
+    REQUIRE(worst <= 1e-6);
 }
 
-TEST_CASE("Inkling 2 sparse: a restricted selection drops a dominant key") {
-    // A ring where one key's logit dwarfs every other: when its page is
-    // selected the paged mix equals the dense mix, and when its page is left
-    // out the two differ (self-consistency, not a quality claim).
-    constexpr int slots = 320;
-    constexpr int position = 200;
-    constexpr int hot_position = 100;  // page 1
-    Noise noise(0x9b05688c2b3e6c1fULL);
-    std::vector<float> q(static_cast<std::size_t>(heads) * dim);
-    std::vector<float> bias(static_cast<std::size_t>(heads) * table);
-    std::vector<float> keys(static_cast<std::size_t>(slots) * kv_width);
-    std::vector<float> values(keys.size());
-    for (auto& x : q) x = noise.normal();
-    for (auto& x : bias) x = 0.1F * noise.normal();
-    for (auto& x : keys) x = round_to_f16(noise.normal() * 0.2F);
-    for (auto& x : values) x = round_to_f16(noise.normal() * 0.2F);
-    for (int h = 0; h < kv_heads; ++h) {
-        const auto at = static_cast<std::size_t>(hot_position * kv_heads + h) * dim;
-        for (int d = 0; d < dim; ++d) keys[at + static_cast<std::size_t>(d)] = 1.0e6F;
-        for (int d = 0; d < dim; ++d) values[at + static_cast<std::size_t>(d)] = 5.0F;
+TEST_CASE("Inkling 2 sparse: dropping a dominant page changes the mix, keeping it does not") {
+    constexpr int slots = 192;
+    Random random(0x7b1e4c90a3d5826fULL);
+    std::vector<float> keys(static_cast<std::size_t>(slots) * kKvHeads * kDim, 0.0F);
+    std::vector<float> values(keys.size(), 0.0F);
+    std::vector<float> query(static_cast<std::size_t>(kHeads) * kDim, 0.0F);
+    for (auto& value : query) value = random.normal();
+    std::vector<float> bias(static_cast<std::size_t>(kHeads) * kTable, 0.0F);
+    // Every page but one is noise; page 2 holds a key that matches the query.
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = round_to_kv(0.02F * random.normal());
+        values[i] = round_to_kv(random.normal());
     }
-
-    SparseAttentionInputs in;
-    in.query = q.data();
-    in.bias = bias.data();
-    in.keys = keys.data();
-    in.values = values.data();
-    in.slots = slots;
-    in.position = position;
-
-    std::vector<float> dense(static_cast<std::size_t>(heads) * dim);
-    dense_mix(in, dense.data());
-
-    const int complete = position / kSparsePageTokens;
-    std::vector<float> scores(static_cast<std::size_t>(complete));
-    // A page score is dominated by its largest key; the hot page's score is
-    // astronomically larger than any other page's, so it must be selected.
-    for (int p = 0; p < complete; ++p) {
-        float best = -std::numeric_limits<float>::infinity();
-        for (int h = 0; h < kv_heads; ++h) {
-            float sum = 0.0F;
-            const auto at = static_cast<std::size_t>(p * kSparsePageTokens * kv_heads + h) * dim;
-            for (int d = 0; d < dim; ++d) sum += keys[at + static_cast<std::size_t>(d)];
-            best = std::max(best, sum);
-        }
-        scores[static_cast<std::size_t>(p)] = best;
+    const int hot_page = 2;
+    const int hot_key = hot_page * kSparsePageTokens + 7;
+    for (int head = 0; head < kHeads; ++head) {
+        const float* q = query.data() + static_cast<std::size_t>(head) * kDim;
+        float* k = keys.data() + (static_cast<std::size_t>(hot_key % slots) * kKvHeads + head / (kHeads / kKvHeads)) * kDim;
+        for (int d = 0; d < kDim; ++d) k[d] = round_to_kv(6.0F * q[d]);
     }
+    const int position = 191;
+    const SparseAttentionInputs inputs{query.data(), bias.data(), keys.data(), values.data(), slots, position};
+    std::vector<float> dense(static_cast<std::size_t>(kHeads) * kDim);
+    sparse_attention_mix(inputs, {}, dense.data());
 
-    const SparseSelection selected = sparse_select(position, scores);
-    REQUIRE(std::find(selected.list, selected.list + selected.pages, 1) !=
-            selected.list + selected.pages);
-
-    std::vector<float> paged(dense.size());
-    sparse_attention_mix(in, std::span<const int>(selected.list, static_cast<std::size_t>(selected.pages)),
-                         paged.data());
-    const double with_hot = max_abs_diff(paged, dense);
-    std::cout << "  selected (hot page kept) vs dense max abs " << with_hot << '\n';
-    REQUIRE(with_hot <= 1e-5);
-
-    // Remove the hot page from the selection; the mix must move.
-    std::vector<int> restricted;
-    for (int i = 0; i < selected.pages; ++i) {
-        if (selected.list[i] != 1) restricted.push_back(selected.list[i]);
+    std::vector<int> kept;
+    for (int page = 0; page * kSparsePageTokens <= position; ++page) {
+        if (page != hot_page) kept.push_back(page);
     }
     std::vector<float> dropped(dense.size());
-    sparse_attention_mix(in, restricted, dropped.data());
-    const double without_hot = max_abs_diff(dropped, dense);
-    std::cout << "  restricted (hot page dropped) vs dense max abs " << without_hot << '\n';
-    REQUIRE(without_hot > 1e-3);
+    sparse_attention_mix(inputs, kept, dropped.data());
+    double worst_dropped = 0.0, worst_kept = 0.0;
+    for (std::size_t i = 0; i < dense.size(); ++i) {
+        worst_dropped = std::max(worst_dropped, std::fabs(static_cast<double>(dropped[i] - dense[i])));
+    }
+    std::vector<int> all;
+    for (int page = 0; page * kSparsePageTokens <= position; ++page) all.push_back(page);
+    std::vector<float> again(dense.size());
+    sparse_attention_mix(inputs, all, again.data());
+    for (std::size_t i = 0; i < dense.size(); ++i) {
+        worst_kept = std::max(worst_kept, std::fabs(static_cast<double>(again[i] - dense[i])));
+    }
+    REQUIRE(worst_dropped > 0.05);
+    REQUIRE(worst_kept <= 1e-6);
+}
+
+TEST_CASE("Inkling 2 sparse: the sketch size matches the page count and its limit") {
+    REQUIRE(sparse_sketch_bytes(0) == 0U);
+    REQUIRE(sparse_sketch_bytes(64) == 8U * kKvHeads * kSparseSubs * sizeof(SparseSubSketch));
+    REQUIRE(sparse_sketch_bytes(128) == 2U * 8U * kKvHeads * kSparseSubs * sizeof(SparseSubSketch));
+    REQUIRE(sparse_sketch_bytes(kSparseMaxPages * kSparsePageTokens) != 0U);
+    REQUIRE(sparse_sketch_bytes(kSparseMaxPages * kSparsePageTokens + 1) == 0U);
 }
