@@ -320,8 +320,7 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
     auto& m = s->moe;
     if (!s->alloc(s->ids, rows, error) || !s->alloc(s->current, page, error) ||
         !s->alloc(s->other, page, error) || !s->alloc(s->bank_first, page, error) ||
-        !s->alloc(s->bank_last, page, error) || !s->alloc(s->ffn_input, page, error) ||
-        !s->alloc(s->attn_out, tile, error) ||
+        !s->alloc(s->bank_last, page, error) ||
         !s->alloc(s->attn_inputs, 3 * tile, error) || !s->alloc(s->msg_a, 2 * tile, error) ||
         !s->alloc(s->msg_kv, 2 * tile, error) || !s->alloc(s->controllers, 3 * tile, error) ||
         !s->alloc(s->rank, 3 * chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
@@ -331,6 +330,11 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
         !s->alloc(m.weights, routes, error) || !s->alloc(m.situ, routes * kMoeIntermediate, error) ||
         !s->alloc(m.down, routes * kHidden, error)) return false;
     for (auto& block : s->blocks) if (!s->alloc(block, page, error)) return false;
+    // Only the visit-major page path uses these, so the chunked path's
+    // footprint and arena stay exactly as they were.
+    if (s->span > 0 && (!s->alloc(s->ffn_input, page, error) || !s->alloc(s->attn_out, tile, error))) {
+        return false;
+    }
     m.ids = s->route_log;
     s->grouped = options.grouped_prefill;
     if (!s->alloc(s->table, kTableEntries, error) || !s->alloc(s->selected, routes, error) ||

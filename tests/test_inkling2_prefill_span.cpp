@@ -226,6 +226,8 @@ std::vector<ToyEngine::Row> run_schedule(std::uint32_t chunk, std::uint32_t span
 TEST_CASE("Inkling 2 prefill span: plan validation keeps the chunk partition") {
     REQUIRE(plan_prefill_span({1024, 0, 32768}).value.visit_major() == false);
     REQUIRE(plan_prefill_span({1024, 4096, 32768}).value.span == 4096);
+    // One chunk per page is the chunked path, not a degenerate page.
+    REQUIRE(!plan_prefill_span({1024, 1024, 32768}).value.visit_major());
     // A span must be whole chunks, or the tile partition would move.
     const auto ragged = plan_prefill_span({1024, 1536, 32768});
     REQUIRE(!ragged.ok());

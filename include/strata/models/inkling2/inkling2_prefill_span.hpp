@@ -59,11 +59,12 @@ struct PrefillSpanPlan {
     int span{};     // 0 for the chunked path
     int context{};
 
-    [[nodiscard]] bool visit_major() const noexcept { return span != 0; }
+    // A page of one chunk is the chunked path: same tile, same order.
+    [[nodiscard]] bool visit_major() const noexcept { return span > chunk; }
     // Rows of the buffers that scale with the page.
-    [[nodiscard]] int rows() const noexcept { return span > chunk ? span : chunk; }
-    // Tokens of one visit-major page handed to the device in one forward.
-    [[nodiscard]] int page() const noexcept { return span != 0 ? span : chunk; }
+    [[nodiscard]] int rows() const noexcept { return page(); }
+    // Tokens of one page handed to the device in one forward.
+    [[nodiscard]] int page() const noexcept { return span > chunk ? span : chunk; }
 };
 
 // Rejects a span that is not a whole number of chunks (it would shift the
