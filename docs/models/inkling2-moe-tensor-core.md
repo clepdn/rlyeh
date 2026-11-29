@@ -151,37 +151,52 @@ the working set is resident.
 
 ## Per-group dispatch by residency (tried, rejected)
 
-The obvious next step is to dispatch per group: resident experts to the mma
-kernels, the rest to the CUDA-core kernels, in the same call behind the same
-flag. It was implemented (`MoeGroup::tensor_cores`, filled by
-`moe_build_groups`), measured, and reverted, because it never did any
-tensor-core work in the runtime:
+Dispatching per group - resident experts to the mma kernels, the rest to the
+CUDA-core kernels, in one call behind the same flag - is the obvious next step.
+It was implemented, measured and reverted. The flags themselves were correct; the
+dispatch lost because of how it launched, and the misreading that came before
+this entry is worth recording.
 
-- **The residency flags were always zero.** The runtime's residency array is
-  only written by `promotions_idle()`, which publishes in-flight promotions;
-  nothing at load fills it, so `moe_build_groups` flagged 0 of 128 groups on
-  every layer (verified with a temporary audit of two visits). Deriving the flag
-  from the record address instead - a record is resident when the table serves it
-  from a cache slot rather than its mapped copy - also produced 0 of 128, so the
-  table itself was still pointing at mapped records for every expert at the time
-  the groups were built.
-- **The dispatch path cost 38% with zero groups flagged.** A 9,015-token prefill
-  ran at 209.8 tok/s with the flag off and 151.8 tok/s with it on. The launcher
-  sized its route-dimension grid from the caller's loose `max_count` (= tokens),
-  so at a 4,096-token page it launched 18 x 32 x 128 and 36 x 32 x 128 - 221k
-  launch-and-exit CTAs per visit, ~1.7 s per forward. Sizing that grid from the
-  kernels instead (one CTA per group and column tile, walking the group's route
-  tiles internally) removed most but not all of the gap.
+**What the residency audit says.** On `inkling2/integration`, with the model
+loaded and the preload on, the first forward of a 1k prompt shows:
 
-So the earlier sign that dispatch works - a mix of two arithmetics must land
-between its parts - was never real: the tensor-core kernels were idle, and the
-logit spread that run reported came from the handful of experts promoted *during*
-prefill, which the residency bookkeeping did flag mid-run.
+    [audit forward] table_resident=614 bookkeeping=614 both=614
+                    table_only=0 book_only=0 slots=614 dirty=0 copying=0
+    per layer: 0,0,0,0,0,0,128,128,128,128,51,0 / 0,0,0,0,0,0,0,0,51,0,0,0
 
-What a retry needs: a residency signal that is true at group-build time (the
-record addresses deserve a second look - either the table upload or the cache is
-not publishing what `table_host` says), and launch shapes that do not depend on
-`max_count`. Until then the flag stays a single-arithmetic opt-in.
+so the expert table already serves every preloaded record (614 = the slot count)
+out of the arena, and the residency bookkeeping agrees with the table record for
+record. The preload fills whole layers in order of passes per token, which puts
+the looped layers first: layers 0-5 are cold, and an audit that samples them
+reads "always zero" - which is what an earlier version of this note wrongly
+called a stale publish path. During a copy wave the same audit shows
+`table_resident=518 bookkeeping=518 copying=1`, i.e. the 96 victims fall back to
+their mapped copies exactly as designed.
+
+What the arena actually serves, measured on the same base with `RuntimeProfile`
+(`expert_vram_uses / expert_uses`):
+
+| | 1k prompt | 10.2k prompt |
+| --- | --- | --- |
+| prefill route hit rate | 28.8% | 72.5% |
+| prefill | 188 tok/s | 186 tok/s |
+| decode route hit rate | 64.5% | 75.1% |
+| decode | 29.3 tok/s | 35.9 tok/s |
+
+So prefill is not leaving the arena idle - the traffic-weighted hit rate is 29%
+for a single 1k page and 72% once the cache has seen a few pages - but it is also
+not high enough for a mixed dispatch to pay, because the non-resident three
+quarters of a 1k page still stream over PCIe.
+
+**Why the dispatch lost.** With the flags right, the launch still cost 38% of
+prefill (209.8 tok/s with the flag off against 151.8 with it on, 9,015 tokens):
+the launcher sized its route-dimension grid from the caller's loose `max_count`
+(= tokens), so a 4,096-token page launched 18 x 32 x 128 and 36 x 32 x 128 -
+221k launch-and-exit CTAs per visit, ~1.7 s per forward, most of them for groups
+that had no routes in that tile. Sizing the grid from the groups instead (one CTA
+per group and column tile, walking the group's route tiles internally) is the
+first thing a retry needs; the second is a hit rate above the ~50% where a 5x
+arithmetic win on part of the page outruns the streaming penalty on the rest.
 
 ## Accuracy
 
