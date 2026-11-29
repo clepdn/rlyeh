@@ -15,7 +15,9 @@ turn 7: [system][user: and Y?][tool: src/b.cpp][tool: src/a.cpp (4120 tok)][user
                                                  ^^^^^^^^^^^^^^^^^^^ paste, do not prefill
 ```
 
-The feature is opt-in, default off: `STRATA_INKLING2_CARTRIDGES=<directory>` on
+Nothing is read, written or harvested unless `STRATA_INKLING2_CARTRIDGES` names a
+directory: the feature is opt-in, default off, and a request served without it
+takes exactly the path it took before. `STRATA_INKLING2_CARTRIDGES=<directory>` on
 `strata-server` / `strata-chat` (a directory that is named also *grows*: the
 server cuts the spans it had to prefill into cartridges, bounded by
 `STRATA_INKLING2_CARTRIDGE_CACHE_GIB`), `--dir <directory>` on the cartridge
