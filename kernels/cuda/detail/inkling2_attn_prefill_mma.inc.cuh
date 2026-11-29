@@ -32,8 +32,9 @@ __device__ __forceinline__ void split_pair(float x, float y, unsigned& hi, unsig
 // Sliding visits: one split; a CTA scans [oldest key of its first query, its
 // last query] and each row masks keys 1024 or more positions back.
 __global__ __launch_bounds__(kMmaThreads, 1) void prefill_mma(
-    const float* q, const float* bias, const __half* keys, const __half* values,
-    float* partials, int start, int tokens, int slots, int splits, int keys_per_split, bool full) {
+    const float* q, const float* bias, const __half* keys, const __half* values, const std::uint8_t* keys4,
+    const std::uint8_t* values4, float* partials, int start, int tokens, int slots, int splits,
+    int keys_per_split, bool full) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int group = lane / 4, quad = lane % 4;
     const int kv_head = blockIdx.z;
@@ -81,9 +82,19 @@ __global__ __launch_bounds__(kMmaThreads, 1) void prefill_mma(
             if (key < count) {
                 int slot = base_slot + key;
                 if (slot >= slots) slot -= slots;
-                const auto offset = static_cast<std::size_t>(slot) * kKv + kv_head * kDim + d;
-                kk = load_kv_packed(keys, offset);
-                vv = load_kv_packed(values, offset);
+                if (keys4) {
+                    // A compressed row decodes into the same binary16 tile the
+                    // exact cache fills, so the MMA sees one binary16 rounding
+                    // of the dequantized value (the scalar paths keep F32).
+                    const float2 pair = kv4_pair(keys4 + kv4_row(slot, kv_head), d >> 1);
+                    const std::uint8_t* v_row = values4 + kv4_row(slot, kv_head);
+                    kk = __floats2half2_rn(pair.x, pair.y);
+                    vv = __floats2half2_rn(kv4_element(v_row, d), kv4_element(v_row, d + 1));
+                } else {
+                    const auto offset = static_cast<std::size_t>(slot) * kKv + kv_head * kDim + d;
+                    kk = load_kv_packed(keys, offset);
+                    vv = load_kv_packed(values, offset);
+                }
             }
             *reinterpret_cast<__half2*>(&k_tile[key * kKStride + d]) = kk;
             v_tile[d * kVStride + key] = __low2half(vv);

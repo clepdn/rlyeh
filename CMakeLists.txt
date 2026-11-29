@@ -341,6 +341,26 @@ if(STRATA_HAS_INKLING2_CUDA)
 endif()
 target_link_libraries(strata_models PUBLIC strata_inkling2_device)
 
+if(STRATA_HAS_INKLING2_CUDA)
+    # Standalone check of the opt-in four-bit KV format. It uses no tensor
+    # cores, so it is also runnable in an SM61 fallback build; the attention
+    # kernels themselves still require SM75 at run time.
+    add_executable(strata-inkling2-kv4-device
+        tests/cuda/inkling2_kv4_device.cu
+        src/models/inkling2/inkling2_kv4.cpp
+    )
+    target_include_directories(strata-inkling2-kv4-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(strata-inkling2-kv4-device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata-inkling2-kv4-device PRIVATE
+        strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata-inkling2-kv4-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
+    add_test(NAME strata-inkling2-kv4-device COMMAND strata-inkling2-kv4-device)
+endif()
+
 add_library(strata_app STATIC
     src/app/runtime.cpp
     src/app/openai_protocol.cpp

@@ -99,8 +99,12 @@ __device__ __forceinline__ void prepare_kv_head(const float* k0, const float* v0
     const float scale = is_v ? rsqrtf(sum / kDim + kEps)
                              : fminf(1.0F, kQkClip / (sqrtf(sum) + 1.0e-6F));
     (is_v ? v : k)[static_cast<std::size_t>(t) * kKv + c] = a * scale;
-    const auto slot = static_cast<std::size_t>((start + t) % slots);
-    (is_v ? values : keys)[slot * kKv + c] = __float2half_rn(a * scale);
+    // A compressed visit keeps no FP16 ring; its four-bit row is written from
+    // this same FP32 value by kv4_compress after this kernel.
+    if (__half* ring = is_v ? values : keys) {
+        const auto slot = static_cast<std::size_t>((start + t) % slots);
+        ring[slot * kKv + c] = __float2half_rn(a * scale);
+    }
 }
 
 __global__ void prepare_kv(const float* k0, const float* v0, const float* history,
@@ -205,4 +209,33 @@ __global__ void save_history(float* history, const float* k0, const float* v0,
     for (int j = 0; j < 3; ++j) tail[j] = conv_sample(x, old, channels, tokens + j - 3, c);
 #pragma unroll
     for (int j = 0; j < 3; ++j) history[3 * i + j] = tail[j];
+}
+
+
+// Opt-in four-bit KV ring (see inkling2_attn_kv4.inc.cuh): rotate and
+// quantize this chunk's K/V, which prepare_kv has just written to the FP32
+// scratch, into the compressed ring. One block per (head, token, is_v) with
+// one thread per head coordinate.
+__global__ void kv4_compress(const float* k, const float* v, std::uint8_t* keys, std::uint8_t* values,
+                             int start, int slots) {
+    __shared__ float wht[kDim];
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const bool is_v = blockIdx.z != 0;
+    const int c = head * kDim + threadIdx.x;
+    // The exact ring holds binary16; quantizing that same rounding keeps the
+    // two caches comparable and the host oracle exact.
+    const float raw = (is_v ? v : k)[static_cast<std::size_t>(t) * kKv + c];
+    const float rounded = __half2float(__float2half_rn(raw));
+    kv4_store_vector(rounded, (is_v ? values : keys) + kv4_row((start + t) % slots, head), wht);
+}
+
+// Rotated copy of the prepared query: scores against a compressed ring use
+// dot(qH, kH), which equals dot(q, k) because the transform is orthonormal.
+__global__ void kv4_rotate_q(float* rotated, const float* q, int tokens) {
+    __shared__ float wht[kDim];
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const auto row = (static_cast<std::size_t>(t) * kHeads + head) * kDim;
+    rotated[row + threadIdx.x] = kv4_wht(q[row + threadIdx.x], wht);
 }

@@ -56,9 +56,15 @@ struct AttentionTrace {
     const float* bias{}; // [tokens, 24, 1025], includes negative sink logit
     const float* value_mix{}; // [tokens, 24, 128], before the gate
     // Physical FP16 slots for this visit, [cache_slots, 8, 128]. Unwritten
-    // slots are undefined. Token p maps to slot p % cache_slots.
+    // slots are undefined. Token p maps to slot p % cache_slots. Null when the
+    // visit uses the compressed cache, which reports keys4/values4 instead.
     const std::uint16_t* keys{};
     const std::uint16_t* values{};
+    // Four-bit rotated rows for this visit, [cache_slots, 8, 72] bytes, same
+    // slot mapping. See inkling2_kv4.hpp for the format; null unless the visit
+    // is compressed.
+    const std::uint8_t* keys4{};
+    const std::uint8_t* values4{};
     int cache_slots{};
     // This visit's FP32 short-conv history after the call, [2*1024 + 2304, 3].
     const float* history{};
@@ -69,8 +75,9 @@ struct AttentionTrace {
 // produce bit-identical outputs, traces, KV and history.
 enum class AttentionDecodePath { Optimized, Reference };
 
-// Mini, one sequence, one device/stream. Owns FP16 KV and FP32 short-conv
-// history per logical visit, plus a workspace shared by the 48 visits. It does
+// Mini, one sequence, one device/stream. Owns KV (exact FP16, or four-bit for
+// the full visits when asked) and FP32 short-conv history per logical visit,
+// plus a workspace shared by the 48 visits. It does
 // not own the caller's stream; keep it alive through destruction. Not thread
 // safe. Select the device before initialize, forward, reset and destruction.
 class Inkling2Attention {
@@ -82,8 +89,12 @@ public:
 
     [[nodiscard]] static bool cuda_available() noexcept;
     // Context capacity in tokens; max_chunk bounds prefill scratch footprint.
-    // stream is a cudaStream_t, or nullptr for the default stream.
-    [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error);
+    // stream is a cudaStream_t, or nullptr for the default stream. With kv4
+    // the eight full-attention visits keep their ring as four-bit rotated
+    // groups (inkling2_kv4.hpp) instead of FP16; the default keeps every visit
+    // exact. The flag is fixed at initialize.
+    [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error,
+                                  bool kv4 = false);
     [[nodiscard]] bool reset(std::string& error);
 
     // Inputs are post-residual-mix and post-loop-control, but before norms.

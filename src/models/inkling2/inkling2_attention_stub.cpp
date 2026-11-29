@@ -4,7 +4,7 @@ namespace strata::inkling2 {
 
 Inkling2Attention::~Inkling2Attention() = default;
 bool Inkling2Attention::cuda_available() noexcept { return false; }
-bool Inkling2Attention::initialize(int, int, void*, std::string& error) {
+bool Inkling2Attention::initialize(int, int, void*, std::string& error, bool) {
     error = "Inkling 2 attention requires a CUDA build with SM75 support";
     return false;
 }

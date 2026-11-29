@@ -30,7 +30,8 @@ __device__ float warp_max(float x) {
 }
 
 __device__ __forceinline__ void attention_split(const float* q, const float* bias, const __half* keys,
-                                                const __half* values, float* partials, int start,
+                                                const __half* values, const std::uint8_t* keys4,
+                                                const std::uint8_t* values4, float* partials, int start,
                                                 int slots, int splits, int keys_per_split, bool full,
                                                 int s, int t, int kv_head) {
     const int query = start + t;
@@ -63,9 +64,16 @@ __device__ __forceinline__ void attention_split(const float* q, const float* bia
         for (int i = warp; i < count; i += blockDim.x / 32) {
             const int key_pos = first + tile + i;
             const auto slot = static_cast<std::size_t>(key_pos % slots);
-            const auto offset = slot * kKv + kv_offset;
-            const float2 a = load_kv_pair(keys, offset + 2 * lane);
-            const float2 b = load_kv_pair(keys, offset + 64 + 2 * lane);
+            float2 a, b;
+            if (keys4) {
+                const std::uint8_t* row = keys4 + kv4_row(static_cast<int>(slot), kv_head);
+                a = kv4_pair(row, lane);
+                b = kv4_pair(row, 32 + lane);
+            } else {
+                const auto offset = slot * kKv + kv_offset;
+                a = load_kv_pair(keys, offset + 2 * lane);
+                b = load_kv_pair(keys, offset + 64 + 2 * lane);
+            }
 #pragma unroll
             for (int h = 0; h < kGroup; ++h) {
                 const float* p = query_components[h];
@@ -96,7 +104,9 @@ __device__ __forceinline__ void attention_split(const float* q, const float* bia
         float tile_value[kGroup]{};
         for (int i = 0; i < count; ++i) {
             const auto slot = static_cast<std::size_t>((first + tile + i) % slots);
-            const float v = load_kv_element(values, slot * kKv + kv_offset + thread);
+            const float v = values4
+                                ? kv4_element(values4 + kv4_row(static_cast<int>(slot), kv_head), thread)
+                                : load_kv_element(values, slot * kKv + kv_offset + thread);
 #pragma unroll
             for (int h = 0; h < kGroup; ++h) tile_value[h] = fmaf(v, logits[h][i], tile_value[h]);
         }
@@ -123,10 +133,11 @@ __device__ __forceinline__ void attention_split(const float* q, const float* bia
 }
 
 __global__ void attention_splits(const float* q, const float* bias, const __half* keys,
-                                 const __half* values, float* partials, int start,
+                                 const __half* values, const std::uint8_t* keys4,
+                                 const std::uint8_t* values4, float* partials, int start,
                                  int slots, int splits, int keys_per_split, bool full) {
-    attention_split(q, bias, keys, values, partials, start, slots, splits, keys_per_split, full,
-                    blockIdx.x, blockIdx.y, blockIdx.z);
+    attention_split(q, bias, keys, values, keys4, values4, partials, start, slots, splits, keys_per_split,
+                    full, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
 // Decode variant of attention_split with the same arithmetic per key and per
@@ -137,7 +148,8 @@ __global__ void attention_splits(const float* q, const float* bias, const __half
 constexpr int kKeyBatch = 4;
 
 __device__ __forceinline__ void attention_split_fast(const float* q, const float* bias, const __half* keys,
-                                                     const __half* values, float* partials, int start,
+                                                     const __half* values, const std::uint8_t* keys4,
+                                                     const std::uint8_t* values4, float* partials, int start,
                                                      int slots, int splits, int keys_per_split, bool full,
                                                      int s, int t, int kv_head) {
     const int query = start + t;
@@ -178,9 +190,15 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
                 if (i < count) {
                     int slot = tile_slot + i;
                     if (slot >= slots) slot -= slots;
-                    const auto offset = static_cast<std::size_t>(slot) * kKv + kv_offset;
-                    a[u] = load_kv_pair(keys, offset + 2 * lane);
-                    b[u] = load_kv_pair(keys, offset + 64 + 2 * lane);
+                    if (keys4) {
+                        const std::uint8_t* row = keys4 + kv4_row(slot, kv_head);
+                        a[u] = kv4_pair(row, lane);
+                        b[u] = kv4_pair(row, 32 + lane);
+                    } else {
+                        const auto offset = static_cast<std::size_t>(slot) * kKv + kv_offset;
+                        a[u] = load_kv_pair(keys, offset + 2 * lane);
+                        b[u] = load_kv_pair(keys, offset + 64 + 2 * lane);
+                    }
                     const int distance = min(query - (first + tile + i), kExtent);
 #pragma unroll
                     for (int h = 0; h < kGroup; ++h) relative[u][h] = bias[(head_row + h) * kTable + distance];
@@ -231,14 +249,15 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
         }
         __syncthreads();
         float tile_value[kGroup]{};
-        const __half* column = values + kv_offset + thread;
+        const __half* column = values ? values + kv_offset + thread : nullptr;
         if (count == kTileKeys) {
             float v[kTileKeys];
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
                 int slot = tile_slot + i;
                 if (slot >= slots) slot -= slots;
-                v[i] = load_kv_element(column, static_cast<std::size_t>(slot) * kKv);
+                v[i] = values4 ? kv4_element(values4 + kv4_row(slot, kv_head), thread)
+                               : load_kv_element(column, static_cast<std::size_t>(slot) * kKv);
             }
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
@@ -249,7 +268,8 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
             for (int i = 0; i < count; ++i) {
                 int slot = tile_slot + i;
                 if (slot >= slots) slot -= slots;
-                const float v = load_kv_element(column, static_cast<std::size_t>(slot) * kKv);
+                const float v = values4 ? kv4_element(values4 + kv4_row(slot, kv_head), thread)
+                                        : load_kv_element(column, static_cast<std::size_t>(slot) * kKv);
 #pragma unroll
                 for (int h = 0; h < kGroup; ++h) tile_value[h] = fmaf(v, logits[h][i], tile_value[h]);
             }
@@ -281,18 +301,19 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
 // Decode grid: (kMaxSplits or kMaxSlidingSplits, 1, kKvHeads); blocks past
 // the position's split count exit.
 __global__ void decode_attention_splits(const float* q, const float* bias, const __half* keys,
-                                        const __half* values, float* partials, const int* position,
+                                        const __half* values, const std::uint8_t* keys4,
+                                        const std::uint8_t* values4, float* partials, const int* position,
                                         int slots, bool full) {
     const int start = *position;
     const auto shape = split_shape(start, 1, full);
     if (static_cast<int>(blockIdx.x) >= shape.splits) return;
-    attention_split_fast(q, bias, keys, values, partials, start, slots, shape.splits, shape.keys_per_split, full,
-                    blockIdx.x, 0, blockIdx.z);
+    attention_split_fast(q, bias, keys, values, keys4, values4, partials, start, slots, shape.splits,
+                    shape.keys_per_split, full, blockIdx.x, 0, blockIdx.z);
 }
 
 __device__ __forceinline__ void attention_merge_head(const float* partials, const float* gate, float* mix,
                                                      float* gated, int start, int splits, int keys_per_split,
-                                                     bool full, int head, int t) {
+                                                     bool full, bool unrotate, int head, int t) {
     const int query = start + t;
     const int length = full ? query + 1 : min(query + 1, kExtent);
     const int count = 1 + (length - 1) / keys_per_split;
@@ -303,6 +324,7 @@ __device__ __forceinline__ void attention_merge_head(const float* partials, cons
     const int d = threadIdx.x;
     __shared__ float rescale[128];
     __shared__ float warp_maximum[4];
+    __shared__ float wht[kDim];  // the compressed value mix rotates back through here
     const float best = d < count ? fmaxf(0.0F, partial[d * kSplitStride + kDim]) : 0.0F;
     const float m = warp_max(best);
     if (d % 32 == 0) warp_maximum[d / 32] = m;
@@ -319,18 +341,24 @@ __device__ __forceinline__ void attention_merge_head(const float* partials, cons
     float value = 0;
     for (int s = 0; s < count; ++s) value = fmaf(partial[s * kSplitStride + d], rescale[s], value);
     const auto i = head_row * kDim + d;
-    mix[i] = value / denom;
-    gated[i] = mix[i] / (1.0F + expf(-gate[i]));
+    // A compressed cache sums rotated values, so the mix rotates back here;
+    // the transform is its own inverse.
+    const float result = unrotate ? kv4_wht(value / denom, wht) : value / denom;
+    mix[i] = result;
+    gated[i] = result / (1.0F + expf(-gate[i]));
 }
 
 __global__ void attention_merge(const float* partials, const float* gate, float* mix,
-                                float* gated, int start, int splits, int keys_per_split, bool full) {
-    attention_merge_head(partials, gate, mix, gated, start, splits, keys_per_split, full, blockIdx.x, blockIdx.y);
+                                float* gated, int start, int splits, int keys_per_split, bool full,
+                                bool unrotate) {
+    attention_merge_head(partials, gate, mix, gated, start, splits, keys_per_split, full, unrotate,
+                         blockIdx.x, blockIdx.y);
 }
 
 __global__ void decode_attention_merge(const float* partials, const float* gate, float* mix,
-                                       float* gated, const int* position, bool full) {
+                                       float* gated, const int* position, bool full, bool unrotate) {
     const int start = *position;
     const auto shape = split_shape(start, 1, full);
-    attention_merge_head(partials, gate, mix, gated, start, shape.splits, shape.keys_per_split, full, blockIdx.x, 0);
+    attention_merge_head(partials, gate, mix, gated, start, shape.splits, shape.keys_per_split, full, unrotate,
+                         blockIdx.x, 0);
 }
