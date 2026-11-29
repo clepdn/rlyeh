@@ -63,9 +63,9 @@ __device__ __forceinline__ void attention_split(const float* q, const float* bia
         for (int i = warp; i < count; i += blockDim.x / 32) {
             const int key_pos = first + tile + i;
             const auto slot = static_cast<std::size_t>(key_pos % slots);
-            const auto* k = reinterpret_cast<const __half2*>(keys + slot * kKv + kv_offset);
-            const float2 a = __half22float2(k[lane]);
-            const float2 b = __half22float2(k[32 + lane]);
+            const auto offset = slot * kKv + kv_offset;
+            const float2 a = load_kv_pair(keys, offset + 2 * lane);
+            const float2 b = load_kv_pair(keys, offset + 64 + 2 * lane);
 #pragma unroll
             for (int h = 0; h < kGroup; ++h) {
                 const float* p = query_components[h];
@@ -96,7 +96,7 @@ __device__ __forceinline__ void attention_split(const float* q, const float* bia
         float tile_value[kGroup]{};
         for (int i = 0; i < count; ++i) {
             const auto slot = static_cast<std::size_t>((first + tile + i) % slots);
-            const float v = __half2float(values[slot * kKv + kv_offset + thread]);
+            const float v = load_kv_element(values, slot * kKv + kv_offset + thread);
 #pragma unroll
             for (int h = 0; h < kGroup; ++h) tile_value[h] = fmaf(v, logits[h][i], tile_value[h]);
         }
@@ -178,9 +178,9 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
                 if (i < count) {
                     int slot = tile_slot + i;
                     if (slot >= slots) slot -= slots;
-                    const auto* k = reinterpret_cast<const __half2*>(keys + static_cast<std::size_t>(slot) * kKv + kv_offset);
-                    a[u] = __half22float2(k[lane]);
-                    b[u] = __half22float2(k[32 + lane]);
+                    const auto offset = static_cast<std::size_t>(slot) * kKv + kv_offset;
+                    a[u] = load_kv_pair(keys, offset + 2 * lane);
+                    b[u] = load_kv_pair(keys, offset + 64 + 2 * lane);
                     const int distance = min(query - (first + tile + i), kExtent);
 #pragma unroll
                     for (int h = 0; h < kGroup; ++h) relative[u][h] = bias[(head_row + h) * kTable + distance];
@@ -238,7 +238,7 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
             for (int i = 0; i < kTileKeys; ++i) {
                 int slot = tile_slot + i;
                 if (slot >= slots) slot -= slots;
-                v[i] = __half2float(column[static_cast<std::size_t>(slot) * kKv]);
+                v[i] = load_kv_element(column, static_cast<std::size_t>(slot) * kKv);
             }
 #pragma unroll
             for (int i = 0; i < kTileKeys; ++i) {
@@ -249,7 +249,7 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
             for (int i = 0; i < count; ++i) {
                 int slot = tile_slot + i;
                 if (slot >= slots) slot -= slots;
-                const float v = __half2float(column[static_cast<std::size_t>(slot) * kKv]);
+                const float v = load_kv_element(column, static_cast<std::size_t>(slot) * kKv);
 #pragma unroll
                 for (int h = 0; h < kGroup; ++h) tile_value[h] = fmaf(v, logits[h][i], tile_value[h]);
             }
