@@ -410,6 +410,9 @@ int run_needle(const std::string_view name, const std::string& model, const fs::
         return result.value;
     };
     const bool found = recall(decode.ids, piece, needle_answer);
+    // Retrieval and answer are separate claims: this is true when the model
+    // quotes the sentence, which says the page it read held the needle.
+    const bool quoted = recall(decode.ids, piece, needle_sentence);
 
     std::cout << "mode: " << name << "\n"
               << "haystack: " << haystack.string() << " (" << text.size()
@@ -422,6 +425,7 @@ int run_needle(const std::string_view name, const std::string& model, const fs::
               << "decoded: \"" << decoded << "\"\n"
               << (found ? "PASS" : "FAIL") << ": the answer \"" << needle_answer << "\" "
               << (found ? "appears" : "does not appear") << " in the decoded text\n"
+              << "needle sentence quoted: " << (quoted ? "yes" : "no") << "\n"
               << "prefill " << static_cast<double>(plan.tokens.size()) / prefill_seconds
               << " tok/s (" << prefill_seconds << " s), decode "
               << (decode.seconds > 0.0 ? static_cast<double>(decode.appends) / decode.seconds : 0.0)
@@ -500,8 +504,10 @@ int main(int argc, char** argv) {
             bool needle;
         };
         constexpr std::array modes{
-            Mode{"needle-32k", 32768, 24, true},
-            Mode{"needle-100k", 98304, 24, true},
+            // 64 tokens: the model first quotes the sentence it found and only
+            // then names the passphrase, so 24 stopped it mid-quote.
+            Mode{"needle-32k", 32768, 64, true},
+            Mode{"needle-100k", 98304, 64, true},
             Mode{"bench-32k", 32768, 32, false},
             Mode{"bench-64k", 65536, 32, false},
             Mode{"bench-128k", 131072, 32, false},
