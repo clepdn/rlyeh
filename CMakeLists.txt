@@ -621,6 +621,20 @@ if(BUILD_TESTING)
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     add_test(NAME strata-tests COMMAND strata-tests)
+
+    add_executable(strata-inkling2-long-context tests/inkling2_long_context.cpp)
+    target_link_libraries(strata-inkling2-long-context PRIVATE strata_core)
+    foreach(mode gpu-3k gpu-10k gpu-32k fp32 llamacpp)
+        add_test(NAME strata-inkling2-long-${mode} COMMAND strata-inkling2-long-context ${mode})
+        if(mode MATCHES "^gpu-")
+            set(long_timeout 1800)
+        else()
+            set(long_timeout 43200)
+        endif()
+        set_tests_properties(strata-inkling2-long-${mode} PROPERTIES
+            LABELS "inkling2-long" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${long_timeout})
+    endforeach()
+
     add_executable(strata-router-test-child tests/router_test_child.cpp)
     add_test(
         NAME strata-router-smoke
