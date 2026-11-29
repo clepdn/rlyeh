@@ -287,8 +287,12 @@ drafts shorter than the block still pay for themselves.
    reference names (`tests/test_inkling2_mtp.cpp`, model-free).
 2. CPU FP32 reference of the drafter, checked against the device on random
    inputs (norms, RoPE, block forward, Markov recurrence, folded head).
-3. Real-checkpoint gate: 256 greedy tokens with `STRATA_INKLING2_SPEC=0` and
-   `1`, prose and code, 1k and 10k context; identical token ids required.
+3. Real-checkpoint gate: greedy tokens with and without the drafter, prose, code
+   and tool-style prompts at 1k and 10k context; identical token ids required.
+   `scripts/inkling2-mtp-gate.sh <build dir> [tokens] [prefill ...]` runs it (the
+   bench decodes each prompt twice in one process and diffs the ids), and
+   `tests/prompts/inkling2-{code,tool}.txt` are the code and tool-style prompts,
+   which the bench tokenizes with the checkpoint's own tokenizer.
 4. Existing goldens and long-context gates unchanged with the flag off.
 5. Acceptance length and decode tok/s with a time breakdown, 1k/10k/32k.
 
