@@ -145,6 +145,9 @@ LOCAL_HEADER_OVERRIDES = {
     # executor: no CUDA in it, so it belongs beside the executor in
     # strata_models, not to the device target.
     "inkling2_sequence.hpp": "strata_models",
+    # Host-only admission queue and generation thread over the slot API, for the
+    # same reason: it is executor policy, not device code.
+    "inkling2_batch.hpp": "strata_models",
 }
 
 INCLUDE_RE = re.compile(
