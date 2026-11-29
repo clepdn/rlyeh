@@ -415,3 +415,27 @@ configure line with `-DSTRATA_ENABLE_SANITIZERS=ON`,
 
 Note that both device cases used to hand the drafter a pageable *host* head: that
 works on the RTX 2080 SUPER and faults on Pascal, so the tests now upload it.
+
+### Next steps, in order
+
+1. **The shipping vocabulary's `free(): invalid size`.** Build the CUDA-enabled
+   ASan tree on a box with a spare GPU (`build-cu61-asan` above) and run
+   `strata-tests "the shipping vocabulary initializes"`. The corruption is a
+   fixed-size host overwrite whose detection depends on the heap layout: there is
+   no vocabulary-sized host write in `MtpDevice::initialize`, and the Q8_0 staging
+   is the same at 512 and 200058 rows. The test needs only `mtp.safetensors` and a
+   synthetic head, so it runs on the GTX 1080.
+2. **The context ring's fix.** Run
+   `strata-tests "the device block matches the FP32 reference"` and check that the
+   hidden rows land near the measured budget (about 1% of the peak, from 8.8%),
+   that both the per-row print and the empty-context block agree, and that the
+   drafts still match 7/7. Then the `hidden_error < 3e-2` requirement can stay.
+3. **The identity gate.** `scripts/inkling2-mtp-gate.sh <build> 96 1024 10240` on
+   a box with the real model, with `STRATA_INKLING2_SPEC=1` and the drafter path
+   set; every run prints `identity N/N tokens match`. Add 32k
+   (`... 96 1024 10240 32640`) once the shorter lengths pass, and use
+   `1100`/`31900` style prefills only if the split-band shrink shows up.
+4. **The numbers.** With the same script, `plain tok/s` and `spec tok/s` per
+   prompt are the flag-off/flag-on pair, and `accepted/block` is the acceptance;
+   the block cost is `(1 + accepted/block) / spec tok/s`. Fill the cost table
+   above with 1k/10k/32k and label SM61 numbers as such.
