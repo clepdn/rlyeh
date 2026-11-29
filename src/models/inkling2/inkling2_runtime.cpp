@@ -328,7 +328,14 @@ struct Inkling2Runtime::State {
         promotions.clear();
         cache.plan(released.size(), promotions);
         released.clear();
-        return device.promote(weights, promotions, error);
+        if (!device.promote(weights, promotions, error)) return false;
+        // Land them before the caller's first decode step: a decode step only
+        // promotes eight records per token, so a prompt that walked away with the
+        // arena warm would lose the first dozens of tokens to mapped reads (the
+        // CPU workers in the hybrid path). Two hundred milliseconds of prompt
+        // latency buys that back.
+        if (!device.wait_promotions(error) || !device.promotions_idle(idle, error)) return false;
+        return true;
     }
     void end_staging() noexcept {
         if (!staged_now) return;
@@ -412,7 +419,8 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     // 4,096 tokens (the page every measurement in
     // docs/models/inkling2-moe-tensor-core.md used), clamped to a whole number of
     // chunks inside the context.
-    if (state->options.staging_gib > 0.0 && state->options.prefill_span == 0 && state->options.chunk > 1) {
+    if (state->options.staging_gib > 0.0 && state->options.prefill_span == 0 && state->options.chunk > 1 &&
+        state->options.context >= 2048) {
         const auto chunk = state->options.chunk;
         auto page = std::min<std::uint32_t>(4096U, state->options.context);
         page -= page % chunk;
