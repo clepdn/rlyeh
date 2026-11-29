@@ -339,7 +339,9 @@ implemented; the plain-FP16 products are inside every cap that exists today.
    flags on, and the long-context gates pass with both flags on: gpu-3k reports
    `top-1 17/17 failures=0` with prefill max |delta| 0.807 against the llama.cpp
    oracle and chunk invariance 0.334 (the same numbers the un-staged tensor-core
-   path recorded). The goldens' residency test is also the gate that caught the
+   path recorded), and gpu-10k `failures=0` in both arms (vs the oracle: prefill
+   max |delta| 0.904, decode 2.72, residual 0.117, top-1 16/17; vs the default
+   path: prefill 0.405, top-1 17/17). The goldens' residency test is also the gate that caught the
    ring ignoring the caller's expert-cache cap: with `expert_cache_gib` set the
    ring is now clamped to that budget and split with it, so a capped run stays the
    mixed arena/CPU-worker configuration that test compares.
