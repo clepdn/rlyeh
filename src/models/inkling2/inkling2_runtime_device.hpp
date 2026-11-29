@@ -24,11 +24,15 @@ struct alignas(64) CpuMailbox {
     std::uint32_t layer;
     std::uint32_t count;
     std::uint32_t reserved;
-    std::int32_t rank[kMoeTop];
-    std::int32_t expert[kMoeTop];
-    alignas(64) float x[kMoeHidden];
+    // One entry per route the CPU computes. `route` is the flat token * kMoeTop
+    // + rank row of moe.down, `token` names the row of `x` the route's input
+    // comes from, so one request serves a whole batched decode step.
+    std::int32_t route[kMoeMaxRoutes];
+    std::int32_t expert[kMoeMaxRoutes];
+    std::int32_t token[kMoeMaxRoutes];
+    alignas(64) float x[kAttentionDecodeRows][kMoeHidden];
     alignas(64) std::uint32_t reply;
-    alignas(64) float out[kMoeTop][kMoeHidden];
+    alignas(64) float out[kMoeMaxRoutes][kMoeHidden];
 };
 
 struct ControllerWeights {

@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -60,6 +61,10 @@ public:
             return result;
         }
         auto& state = slots_[static_cast<std::size_t>(slot)];
+        {
+            const std::lock_guard lock(batch_mutex_);
+            appends_.emplace_back(slot, tokens.size());
+        }
         state.consumed.insert(state.consumed.end(), tokens.begin(), tokens.end());
         recompute(state);
         prefills_.fetch_add(1);
@@ -144,6 +149,11 @@ public:
     void set_delay(std::chrono::microseconds delay) noexcept { delay_ = delay; }
 
     // Observations for the test.
+    // (slot, tokens) of every append() call, in order.
+    [[nodiscard]] std::vector<std::pair<int, std::size_t>> appends() const {
+        const std::lock_guard lock(batch_mutex_);
+        return appends_;
+    }
     [[nodiscard]] std::vector<std::size_t> batch_sizes() const {
         const std::lock_guard lock(batch_mutex_);
         return batch_sizes_;
@@ -185,6 +195,7 @@ private:
     std::chrono::microseconds delay_{};
     mutable std::mutex batch_mutex_;
     std::vector<std::size_t> batch_sizes_;
+    std::vector<std::pair<int, std::size_t>> appends_;
     std::atomic<int> resets_{};
     std::atomic<int> saves_{};
     std::atomic<int> restores_{};
@@ -367,4 +378,56 @@ TEST_CASE("Inkling2 batching reuses an exact extension and the prompt snapshot p
     REQUIRE(third_result.metrics.incremental_kv_continuation.has_value());
     REQUIRE(*third_result.metrics.incremental_kv_continuation);
     REQUIRE(runtime.restores() == restores_before);
+}
+
+TEST_CASE("Inkling2 batching prefills a prompt in slices, one per iteration") {
+    const TokenStreamCallback stream = [](std::uint32_t, std::string_view) { return true; };
+    const auto prompt = tokens({1U, 2U, 3U, 4U, 5U, 6U});
+
+    // Sliced: three append calls of two tokens for the six-token prompt.
+    std::vector<std::uint32_t> sliced_tokens;
+    {
+        FakeSlots runtime(2);
+        BatchLimits limits{};
+        limits.context = 64;
+        limits.slots = 2;
+        limits.prefill_slice_tokens = 2;
+        BatchScheduler<FakeSlots> scheduler(runtime, limits);
+        std::string error;
+        auto long_request = scheduler.submit(prompt, options_for(3), presentation(), error);
+        auto short_request = scheduler.submit(tokens({2U, 3U}), options_for(3), presentation(), error);
+        REQUIRE(long_request != nullptr);
+        REQUIRE(short_request != nullptr);
+        sliced_tokens = scheduler.pump(long_request, stream).generated_token_ids;
+        scheduler.pump(short_request, stream);
+        const auto appends = runtime.appends();
+        std::size_t long_calls = 0;
+        for (const auto& [slot, size] : appends) {
+            REQUIRE(size >= 1U);
+            if (slot == 0) {
+                REQUIRE(size <= 2U);
+                ++long_calls;
+            }
+        }
+        REQUIRE(long_calls == 3U);
+        REQUIRE(runtime.consumed(0).size() == prompt.size() + 2U);  // two tokens are consumed; the third ends the request
+    }
+
+    // Unsliced: one append call, and the same generation.
+    {
+        FakeSlots runtime(1);
+        BatchLimits limits{};
+        limits.context = 64;
+        limits.slots = 1;
+        limits.prefill_slice_tokens = 0;
+        BatchScheduler<FakeSlots> scheduler(runtime, limits);
+        std::string error;
+        auto request = scheduler.submit(prompt, options_for(3), presentation(), error);
+        REQUIRE(request != nullptr);
+        const auto whole_tokens = scheduler.pump(request, stream).generated_token_ids;
+        const auto appends = runtime.appends();
+        REQUIRE(appends.size() == 1U);
+        REQUIRE(appends.front().second == prompt.size());
+        REQUIRE(whole_tokens == sliced_tokens);
+    }
 }

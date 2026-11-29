@@ -37,28 +37,29 @@ __global__ void resolve_routes(const MoeExpert* table, const int* ids, int route
 // listed for the CPU workers with the normed input, then `request` is
 // released with a fresh sequence number. cpu = {count, ranks...} on device.
 __global__ void resolve_hybrid(const MoeExpert* table, const std::int8_t* resident, const int* ids, int layer,
-                               const float* x, MoeExpert* selected, CpuMailbox* box, unsigned* seq, int* cpu,
-                               const int* failed) {
+                               int tokens, const float* x, MoeExpert* selected, CpuMailbox* box, unsigned* seq,
+                               int* cpu, const int* failed) {
     // A timeout leaves the previous request owned by the CPU. Never write
     // over it; let the remaining visits drain without issuing new requests.
     if (*failed) {
         if (threadIdx.x == 0) {
             cpu[0] = 0;
-            for (int r = 0; r < kMoeTop; ++r) selected[r] = table[ids[r]];
+            for (int r = 0; r < tokens * kMoeTop; ++r) selected[r] = table[ids[r]];
         }
         return;
     }
     __shared__ int count;
     if (threadIdx.x == 0) {
         int c = 0;
-        for (int r = 0; r < kMoeTop; ++r) {
+        for (int r = 0; r < tokens * kMoeTop; ++r) {
             const int e = ids[r];
             if (resident[e]) {
                 selected[r] = table[e];
             } else {
                 selected[r] = MoeExpert{nullptr, nullptr, 1.0F, 1.0F};
-                box->rank[c] = r;
+                box->route[c] = r;
                 box->expert[c] = e;
+                box->token[c] = r / kMoeTop;
                 cpu[1 + c] = r;
                 ++c;
             }
@@ -70,7 +71,11 @@ __global__ void resolve_hybrid(const MoeExpert* table, const std::int8_t* reside
     }
     __syncthreads();
     if (count == 0) return;
-    for (int i = threadIdx.x; i < kMoeHidden; i += blockDim.x) box->x[i] = x[i];
+    // Every row's normed input goes over, because the routes of one request can
+    // belong to different sequences.
+    for (int i = threadIdx.x; i < tokens * kMoeHidden; i += blockDim.x) {
+        box->x[i / kMoeHidden][i % kMoeHidden] = x[i];
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -252,7 +257,7 @@ struct RuntimeDevice::State {
         return reserve(row_sequence, kAttentionDecodeRows) && reserve(table, kTableEntries) &&
                reserve(selected, routes) && reserve(resident, kTableEntries) &&
                reserve(seq, 1) && reserve(groups, kMoeExperts) && reserve(route_list, routes) &&
-               reserve(cpu, 1 + kMoeTop) && reserve(failed, 1);
+               reserve(cpu, 1 + kMoeMaxRoutes) && reserve(failed, 1);
     }
 
     template<typename T>
@@ -854,8 +859,11 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
         }
-        const bool hybrid = s.hybrid && tokens == 1;
-        const bool grouped = s.grouped && tokens > 1;
+        // Hybrid decode: one token per sequence hands the non-resident routes to
+        // the CPU workers, in a batched step as well as a single one. A wider
+        // contiguous chunk (prefill) stays on the grouped GPU path.
+        const bool hybrid = s.hybrid && (Batch || tokens == 1);
+        const bool grouped = s.grouped && tokens > 1 && !hybrid;
         if (grouped) {
             if (!s.mark(ev.project_begin, error) ||
                 !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream, error) ||
@@ -866,8 +874,8 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             }
         } else if (hybrid) {
             resolve_hybrid<<<1, 256, 0, s.stream>>>(s.table + p * kMoeExperts, s.resident + p * kMoeExperts,
-                                                    moe.ids, p, s.attn_inputs, s.selected, s.box_device, s.seq, s.cpu,
-                                                    s.failed);
+                                                    moe.ids, p, tokens, s.attn_inputs, s.selected, s.box_device,
+                                                    s.seq, s.cpu, s.failed);
         } else {
             resolve_routes<<<(tokens * kMoeTop + 255) / 256, 256, 0, s.stream>>>(
                 s.table + p * kMoeExperts, moe.ids, tokens * kMoeTop, s.selected);
@@ -879,7 +887,7 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         }
         if (!s.mark(ev.gather_begin, error)) return false;
         if (hybrid) {
-            gather_cpu<<<kMoeTop, 256, 0, s.stream>>>(s.box_device, s.cpu, s.seq, moe.down, s.failed);
+            gather_cpu<<<kMoeMaxRoutes, 256, 0, s.stream>>>(s.box_device, s.cpu, s.seq, moe.down, s.failed);
         }
         if (!s.mark(ev.project_end, error)) {
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
@@ -936,7 +944,8 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
                                   s.chunk * kMoeTop * sizeof(int), tokens * kMoeTop * sizeof(int),
                                   kAttentionVisits, cudaMemcpyDeviceToHost, s.stream), "read routes", error)) return false;
     }
-    if (s.hybrid && tokens == 1 && (!ok(cudaMemcpyAsync(s.failed_host, s.failed, sizeof(int), cudaMemcpyDeviceToHost, s.stream),
+    const bool hybrid_step = s.hybrid && (Batch || tokens == 1);
+    if (hybrid_step && (!ok(cudaMemcpyAsync(s.failed_host, s.failed, sizeof(int), cudaMemcpyDeviceToHost, s.stream),
                          "read CPU handshake status", error))) return false;
     if (!ok(cudaPeekAtLastError(), "launch forward", error) || !s.mark(s.end, error)) return false;
     s.totals.launch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - launch_start).count();
@@ -948,7 +957,7 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         for (int i = 0; i < tokens; ++i) ++s.positions[static_cast<std::size_t>(sequences[i])];
     }
     s.routes.assign(s.routes_host, s.routes_host + static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
-    if (s.hybrid && tokens == 1 && *s.failed_host != 0) {
+    if (hybrid_step && *s.failed_host != 0) {
         error = "Inkling 2: CPU expert workers did not answer";
         return false;
     }

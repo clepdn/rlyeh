@@ -133,7 +133,7 @@ void CpuExpertWorkers::serve(int index, std::uint32_t request) {
     const int workers = static_cast<int>(threads_.size());
     const int count = static_cast<int>(box_->count);
     const int layer = static_cast<int>(box_->layer);
-    CpuExpertRecord records[kMoeTop];
+    CpuExpertRecord records[kMoeMaxRoutes];
     for (int i = 0; i < count; ++i) {
         const auto& e = experts_[static_cast<std::size_t>(layer * kMoeExperts + box_->expert[i])];
         records[i] = {formats_[static_cast<std::size_t>(layer)], e.gate_up, e.down, e.gate_up_scale, e.down_scale};
@@ -143,7 +143,11 @@ void CpuExpertWorkers::serve(int index, std::uint32_t request) {
     for (int i = begin / kMoeIntermediate; i < count && i * kMoeIntermediate < end; ++i) {
         const int rb = std::max(begin - i * kMoeIntermediate, 0);
         const int re = std::min(end - i * kMoeIntermediate, kMoeIntermediate);
-        if (rb < re) cpu_expert_gate_up(records[i], box_->x, 1, beta_, linear_beta_, situ_[i], rb, re);
+        // The route's input row: routes of one request can belong to different
+        // sequences (a batched decode step).
+        if (rb < re) {
+            cpu_expert_gate_up(records[i], box_->x[box_->token[i]], 1, beta_, linear_beta_, situ_[i], rb, re);
+        }
     }
     barrier();
     share(count * kMoeHidden, index, workers, begin, end);

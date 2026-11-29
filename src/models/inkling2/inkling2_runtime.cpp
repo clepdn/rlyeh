@@ -514,15 +514,15 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
     const auto rows = std::span<float>(s.batch_logits).first(slot_rows.size() * vocab);
     std::string error;
     s.failed = true;
-    // A one-row step is the hybrid decode path (the CPU expert workers serve
-    // one-token forwards), so they have to be running for it, exactly as
-    // append() arranges. Wider steps never touch the mailbox.
+    // A decode step is the hybrid path for any row count now (the workers serve
+    // rows * kMoeTop routes per visit), so they have to be running for it,
+    // exactly as append() arranges.
     struct Resume {
         CpuExpertWorkers& w;
         explicit Resume(CpuExpertWorkers& workers) : w(workers) { if (w.running()) w.resume(); }
         ~Resume() { if (w.running()) w.pause(); }
     };
-    if (slot_rows.size() == 1 && s.workers.running()) {
+    if (s.workers.running()) {
         Resume resume(s.workers);
         if (!s.device.forward_batch(s.weights, positions, slot_rows, tokens, rows, error)) {
             return failure(std::move(error));

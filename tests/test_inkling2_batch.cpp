@@ -1,5 +1,6 @@
 #include "test.hpp"
 
+#include "../src/models/inkling2/inkling2_cpu_workers.hpp"
 #include "../src/models/inkling2/inkling2_runtime_device.hpp"
 
 #include "strata/models/inkling2/inkling2_runtime.hpp"
@@ -115,7 +116,11 @@ public:
                expert_gate_up_.size() + expert_down_.size();
     }
 
-    void upload(RuntimeDevice& device, RuntimeWeights& w, std::string& error) {
+    // `mapped_experts` uploads the expert matrices into mapped pinned memory, so
+    // the CPU expert workers can read them through host pointers: that is what
+    // the hybrid decode path needs.
+    void upload(RuntimeDevice& device, RuntimeWeights& w, std::string& error,
+                bool mapped_experts = false) {
         auto q = [&](const std::vector<std::byte>& bytes) { return up(device, bytes, error); };
         auto f = [&](const std::vector<float>& values) {
             return static_cast<const float*>(up(device, values, error));
@@ -159,8 +164,8 @@ public:
         const std::uint16_t* sink = b(sink_);
         const std::uint16_t* k_dynamic = b(k_dynamic_);
         const std::uint16_t* v_dynamic = b(v_dynamic_);
-        const auto* expert_gate_up = static_cast<const std::byte*>(up(device, expert_gate_up_, error));
-        const auto* expert_down = static_cast<const std::byte*>(up(device, expert_down_, error));
+        const auto* expert_gate_up = static_cast<const std::byte*>(up(device, expert_gate_up_, error, mapped_experts));
+        const auto* expert_down = static_cast<const std::byte*>(up(device, expert_down_, error, mapped_experts));
         if (!error.empty()) return;
         w.core_begin = 6;
         w.core_end = 18;
@@ -221,8 +226,9 @@ public:
 
 private:
     template <class T>
-    static const void* up(RuntimeDevice& device, const std::vector<T>& source, std::string& error) {
-        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), false, error, false);
+    static const void* up(RuntimeDevice& device, const std::vector<T>& source, std::string& error,
+                          bool mapped = false) {
+        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), mapped, error, false);
         return pointer;
     }
 
@@ -526,4 +532,82 @@ TEST_CASE("Inkling 2 runtime: a batched decode step matches a single append on t
     REQUIRE(runtime.position(0) == prompt.size() + 1);
     REQUIRE(runtime.position(1) == prompt.size() + 1);
     REQUIRE(runtime.position(2) == prompt.size() + 1);
+}
+
+// The hybrid decode path has to batch as well: the CPU expert workers serve the
+// whole step's routes, and every row must still carry the bits the GPU
+// projection path produces for that row.
+TEST_CASE("Inkling 2 device: a batched hybrid step is bit-identical to the GPU projection path") {
+    if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    SyntheticModel model;
+    model.build_sources();
+    std::string error;
+
+    // Reference: the experts in VRAM, no CPU workers.
+    RuntimeDevice plain;
+    RuntimeWeights plain_weights{};
+    auto plain_options = device_options(2);
+    REQUIRE(plain.initialize(plain_options, model.upload_bytes(), error));
+    model.upload(plain, plain_weights, error);
+    REQUIRE(error.empty());
+    std::array<std::size_t, 2> slots{};
+    REQUIRE(plain.configure_experts(plain_weights, plain_options, slots, error));
+
+    // Hybrid: the same weights in mapped pinned memory, so every route is a CPU
+    // route (the expert arena is empty) and the workers compute all of them.
+    RuntimeDevice hybrid;
+    RuntimeWeights hybrid_weights{};
+    auto hybrid_options = device_options(2);
+    REQUIRE(hybrid.initialize(hybrid_options, model.upload_bytes(), error));
+    model.upload(hybrid, hybrid_weights, error, /*mapped_experts=*/true);
+    REQUIRE(error.empty());
+    REQUIRE(hybrid.configure_experts(hybrid_weights, hybrid_options, slots, error));
+    const std::vector<MoeExpertFormat> formats(kPhysical, MoeExpertFormat::Q5K_Q8_0);
+    CpuExpertWorkers workers;
+    REQUIRE(workers.start(8, hybrid.mailbox(), hybrid.mapped_experts(), formats, hybrid_weights.beta,
+                          hybrid_weights.linear_beta, error));
+    hybrid.set_hybrid(true);
+
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4};
+    std::vector<std::vector<float>> prefill(4);
+    for (int half = 0; half < 2; ++half) {
+        RuntimeDevice& device = half == 0 ? plain : hybrid;
+        const RuntimeWeights& weights = half == 0 ? plain_weights : hybrid_weights;
+        for (int slot = 0; slot < 2; ++slot) {
+            reset_slot(device, slot);
+            prefill[static_cast<std::size_t>(half * 2 + slot)] = append_chunked(device, weights, slot, prompt, error);
+        }
+    }
+    // The prefill ran on the GPU path in both runtimes, so the state is the same
+    // before the batched step and only the step's projection path differs.
+    REQUIRE(bits_equal(prefill[0], prefill[2]));
+    REQUIRE(bits_equal(prefill[1], prefill[3]));
+
+    const std::uint32_t token = argmax(prefill[0]);
+    const int rows[2] = {0, 1};
+    const std::uint32_t tokens[2] = {token, token};
+    std::vector<int> positions;
+    std::vector<int> sequence_rows;
+    for (const int row : rows) {
+        sequence_rows.push_back(row);
+        positions.push_back(plain.position(row));
+    }
+    std::vector<float> plain_logits(2 * kVocab, 0.0F);
+    REQUIRE(plain.forward_batch(plain_weights, positions, sequence_rows, tokens, plain_logits, error));
+
+    std::vector<int> hybrid_positions;
+    for (const int row : rows) hybrid_positions.push_back(hybrid.position(row));
+    std::vector<float> hybrid_logits(2 * kVocab, 0.0F);
+    workers.resume();
+    const bool hybrid_ok = hybrid.forward_batch(hybrid_weights, hybrid_positions, sequence_rows, tokens,
+                                                hybrid_logits, error);
+    workers.pause();
+    REQUIRE(hybrid_ok);
+    // Both rows of both runs: the CPU-projected rows carry the GPU's bits.
+    for (int row = 0; row < 2; ++row) {
+        const auto from = static_cast<std::size_t>(row * kVocab);
+        REQUIRE(bits_equal(std::span<const float>(plain_logits).subspan(from, kVocab),
+                           std::span<const float>(hybrid_logits).subspan(from, kVocab)));
+    }
+    REQUIRE(workers.stats().routes > 0U);
 }

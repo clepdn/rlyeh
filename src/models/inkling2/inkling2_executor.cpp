@@ -9,7 +9,9 @@
 #include "strata/platform/gguf.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -87,6 +89,18 @@ public:
                 applied.snapshot_gib * 1024.0 * 1024.0 * 1024.0) /
                 static_cast<std::size_t>(limits.slots);
             limits.continuation = continuation_;
+            // Prefill one page per scheduler iteration so the decoding requests
+            // keep advancing. STRATA_INKLING2_PREFILL_SLICE=0 restores the
+            // whole-prompt prefill (one request at a time, as before).
+            limits.prefill_slice_tokens =
+                static_cast<std::uint32_t>(std::min<std::uint32_t>(applied.chunk, 256U));
+            if (const char* slice = std::getenv("STRATA_INKLING2_PREFILL_SLICE"); slice && *slice) {
+                char* end{};
+                const unsigned long value = std::strtoul(slice, &end, 10);
+                if (end != slice && *end == '\0' && value <= applied.chunk) {
+                    limits.prefill_slice_tokens = static_cast<std::uint32_t>(value);
+                }
+            }
             scheduler_ = std::make_unique<inkling2::BatchScheduler<inkling2::Inkling2Runtime>>(runtime_, limits);
             if (cfg.verbose || cfg.load_progress) {
                 std::cerr << "[inkling2] continuous batching over " << limits.slots

@@ -66,6 +66,12 @@ struct BatchLimits {
     // Exact-extension prompt reuse per slot (the executor's
     // enable_incremental_kv_continuation).
     bool continuation{true};
+    // Tokens of a prompt prefilled per scheduler iteration; 0 prefills the whole
+    // prompt in one go. Slicing lets the requests that are already decoding keep
+    // their one token per iteration while a long prompt streams in, at the cost
+    // of a different prefill chunking (and therefore different low bits) from a
+    // whole-prompt prefill -- the same caveat as --prefill-page-tokens.
+    std::uint32_t prefill_slice_tokens{256};
 };
 
 template <class Runtime>
@@ -260,8 +266,11 @@ private:
         Phase phase{Phase::Idle};
         SequenceLedger ledger;
         PromptSnapshot snapshot;
-        // Set by the prefill step when it failed.
-        bool failed{};
+        // Prefill progress: the reuse decision is made once, then the prompt is
+        // appended in slices across iterations.
+        bool prefill_started{};
+        std::size_t prefill_offset{};
+        std::size_t prefill_reused{};
     };
 
     bool busy() const {
@@ -296,11 +305,15 @@ private:
             }
             slot.ticket = std::move(ticket);
             slot.phase = Slot::Phase::Prefill;
+            slot.prefill_started = false;
+            slot.prefill_offset = 0U;
+            slot.prefill_reused = 0U;
         }
     }
 
     void step() {
-        // One prefill at a time: it owns the stream for its chunks anyway.
+        // One prefill slice per iteration: a prompt streams in page by page while
+        // the requests that are already decoding keep their token per iteration.
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
             if (slots_[static_cast<std::size_t>(i)].phase != Slot::Phase::Prefill) continue;
             prefill(i);
@@ -358,30 +371,47 @@ private:
         }
     }
 
-    // Prefill one admitted request on its slot, reusing the slot's live
-    // sequence or its prompt snapshot when the prompt allows it.
+    // One slice of an admitted request's prefill. The first call decides what may
+    // be reused (the slot's live sequence, then its prompt snapshot), then every
+    // call appends at most prefill_slice_tokens; the request starts sampling once
+    // the whole prompt is consumed.
     void prefill(int index) {
         auto& slot = slots_[static_cast<std::size_t>(index)];
         if (!slot.ticket) return;
         auto& ticket = *slot.ticket;
-        ticket.prefill_started = Ticket::Clock::now();
-        std::size_t reused = 0;
-        if (limits_.continuation) reused = slot.ledger.prefill_offset(ticket.prompt);
-        ValidationResult checked;
-        if (reused != 0U) {
-            checked = runtime_.append(index, std::span(ticket.prompt).subspan(reused));
-        } else {
-            if (limits_.continuation) reused = slot.snapshot.reusable(ticket.prompt);
-            if (reused != 0U && slot.snapshot.restore_slot(runtime_, index)) {
-                checked = runtime_.append(index, std::span(ticket.prompt).subspan(reused));
-            } else {
-                reused = 0U;
-                slot.snapshot.clear();
-                slot.ledger.invalidate();
-                checked = runtime_.reset(index);
-                if (checked.ok()) checked = runtime_.append(index, ticket.prompt);
+        if (!slot.prefill_started) {
+            slot.prefill_started = true;
+            ticket.prefill_started = Ticket::Clock::now();
+            std::size_t reused = 0;
+            if (limits_.continuation) reused = slot.ledger.prefill_offset(ticket.prompt);
+            ValidationResult checked;
+            if (reused == 0U) {
+                if (limits_.continuation) reused = slot.snapshot.reusable(ticket.prompt);
+                if (reused == 0U || !slot.snapshot.restore_slot(runtime_, index)) {
+                    reused = 0U;
+                    slot.snapshot.clear();
+                    slot.ledger.invalidate();
+                    checked = runtime_.reset(index);
+                }
             }
+            if (!checked.ok()) {
+                slot.ledger.invalidate();
+                slot.snapshot.clear();
+                ticket.result.errors = std::move(checked.errors);
+                retire(index, false);
+                return;
+            }
+            slot.prefill_reused = reused;
+            slot.prefill_offset = reused;
+            ticket.result.metrics.reused_prompt_tokens = reused;
+            ticket.result.metrics.incremental_kv_continuation = reused != 0U;
         }
+        const std::size_t remaining = ticket.prompt.size() - slot.prefill_offset;
+        const std::size_t slice = limits_.prefill_slice_tokens == 0U
+                                      ? remaining
+                                      : std::min<std::size_t>(remaining, limits_.prefill_slice_tokens);
+        std::string error;
+        const auto checked = runtime_.append(index, std::span(ticket.prompt).subspan(slot.prefill_offset, slice));
         if (!checked.ok()) {
             slot.ledger.invalidate();
             slot.snapshot.clear();
@@ -389,10 +419,10 @@ private:
             retire(index, false);
             return;
         }
+        slot.prefill_offset += slice;
+        if (slot.prefill_offset < ticket.prompt.size()) return;  // more slices
         slot.ledger.restart(ticket.prompt);
-        ticket.result.metrics.prefill_tokens = ticket.prompt.size() - reused;
-        ticket.result.metrics.reused_prompt_tokens = reused;
-        ticket.result.metrics.incremental_kv_continuation = reused != 0U;
+        ticket.result.metrics.prefill_tokens = ticket.prompt.size() - slot.prefill_reused;
         ticket.result.metrics.prefill_seconds =
             std::chrono::duration<double>(Ticket::Clock::now() - ticket.prefill_started).count();
         // The end of this request's prompt is the boundary worth keeping.
