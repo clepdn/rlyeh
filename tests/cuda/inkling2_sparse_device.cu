@@ -178,6 +178,7 @@ void run(int slots, int position) {
     __half* d_values{};
     SparseSubSketch* d_sketch{};
     float* d_q{};
+    float* d_q_rotated{};
     float* d_bias{};
     int* d_positions{};
     int* d_lists{};
@@ -189,6 +190,7 @@ void run(int slots, int position) {
     check(cudaMalloc(&d_values, ring.values.size() * sizeof(__half)), "alloc values");
     check(cudaMalloc(&d_sketch, static_cast<std::size_t>(pages) * kKvHeads * kSparseSubs * sizeof(SparseSubSketch)), "alloc sketch");
     check(cudaMalloc(&d_q, rows * kQ * sizeof(float)), "alloc q");
+    check(cudaMalloc(&d_q_rotated, rows * kQ * sizeof(float)), "alloc rotated q");
     check(cudaMalloc(&d_bias, rows * kHeads * kTable * sizeof(float)), "alloc bias");
     check(cudaMalloc(&d_positions, 2 * kAttentionVisits * sizeof(int)), "alloc positions");
     check(cudaMalloc(&d_lists, rows * kKvHeads * kMaxSplits * sizeof(int)), "alloc lists");
@@ -200,6 +202,7 @@ void run(int slots, int position) {
     check(cudaMemcpy(d_keys, ring.keys.data(), ring.keys.size() * sizeof(__half), cudaMemcpyHostToDevice), "upload keys");
     check(cudaMemcpy(d_values, ring.values.data(), ring.values.size() * sizeof(__half), cudaMemcpyHostToDevice), "upload values");
     std::vector<float> q_rows(static_cast<std::size_t>(rows) * kQ);
+    std::vector<float> rotated_rows(static_cast<std::size_t>(rows) * kQ);
     std::vector<float> bias_rows(static_cast<std::size_t>(rows) * kHeads * kTable);
     std::vector<int> positions(static_cast<std::size_t>(2) * kAttentionVisits, 0);
     // Row 0 is sequence 0, row 1 is sequence 1: same ring, a different position,
@@ -210,10 +213,14 @@ void run(int slots, int position) {
     const int second = std::max(0, position / 2);
     for (int row = 0; row < rows; ++row) {
         std::copy(q.begin(), q.end(), q_rows.begin() + static_cast<std::size_t>(row) * kQ);
+        std::copy(rotated_query.begin(), rotated_query.end(),
+                  rotated_rows.begin() + static_cast<std::size_t>(row) * kQ);
         std::copy(bias.begin(), bias.end(), bias_rows.begin() + static_cast<std::size_t>(row) * kHeads * kTable);
         positions[static_cast<std::size_t>(row) * kAttentionVisits] = row == 0 ? position : second;
     }
     check(cudaMemcpy(d_q, q_rows.data(), q_rows.size() * sizeof(float), cudaMemcpyHostToDevice), "upload q");
+    check(cudaMemcpy(d_q_rotated, rotated_rows.data(), rotated_rows.size() * sizeof(float), cudaMemcpyHostToDevice),
+          "upload rotated q");
     check(cudaMemcpy(d_bias, bias_rows.data(), bias_rows.size() * sizeof(float), cudaMemcpyHostToDevice), "upload bias");
     check(cudaMemcpy(d_positions, positions.data(), positions.size() * sizeof(int), cudaMemcpyHostToDevice), "upload positions");
 
@@ -238,7 +245,7 @@ void run(int slots, int position) {
     const int select_shared = sparse_select_shared_words(position) * static_cast<int>(sizeof(int));
     // Both rows read the same ring, so the per-sequence sketch stride is zero.
     sparse_select_pages<<<dim3(kKvHeads, rows), kSparseSelectThreads, select_shared>>>(
-        d_q, d_sketch, d_positions, d_lists, 0, static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map,
+        d_q_rotated, d_sketch, d_positions, d_lists, 0, static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map,
         kAttentionVisits);
     check(cudaDeviceSynchronize(), "select");
     std::vector<int> device_lists(static_cast<std::size_t>(rows) * kKvHeads * kMaxSplits);
@@ -345,6 +352,7 @@ void run(int slots, int position) {
     check(cudaFree(d_lists), "free");
     check(cudaFree(d_positions), "free");
     check(cudaFree(d_bias), "free");
+    check(cudaFree(d_q_rotated), "free");
     check(cudaFree(d_q), "free");
     check(cudaFree(d_sketch), "free");
     check(cudaFree(d_values), "free");

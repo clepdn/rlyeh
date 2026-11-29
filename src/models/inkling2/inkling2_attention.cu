@@ -179,8 +179,9 @@ struct Inkling2Attention::State {
         sparse_sketch_pages<<<dim3(kKvHeads, complete - done), kDim, 0, stream>>>(
             compressed ? nullptr : keys + ring, compressed ? keys4 + ring4 : nullptr, out, done, complete,
             kKvHeads * kSparseSubs, slots[visit]);
-        if (cudaGetLastError() != cudaSuccess) {
-            error = std::string("Inkling 2 attention page sketch: ") + cudaGetErrorString(cudaGetLastError());
+        const auto status = cudaGetLastError();
+        if (status != cudaSuccess) {
+            error = std::string("Inkling 2 attention page sketch: ") + cudaGetErrorString(status);
             return false;
         }
         done = complete;
@@ -292,6 +293,8 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
     // visit, contiguously per sequence.
     state->sparse = sparse.enabled;
     state->sparse_top = sparse_top;
+    // Sized even when paging is off, because reset() clears it unconditionally.
+    state->sketched.assign(static_cast<std::size_t>(sequences), std::array<int, kAttentionVisits>{});
     if (state->sparse) {
         std::size_t records = 0U;
         for (int visit = 0; visit < kAttentionVisits; ++visit) {
@@ -300,8 +303,6 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
             records += static_cast<std::size_t>(sparse_pages) * kKvHeads * kSparseSubs;
         }
         state->sketch_stride = records;
-        state->sketched.assign(static_cast<std::size_t>(sequences),
-                               std::array<int, kAttentionVisits>{});
     }
     constexpr int scratch_per_token = 4 * kEmb + 5 * kQ + 4 * kKv +
                                       kHeads * (kRel + 1 + kTable) + 2 * kDyn;
