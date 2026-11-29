@@ -400,7 +400,11 @@ implemented; the plain-FP16 products are inside every cap that exists today.
    10,273 tokens.
 5. `tests/test_inkling2_moe_grouped.cpp` under the new grid: the tensor-core path
    still matches the per-route reference bit for bit with the flag off and inside
-   the envelope with it on, on both schedules and both formats.
+   the envelope with it on, on both schedules and both formats. The pre-SM75
+   validation build (`cuda-build.sh` with `-DSTRATA_CUDA_ALLOW_PRE_SM75=ON`,
+   arch 61) compiles the whole change, ring, tail loan, mask and gate test
+   included — that is where the loan's bisect runs while the SM75 box is busy,
+   since bit identity does not need tensor cores.
 6. The runtime goldens (`strata-tests "Inkling 2 CUDA runtime"`) pass with both
    flags on, and the long-context gates pass with both flags on: gpu-3k reports
    `top-1 17/17 failures=0` with prefill max |delta| 0.807 against the llama.cpp
