@@ -681,19 +681,28 @@ TEST_CASE("Inkling 2 CUDA attention: a host state snapshot restores an exact pre
     };
 
     for (int pos = 0; pos < 128; pos += batch) step(pos, batch, nullptr);
-    const auto state_bytes = attn.state_bytes();
+    // The live-range size: at 128 consumed positions the full-attention visits
+    // contribute 128 rows each, and it grows with the position.
+    const auto state_bytes = attn.state_bytes(128);
+    const auto state_bytes_at_256 = attn.state_bytes(256);
+    constexpr int full_visits = 8;
     REQUIRE(state_bytes != 0U);
+    REQUIRE(state_bytes_at_256 - state_bytes ==
+            static_cast<std::size_t>(full_visits) * 128 * kv_width * 2U * sizeof(std::uint16_t));
+    REQUIRE(attn.state_bytes(0) < state_bytes);
     std::vector<std::byte> snapshot(state_bytes);
-    require_ok(attn.save_state(snapshot, error), error);
+    require_ok(attn.save_state(snapshot, 128, error), error);
     // A buffer of the wrong size is refused rather than partly used.
     std::vector<std::byte> wrong(state_bytes + 4U);
-    REQUIRE(!attn.save_state(wrong, error));
-    REQUIRE(!attn.restore_state(wrong, error));
+    REQUIRE(!attn.save_state(wrong, 128, error));
+    REQUIRE(!attn.restore_state(wrong, 128, error));
+    // So is the right buffer for a different position.
+    REQUIRE(!attn.save_state(snapshot, 129, error));
 
     constexpr int after = 6;
     std::vector<float> uninterrupted;
     for (int i = 0; i < after; ++i) step(128 + i, 1, &uninterrupted);
-    require_ok(attn.restore_state(snapshot, error), error);
+    require_ok(attn.restore_state(snapshot, 128, error), error);
     std::vector<float> restored;
     for (int i = 0; i < after; ++i) step(128 + i, 1, &restored);
 
@@ -706,13 +715,14 @@ TEST_CASE("Inkling 2 CUDA attention: a host state snapshot restores an exact pre
     }
     // The state after the restored run must also be the state the restored
     // prefix leads to, not the state the uninterrupted run left behind.
-    std::vector<std::byte> again(state_bytes);
-    require_ok(attn.save_state(again, error), error);
-    require_ok(attn.restore_state(snapshot, error), error);
+    const auto state_bytes_after = attn.state_bytes(128 + after);
+    std::vector<std::byte> again(state_bytes_after);
+    require_ok(attn.save_state(again, 128 + after, error), error);
+    require_ok(attn.restore_state(snapshot, 128, error), error);
     std::vector<float> replay;
     for (int i = 0; i < after; ++i) step(128 + i, 1, &replay);
-    std::vector<std::byte> replayed(state_bytes);
-    require_ok(attn.save_state(replayed, error), error);
+    std::vector<std::byte> replayed(state_bytes_after);
+    require_ok(attn.save_state(replayed, 128 + after, error), error);
     REQUIRE(replayed == again);
 #else
     SKIP("Inkling 2 CUDA device target was not built");

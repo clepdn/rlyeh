@@ -57,12 +57,11 @@ public:
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;
         // One prompt-boundary snapshot, if the sequence state fits the host
-        // budget (STRATA_INKLING2_SNAPSHOT_GIB; 0 disables it).
-        const auto budget = static_cast<std::size_t>(
-            options.snapshot_gib * 1024.0 * 1024.0 * 1024.0);
-        const auto state_bytes = static_cast<std::size_t>(runtime_.sequence_state_bytes());
-        snapshot_ = inkling2::PromptSnapshot(state_bytes != 0U && state_bytes <= budget
-                                                 ? state_bytes : 0U);
+        // budget (STRATA_INKLING2_SNAPSHOT_GIB; 0 disables it). The state size
+        // grows with the consumed positions, so the budget is checked at each
+        // capture rather than here.
+        snapshot_ = inkling2::PromptSnapshot(static_cast<std::size_t>(
+            options.snapshot_gib * 1024.0 * 1024.0 * 1024.0));
         // A fresh runtime holds no history, whatever the previous executor did.
         ledger_.invalidate();
         continuation_ = cfg.enable_incremental_kv_continuation;

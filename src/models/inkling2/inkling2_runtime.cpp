@@ -443,7 +443,9 @@ ValidationResult Inkling2Runtime::restore_sequence(std::span<const std::byte> in
     }
     s.failed = true;
     std::string error;
-    if (!s.device.restore_sequence(in, error)) return failure(std::move(error));
+    if (!s.device.restore_sequence(in, static_cast<int>(position), error)) {
+        return failure(std::move(error));
+    }
     s.position = position;
     // The logits describe the position the sequence had before the restore, not
     // this state.

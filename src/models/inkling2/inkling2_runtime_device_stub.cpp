@@ -37,10 +37,11 @@ bool RuntimeDevice::reset(std::string& error) { return unavailable(error); }
 // A build without CUDA has no sequence to snapshot: reporting zero bytes makes
 // the executor skip prompt snapshots instead of allocating for them.
 std::size_t RuntimeDevice::sequence_state_bytes() const noexcept { return 0U; }
+std::size_t RuntimeDevice::sequence_state_bytes(int) const noexcept { return 0U; }
 bool RuntimeDevice::save_sequence(std::span<std::byte>, std::string& error) {
     return unavailable(error);
 }
-bool RuntimeDevice::restore_sequence(std::span<const std::byte>, std::string& error) {
+bool RuntimeDevice::restore_sequence(std::span<const std::byte>, int, std::string& error) {
     return unavailable(error);
 }
 bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uint32_t>,

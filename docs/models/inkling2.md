@@ -107,15 +107,17 @@ of them on the client's side of the wire:
   sequence, so even a faithful echo can differ from what the model emitted.
 
   So the end of the request's own prompt -- the one boundary a client cannot
-  rewrite -- is kept as well: a host snapshot of the whole sequence state (KV
-  rings, short-conv and FFN post-conv histories, about 385 MiB at a 2048-token
-  prompt) taken right after prefill. When the next prompt extends that prompt but
+  rewrite -- is kept as well: a host snapshot of the sequence state taken right
+  after prefill. It holds the consumed rows of the eight full-attention visits
+  (32 KiB per token), the 40 sliding rings whole (~320 MiB at a 1024-token prefill
+  chunk), and the short-conv and FFN post-conv histories: ~400 MiB at a 2k-token
+  prompt, ~2 GiB at 50k. When the next prompt extends that prompt but
   not the tokens generated after it, the snapshot is restored and the client's
   own version of the suffix is prefilled. That is what covers an agent that
   replays `content` only or re-renders its tool calls, and it costs one
   restore plus a suffix prefill instead of the whole prompt. Extension reuse
   still wins when it applies, because it prefills less. One snapshot is kept, and
-  `STRATA_INKLING2_SNAPSHOT_GIB` (`0` disables, `0.5` default) bounds it: a state
+  `STRATA_INKLING2_SNAPSHOT_GIB` (`0` disables, `2` default) bounds it: a state
   larger than the budget is not snapshotted, and the request then only reuses the
   live sequence by exact extension.
 
@@ -133,7 +135,7 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_PROMOTE_DECODE` | `8` | Maximum new resident records per one-token forward. `0` disables these promotions. |
 | `STRATA_INKLING2_PROMOTE_PREFILL` | `96` | Maximum new resident records per multi-token chunk. `0` disables these promotions. |
 | `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
-| `STRATA_INKLING2_SNAPSHOT_GIB` | `0.5` | Host budget for one prompt-boundary snapshot of the sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies). |
+| `STRATA_INKLING2_SNAPSHOT_GIB` | `2` | Host budget for one prompt-boundary snapshot of the live sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies); a prompt whose state exceeds it is prefilled in full. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 
