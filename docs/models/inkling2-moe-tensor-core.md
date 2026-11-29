@@ -1,6 +1,14 @@
 # Tensor-core expert GEMM for Inkling 2 grouped prefill
 
-Status: **design + implementation plan**, not implemented. Measured motivation in
+Status: **implemented behind `STRATA_INKLING2_TC_EXPERTS`, default off** (the
+grouped kernel's `tc_gate_up`/`tc_down` in
+kernels/cuda/detail/inkling2_moe_tc.inc.cuh). Validated on the grouped test's
+random schedule: 256 NVFP4 VRAM gives rel-L2 4.0e-4 (SiTU) and 4.5e-4 (down)
+against the CUDA-core reference, i.e. the FP16-operand error, with routing and
+the combine order untouched. **Open:** the test's synthetic *skewed* schedule
+(null expert `down` matrices, negative ids, empty groups — shapes the runtime
+never produces) still writes a non-finite value in SiTU, so the flag stays off
+until that is chased; the CUDA-core path is bit-exact as before either way. Measured motivation in
 [prefill spans](inkling2-prefill-span.md#measured-on-sm75-rtx-2080-super): after a
 visit-major page removed the expert upload as a bottleneck, prefill is 94%
 compute, and 63% of that compute is the MoE expert matmul — 6.11 GFLOP/token of

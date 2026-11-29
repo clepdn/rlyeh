@@ -115,6 +115,8 @@ __device__ __forceinline__ void q5_load(const GgmlBlockQ5_K& blk, int g, int off
 // Dense NVFP4 warps hold several independent output rows and routes. Load
 // each activation quad once, reuse across gate/up and the row tile, and keep
 // the reference lane, sub-block order, and two pairs of partial sums.
+#include "../../../kernels/cuda/detail/inkling2_moe_tc.inc.cuh"
+
 template <bool Nv, bool Gate, int Tile, int RowsPerWarp>
 __device__ __forceinline__ void project_tile(const unsigned char* weight, const unsigned char* up,
                                             const float* const (&xs)[Tile], int active, int lane,
@@ -377,10 +379,39 @@ bool project(const MoeGroup* groups, int group_count, const int* routes, const f
 
 }  // namespace
 
+namespace {
+
+// Does this device have mma.sync m16n8k8? The attribute reads are host-side and
+// cheap next to a visit's expert work.
+bool tc_available() {
+    int device = 0, major = 0, minor = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+           (major > 7 || (major == 7 && minor >= 5));
+}
+
+// Tensor-core grouped projection: grid.y covers the largest group's routes and
+// CTAs past a group's own count exit immediately.
+template <bool Nv>
+bool project_tc(const MoeGroup* groups, int group_count, int max_count, const int* routes, const float* x,
+                float beta, float linear_beta, const MoeWorkspace& w, cudaStream_t stream,
+                std::string& error) {
+    const int route_tiles = (max_count + kTcRouteTile - 1) / kTcRouteTile;
+    tc_gate_up<Nv><<<dim3(kMoeIntermediate / kTcOutTile, route_tiles, group_count), kTcThreads, 0, stream>>>(
+        groups, routes, x, beta, linear_beta, w);
+    if (!launch_status(error, "Inkling 2 tensor-core gate/up")) return false;
+    tc_down<Nv><<<dim3(kMoeHidden / kTcOutTile, route_tiles, group_count), kTcThreads, 0, stream>>>(
+        groups, routes, w);
+    return launch_status(error, "Inkling 2 tensor-core down");
+}
+
+}  // namespace
+
 bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int group_count,
                          int max_count, const int* route_list, const float* x, int tokens,
                          float beta, float linear_beta, const MoeWorkspace& w, void* stream,
-                         std::string& error) {
+                         std::string& error, bool tensor_cores) {
     const bool nv = format == MoeExpertFormat::Nvfp4;
     if (group_count == 0 && max_count == 0) {
         error.clear();
@@ -396,6 +427,16 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
         return false;
     }
     auto s = static_cast<cudaStream_t>(stream);
+    // A page or a full chunk has enough routes per expert to fill the
+    // tensor-core tiles; small chunks keep the tuned CUDA-core variants, and a
+    // device without mma.sync never gets here.
+    if (tensor_cores && tokens > 32 && tc_available()) {
+        if (nv) {
+            return project_tc<true>(groups, group_count, max_count, route_list, x, beta, linear_beta, w, s,
+                                    error);
+        }
+        return project_tc<false>(groups, group_count, max_count, route_list, x, beta, linear_beta, w, s, error);
+    }
     constexpr int small = 2 * kRows * kWarp;
     constexpr int dense = kRows * kWarp;
     // Small chunks have many singleton groups: use more threads for the
@@ -411,6 +452,7 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
     if (nv) return project<true, 2, 4, dense>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
     return project<false, 4, 1, dense>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
 }
+
 
 bool moe_build_groups(const MoeExpert* table, const int* ids, int tokens, MoeGroup* groups,
                       int* route_list, void* stream, std::string& error) {

@@ -240,6 +240,9 @@ struct RuntimeDevice::State {
     bool copying{};
     bool table_dirty{};
     bool grouped{};
+    // SM75 tensor cores for the grouped expert products: the device has them
+    // and the option allows them.
+    bool tensor_core_experts{};
     MoeGroup* groups{};    // [128] per visit, expert order
     int* route_list{};     // [chunk * top-k]
     int* route_log{};  // [visit][chunk][top-k]; moe.ids points into it per visit
@@ -421,6 +424,15 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     s->totals.workspace_bytes = s->totals.vram_bytes - s->totals.attention_bytes;
     s->moe.ids = s->route_log;
     s->grouped = options.grouped_prefill;
+    {
+        int device_id = 0, major = 0, minor = 0;
+        s->tensor_core_experts = options.tensor_core_experts && cudaGetDevice(&device_id) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id) ==
+                                     cudaSuccess &&
+                                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id) ==
+                                     cudaSuccess &&
+                                 (major > 7 || (major == 7 && minor >= 5));
+    }
     const std::size_t routes = static_cast<std::size_t>(s->rows) * kMoeTop;
     if (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
             "allocate residency table", error) ||
@@ -899,7 +911,8 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             if (!s.mark(ev.project_begin, error) ||
                 !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream, error) ||
                 !moe_project_grouped(l.experts.format, s.groups, kMoeExperts, tokens, s.route_list, s.attn_inputs,
-                                     tokens, w.beta, w.linear_beta, moe, s.stream, error)) {
+                                     tokens, w.beta, w.linear_beta, moe, s.stream, error,
+                                     s.tensor_core_experts)) {
                 error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
                 return false;
             }
@@ -1170,7 +1183,8 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
                 !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream,
                                   error) ||
                 !moe_project_grouped(l.experts.format, s.groups, kMoeExperts, tokens, s.route_list, s.ffn_input,
-                                     tokens, w.beta, w.linear_beta, moe, s.stream, error)) {
+                                     tokens, w.beta, w.linear_beta, moe, s.stream, error,
+                                     s.tensor_core_experts)) {
                 error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
                 return false;
             }

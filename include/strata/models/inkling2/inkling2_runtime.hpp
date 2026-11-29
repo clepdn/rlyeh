@@ -46,6 +46,12 @@ struct RuntimeOptions {
     // Multi-token forwards group routes by expert so each expert is read
     // once per visit (same bits as the per-route projection).
     bool grouped_prefill{true};
+    // Run the grouped expert products on SM75 tensor cores (FP16 operands,
+    // FP32 accumulate). Routing, group bookkeeping and the combine order are
+    // unchanged; the arithmetic inside one expert's products differs by a few
+    // ulp, and the CUDA-core path stays the reference and the pre-SM75 path.
+    // 0 gives that reference. docs/models/inkling2-moe-tensor-core.md.
+    bool tensor_core_experts{false};
     // Fill the VRAM cache at load, whole layers by passes per token.
     bool preload_experts{true};
     // Host budget for one prompt-boundary snapshot of the sequence state, which
