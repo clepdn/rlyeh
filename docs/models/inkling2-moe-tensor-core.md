@@ -90,7 +90,10 @@ VRAM ring before the projection and reads them from there.
 
 `RuntimeOptions::staging_gib` (`STRATA_INKLING2_STAGING_GIB`, default 0 = off)
 sets the ring's budget, which comes out of the same VRAM budget as the expert
-arena: every GiB the ring holds is a GiB the arena does not.
+arena: every GiB the ring holds is a GiB the arena does not. It is clamped to that
+budget, and an explicit `expert_cache_gib` splits it in half, so a capped run
+still leaves the arena half of what it asked for (`STRATA_INKLING2_EXPERT_CACHE_GIB=0`
+or `0.5` stay exactly the mixed configurations the runtime tests compare).
 
 **No routing round trip.** The obvious implementation reads the visit's routed
 ids back and copies only those experts. That costs a device-to-host copy plus a
@@ -185,9 +188,9 @@ keeps only warp 0).
 Fixes, all of which are structural rather than a patch:
 
 1. Staging no longer depends on route liveness. The early exit is a whole-CTA
-   test on `blockIdx.y` (a tile entirely past the group's end), and a warp that
-   owns no live routes still takes part in every `__syncthreads()`; it only skips
-   its own mma products.
+   test on the group, and the route-tile loop never enters a tile past the group's
+   end; a warp that owns no live routes still takes part in every
+   `__syncthreads()` and only skips its own mma products.
 2. A group with either matrix pointer null is skipped whole, as
    `moe_project_grouped` documents and as the CUDA-core kernel does. The first
    version tested only the pointer its own kernel used, so `situ` could be
@@ -332,8 +335,14 @@ implemented; the plain-FP16 products are inside every cap that exists today.
 5. `tests/test_inkling2_moe_grouped.cpp` under the new grid: the tensor-core path
    still matches the per-route reference bit for bit with the flag off and inside
    the envelope with it on, on both schedules and both formats.
-6. The runtime goldens and the 3k long-context gate pass with both flags on (see
-   below).
+6. The runtime goldens (`strata-tests "Inkling 2 CUDA runtime"`) pass with both
+   flags on, and the long-context gates pass with both flags on: gpu-3k reports
+   `top-1 17/17 failures=0` with prefill max |delta| 0.807 against the llama.cpp
+   oracle and chunk invariance 0.334 (the same numbers the un-staged tensor-core
+   path recorded). The goldens' residency test is also the gate that caught the
+   ring ignoring the caller's expert-cache cap: with `expert_cache_gib` set the
+   ring is now clamped to that budget and split with it, so a capped run stays the
+   mixed arena/CPU-worker configuration that test compares.
 
 ## Flag and when it pays
 

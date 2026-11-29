@@ -540,26 +540,25 @@ struct RuntimeDevice::State {
         if (!moe_build_groups(table + p * kMoeExperts, moe.ids, tokens, groups, route_list, stream, error)) {
             return false;
         }
-        auto project = [&](int first, int count) {
-            return moe_project_grouped(l.experts.format, groups + first, count, tokens, route_list, x, tokens,
+        auto project = [&] {
+            return moe_project_grouped(l.experts.format, groups, kMoeExperts, tokens, route_list, x, tokens,
                                        beta, linear_beta, moe, stream, error, tensor_core_experts);
         };
-        if (staged_layer != p) return project(0, kMoeExperts);
+        if (staged_layer != p) return project();
         const int cls_l = staged_class;
         const int buffer = staged_buffer;
         const int timing = staged_timing;
         staged_layer = -1;
-        const bool timed = profiling;
         if (!ok(cudaStreamWaitEvent(stream, stage_copied[timing], 0), "wait for staged copies", error)) {
             return false;
         }
-        if (timed && !ok(cudaEventRecord(stage_kernel_begin[timing], stream), "record staged projection", error)) {
+        if (profiling && !ok(cudaEventRecord(stage_kernel_begin[timing], stream), "record staged projection", error)) {
             return false;
         }
         retarget_groups<<<(kMoeExperts + 127) / 128, 128, 0, stream>>>(
             groups, 0, kMoeExperts, stage_slot, stage[cls_l][buffer], stage_stride[cls_l], l.gate_up_bytes);
-        if (!project(0, kMoeExperts)) return false;
-        if (timed && !ok(cudaEventRecord(stage_kernel_end[timing], stream), "record staged projection", error)) {
+        if (!project()) return false;
+        if (profiling && !ok(cudaEventRecord(stage_kernel_end[timing], stream), "record staged projection", error)) {
             return false;
         }
         if (!ok(cudaEventRecord(stage_freed[cls_l][buffer], stream), "order staged ring reuse", error)) return false;
@@ -758,7 +757,11 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
     // same budget, so an A/B of staging_gib also moves the arena the same way in
     // every run.
     if (s.staged && budget > 0.0) {
-        const auto want = options.staging_gib * 1073741824.0;
+        // The ring is spent out of the same budget, never past it; an explicit
+        // cache cap splits that budget in half so the arena still gets the other
+        // half (a capped run keeps being a mixed run).
+        double want = std::min(options.staging_gib * 1073741824.0, budget);
+        if (options.expert_cache_gib >= 0.0) want = std::min(want, budget * 0.5);
         const double total_traffic = static_cast<double>(traffic[0] + traffic[1]);
         std::size_t ring = 0;
         for (int cls = 0; cls < 2; ++cls) {
