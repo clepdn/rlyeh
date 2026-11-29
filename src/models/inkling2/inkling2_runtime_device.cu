@@ -385,7 +385,9 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
         if (ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error) &&
             ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) &&
             s->attention->initialize(static_cast<int>(options.context), static_cast<int>(page),
-                                     s->sequences, s->stream, attention_error, options.kv4) &&            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
+                                     s->sequences, s->stream, attention_error, options.kv4,
+                                     {options.sparse, static_cast<int>(options.sparse_top_pages)}) &&
+            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
             // workspace() counts float-sized elements; the few int/pointer-width
             // buffers are no larger than 4 bytes per element, except the table.
             workspace += kTableEntries * (sizeof(MoeExpert) - sizeof(float));

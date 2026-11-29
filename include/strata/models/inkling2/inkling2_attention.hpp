@@ -76,12 +76,32 @@ struct AttentionTrace {
     int cache_slots{};
     // This visit's FP32 short-conv history after the call, [2*1024 + 2304, 3].
     const float* history{};
+    // Sparse paging: the pages this call attended, ascending, as device
+    // int[kAttentionDecodeRows-strided kMaxSplits rows]; null when the visit ran
+    // dense. page_count is how many of them are set, and the pages are
+    // kSparsePageTokens (64) tokens each.
+    const int* pages{};
+    int page_count{};
 };
 
 // One-token forwards use fused decode kernels (Optimized) or the original
 // launch sequence (Reference, kept for bit-exact equivalence tests). Both
 // produce bit-identical outputs, traces, KV and history.
 enum class AttentionDecodePath { Optimized, Reference };
+
+// Opt-in sparse paging of the eight full-attention visits at decode
+// (docs/models/inkling2-sparse.md): a decode token attends the pages of each
+// full visit whose sketch matches its query (plus a sink page and a recent
+// window) instead of the whole context, while the 40 sliding visits, prompt
+// prefill and the Reference path stay exact. Default off: with it off nothing
+// below allocates or runs.
+struct AttentionSparseConfig {
+    bool enabled{false};
+    // Selected pages per decode row and KV head, the always-on sink and recent
+    // pages included. 0 selects kSparseTopPages (125); the limit is the split
+    // capacity of 128.
+    int top_pages{};
+};
 
 // Mini, one device/stream, holding a fixed number of independent sequences.
 // Owns KV (exact FP16, or four-bit for the full visits when asked) and FP32
@@ -103,16 +123,20 @@ public:
     // stream is a cudaStream_t, or nullptr for the default stream. This
     // overload holds one sequence. With kv4 the eight full-attention visits
     // keep their ring as four-bit rotated groups (inkling2_kv4.hpp) instead of
-    // FP16; the default keeps every visit exact.
+    // FP16; the default keeps every visit exact. `sparse` (default off) pages
+    // the eight full-attention visits at decode.
     [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error,
-                                  bool kv4 = false);
+                                  bool kv4 = false, const AttentionSparseConfig& sparse = {});
     // As above, with room for `sequences` independent sequences (1 to
     // kAttentionMaxSequences). Each sequence owns its KV rings, short-conv
     // histories and position counters, so KV memory and the cost of reset()
     // scale with this number. Sequence 0 stores exactly what the one-sequence
-    // overload stores. The kv4 flag applies to every sequence.
+    // overload stores. The kv4 flag applies to every sequence, and `sparse`
+    // pages the eight full-attention visits at decode (see
+    // AttentionSparseConfig); it is refused, not ignored, for a context whose
+    // page count exceeds the selection kernel's limit.
     [[nodiscard]] bool initialize(int context, int max_chunk, int sequences, void* stream, std::string& error,
-                                  bool kv4 = false);
+                                  bool kv4 = false, const AttentionSparseConfig& sparse = {});
     // Reset the positions and short-conv histories of every sequence.
     [[nodiscard]] bool reset(std::string& error);
     // Reset one sequence, leaving every other sequence's state untouched.

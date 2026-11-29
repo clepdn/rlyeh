@@ -2,6 +2,7 @@
 
 #include "strata/models/inkling2/inkling2_attention.hpp"
 #include "strata/models/inkling2/inkling2_kv4.hpp"
+#include "strata/models/inkling2/inkling2_sparse.hpp"
 
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
 #include "strata/kernels/ggml_half.hpp"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -684,6 +686,13 @@ void require_same_trace(const AttentionTrace& a, const AttentionTrace& b, int to
     require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width) * n, stream, at + "mix");
     require_same(a.history, b.history, static_cast<std::size_t>(3 * (2 * kv_width + emb)), stream, at + "history");
     REQUIRE(a.cache_slots == b.cache_slots);
+    // Sparse paging: the same keys must be selected, not merely the same
+    // arithmetic over whatever was selected.
+    REQUIRE(a.page_count == b.page_count);
+    REQUIRE((a.pages != nullptr) == (b.pages != nullptr));
+    if (a.pages != nullptr && a.page_count > 0) {
+        require_same(a.pages, b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream, at + "pages");
+    }
     REQUIRE((a.keys4 != nullptr) == (b.keys4 != nullptr));
     if (written > 0) {
         const auto slots = static_cast<std::size_t>(std::min(written, a.cache_slots));
@@ -1002,6 +1011,260 @@ void check_batched_decode(bool kv4) {
 }  // namespace
 #endif
 
+
+// --- Sparse paging (docs/models/inkling2-sparse.md) --------------------------
+
+// Scalar attention over an explicit page list: score_cpu restricted to the keys
+// of `pages`, in page order. It answers "did the paged kernel attend exactly the
+// keys it said it did".
+std::vector<float> score_pages_cpu(const float* q, const float* bias, const std::vector<float>& k,
+                                   const std::vector<float>& v, const std::vector<int>& pages, int query) {
+    std::vector<int> visible;
+    for (const int page : pages) {
+        for (int i = 0; i < kSparsePageTokens; ++i) {
+            const int p = page * kSparsePageTokens + i;
+            if (p > query) break;
+            visible.push_back(p);
+        }
+    }
+    std::vector<float> mix(q_width);
+    for (int h = 0; h < heads; ++h) {
+        std::vector<double> logits(visible.size());
+        double largest = 0.0;
+        for (std::size_t i = 0; i < visible.size(); ++i) {
+            const auto offset = static_cast<std::size_t>(visible[i] * kv_width + h / 3 * dim);
+            double dot = 0;
+            for (int d = 0; d < dim; ++d) dot += static_cast<double>(q[h * dim + d]) * round_to_kv(k[offset + d]);
+            logits[i] = dot / std::sqrt(dim) + bias[h * table_width + std::min(query - visible[i], extent)];
+            largest = std::max(largest, logits[i]);
+        }
+        double denom = std::exp(-largest);
+        std::array<double, dim> mean{};
+        for (std::size_t i = 0; i < visible.size(); ++i) {
+            const auto offset = static_cast<std::size_t>(visible[i] * kv_width + h / 3 * dim);
+            const double weight = std::exp(logits[i] - largest);
+            denom += weight;
+            for (int d = 0; d < dim; ++d) mean[static_cast<std::size_t>(d)] += weight * round_to_kv(v[offset + d]);
+        }
+        for (int d = 0; d < dim; ++d) mix[static_cast<std::size_t>(h * dim + d)] = static_cast<float>(mean[static_cast<std::size_t>(d)] / denom);
+    }
+    return mix;
+}
+
+// Paged attention against dense attention and against the scalar oracle.
+//
+//  * A context of fewer than kSparseTopPages pages selects every page, so the
+//    paged path must be bit-identical to the dense one: both partition the keys
+//    into one 64-key split per page, in page order.
+//  * A longer context prunes pages, so the mix may only be checked against the
+//    scalar oracle over the pages the kernel reports in its trace, and it must
+//    differ from dense attention (otherwise nothing was pruned).
+void check_sparse_paging(bool kv4) {
+    constexpr int visit = 5;  // full visit: (visit + 1) % 6 == 0
+    const Stream stream;
+    RandomWeights random(0x5ba5e00ULL + (kv4 ? 1ULL : 0ULL), false);
+    const auto w = random.block(true);
+    std::string error;
+    const std::string mode = kv4 ? " (kv4)" : "";
+
+    {   // Every page selected: bit-identical to dense.
+        constexpr int context = 4096;
+        constexpr int tokens = 3847;  // 60 complete pages plus the query's own
+        constexpr int chunk = 512;
+        Inkling2Attention dense, paged;
+        require_ok(dense.initialize(context, chunk, stream.handle, error, kv4), error);
+        require_ok(paged.initialize(context, chunk, stream.handle, error, kv4, {true, 0}), error);
+        DeviceBytes input(3U * emb * static_cast<std::size_t>(chunk) * sizeof(float));
+        DeviceBytes out_dense(static_cast<std::size_t>(emb) * chunk * sizeof(float));
+        DeviceBytes out_paged(static_cast<std::size_t>(emb) * chunk * sizeof(float));
+        const auto step = [&](int pos, int n, bool traced) {
+            const auto x = sequence_rows(0, visit, pos, n);
+            gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                stream.handle));
+            const float* xq = input.floats();
+            const float* xk = xq + static_cast<std::size_t>(emb) * n;
+            const float* xv = xk + static_cast<std::size_t>(emb) * n;
+            AttentionTrace a, b;
+            require_ok(dense.forward(visit, pos, n, w, {xq, xk, xv}, out_dense.floats(), error, &a), error);
+            require_ok(paged.forward(visit, pos, n, w, {xq, xk, xv}, out_paged.floats(), error, &b), error);
+            const auto at = "sparse all pages" + mode + " position " + std::to_string(pos) + ": ";
+            require_same(static_cast<const float*>(out_dense.floats()), static_cast<const float*>(out_paged.floats()),
+                         static_cast<std::size_t>(emb) * n, stream.handle, at + "output");
+            require_same(a.history, b.history, 3U * (2 * kv_width + emb), stream.handle, at + "history");
+            if (traced && n == 1) {
+                require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width), stream.handle, at + "mix");
+                REQUIRE(b.pages != nullptr);
+                REQUIRE(b.page_count == pos / kSparsePageTokens + 1);
+                const auto pages = download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream.handle);
+                for (int h = 0; h < kAttentionKvHeads; ++h) {
+                    for (int i = 0; i < b.page_count; ++i) {
+                        REQUIRE(pages[static_cast<std::size_t>(h * 128 + i)] == i);
+                    }
+                }
+            } else {
+                REQUIRE(b.pages == nullptr);  // prefill stays dense
+            }
+        };
+        for (int pos = 0; pos < tokens; pos += chunk) step(pos, std::min(chunk, tokens - pos), false);
+        step(tokens, 1, true);
+    }
+
+    {   // Past kSparseTopPages pages: pruning, checked against the scalar oracle.
+        constexpr int context = 9216;
+        constexpr int tokens = 9000;  // 140 complete pages plus the query's own
+        constexpr int chunk = 512;
+        Inkling2Attention dense, paged;
+        require_ok(dense.initialize(context, chunk, stream.handle, error, kv4), error);
+        require_ok(paged.initialize(context, chunk, stream.handle, error, kv4, {true, 0}), error);
+        DeviceBytes input(3U * emb * static_cast<std::size_t>(chunk) * sizeof(float));
+        DeviceBytes out_dense(static_cast<std::size_t>(emb) * chunk * sizeof(float));
+        DeviceBytes out_paged(static_cast<std::size_t>(emb) * chunk * sizeof(float));
+        std::vector<float> keys, values;
+        for (int pos = 0; pos < tokens; pos += chunk) {
+            const int n = std::min(chunk, tokens - pos);
+            const auto x = sequence_rows(0, visit, pos, n);
+            gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                stream.handle));
+            const float* xq = input.floats();
+            const float* xk = xq + static_cast<std::size_t>(emb) * n;
+            const float* xv = xk + static_cast<std::size_t>(emb) * n;
+            AttentionTrace a;
+            require_ok(dense.forward(visit, pos, n, w, {xq, xk, xv}, out_dense.floats(), error, &a), error);
+            require_ok(paged.forward(visit, pos, n, w, {xq, xk, xv}, out_paged.floats(), error), error);
+            auto part_k = download(a.k, n * kv_width, stream.handle);
+            auto part_v = download(a.v, n * kv_width, stream.handle);
+            keys.insert(keys.end(), part_k.begin(), part_k.end());
+            values.insert(values.end(), part_v.begin(), part_v.end());
+        }
+        const auto x = sequence_rows(0, visit, tokens, 1);
+        gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, stream.handle));
+        const float* xq = input.floats();
+        const float* xk = xq + emb;
+        const float* xv = xk + emb;
+        AttentionTrace a, b;
+        require_ok(dense.forward(visit, tokens, 1, w, {xq, xk, xv}, out_dense.floats(), error, &a), error);
+        require_ok(paged.forward(visit, tokens, 1, w, {xq, xk, xv}, out_paged.floats(), error, &b), error);
+        REQUIRE(b.pages != nullptr);
+        REQUIRE(b.page_count == kSparseTopPages);
+        const auto pages = download_raw(b.pages, static_cast<std::size_t>(kAttentionKvHeads) * 128, stream.handle);
+        const auto q = download(a.q, q_width, stream.handle);
+        const auto bias = download(a.bias, heads * table_width, stream.handle);
+        const auto got = download(b.value_mix, q_width, stream.handle);
+        const int own = tokens / kSparsePageTokens;
+        for (int h = 0; h < kAttentionKvHeads; ++h) {
+            std::vector<int> selection;
+            for (int i = 0; i < b.page_count; ++i) {
+                const int page = pages[static_cast<std::size_t>(h * 128 + i)];
+                REQUIRE(page >= 0 && page <= own);
+                if (!selection.empty()) REQUIRE(page > selection.back());  // ascending, no duplicates
+                selection.push_back(page);
+            }
+            REQUIRE(selection.front() == 0);   // the sink page is always attended
+            REQUIRE(selection.back() == own);  // as is the query's own page
+            for (int head = 0; head < heads; ++head) {
+                if (head / 3 != h) continue;
+                const auto reference = score_pages_cpu(q.data(), bias.data(), keys, values, selection, tokens);
+                const auto diff = measure(
+                    std::vector<float>(got.begin() + static_cast<std::ptrdiff_t>(head * dim),
+                                       got.begin() + static_cast<std::ptrdiff_t>((head + 1) * dim)),
+                    std::vector<float>(reference.begin() + static_cast<std::ptrdiff_t>(head * dim),
+                                       reference.begin() + static_cast<std::ptrdiff_t>((head + 1) * dim)));
+                if (!(diff.nrms < 2.0e-5 && diff.max_abs < 4.0e-6)) {
+                    throw std::runtime_error("sparse paged mix" + mode + " head " + std::to_string(head) + ": nrms " +
+                                             std::to_string(diff.nrms) + " max abs " + std::to_string(diff.max_abs));
+                }
+            }
+        }
+        const auto dense_mix = download(a.value_mix, q_width, stream.handle);
+        const auto drift = measure(got, dense_mix);
+        if (!(drift.nrms > 1.0e-3)) {
+            throw std::runtime_error("sparse paging" + mode + " did not change attention at " +
+                                     std::to_string(tokens) + " tokens (nrms " + std::to_string(drift.nrms) + ")");
+        }
+        std::printf("sparse paging%s at %d tokens: %d of %d pages attended, mix drift vs dense nrms=%.4g\n",
+                    mode.c_str(), tokens, b.page_count, own + 1, drift.nrms);
+        // The KV a decode later reads is untouched by paging.
+        require_same(a.history, b.history, 3U * (2 * kv_width + emb), stream.handle, "sparse history");
+    }
+}
+
+// Batched sparse rows: a batched decode step of a pruning context must be
+// bit-identical per row to a one-token forward of that sequence alone.
+void check_sparse_batched(bool kv4) {
+    constexpr int count = 2;
+    constexpr int context = 9216;
+    constexpr int max_chunk = 512;
+    constexpr int visit = 5;
+    constexpr int target[count] = {9000, 8940};
+    const Stream stream;
+    RandomWeights random(0x5ba5ebaULL + (kv4 ? 1ULL : 0ULL), false);
+    const auto w = random.block(true);
+    std::string error;
+    Inkling2Attention batched;
+    require_ok(batched.initialize(context, max_chunk, count, stream.handle, error, kv4, {true, 0}), error);
+    std::array<std::unique_ptr<Inkling2Attention>, count> alone;
+    for (int s = 0; s < count; ++s) {
+        alone[static_cast<std::size_t>(s)] = std::make_unique<Inkling2Attention>();
+        require_ok(alone[static_cast<std::size_t>(s)]->initialize(context, max_chunk, stream.handle, error, kv4,
+                                                                 {true, 0}),
+                   error);
+    }
+    DeviceBytes input(3U * emb * static_cast<std::size_t>(max_chunk) * sizeof(float));
+    DeviceBytes out_batched(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    std::array<std::unique_ptr<DeviceBytes>, count> out_alone;
+    for (int s = 0; s < count; ++s) {
+        out_alone[static_cast<std::size_t>(s)] =
+            std::make_unique<DeviceBytes>(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+        const int tokens = target[s];
+        for (int pos = 0; pos < tokens; pos += max_chunk) {
+            const int n = std::min(max_chunk, tokens - pos);
+            SequenceStep step{s, visit, 0, tokens, n, pos};
+            require_sequence_step(batched, *alone[static_cast<std::size_t>(s)], w, step, n, true,
+                                  pos + n == tokens, input, out_batched, *out_alone[static_cast<std::size_t>(s)],
+                                  stream.handle);
+        }
+    }
+    // One batched step, one token per sequence, at two unrelated positions.
+    int sequences[count] = {0, 1};
+    std::array<int, count> position{target[0], target[1]};
+    std::vector<float> x(static_cast<std::size_t>(3 * emb) * count);
+    for (int part = 0; part < 3; ++part) {
+        for (int i = 0; i < count; ++i) {
+            const auto one = sequence_rows(sequences[i], visit, position[static_cast<std::size_t>(i)], 1);
+            const auto from = one.begin() + static_cast<std::ptrdiff_t>(part) * emb;
+            std::copy(from, from + emb, x.begin() + static_cast<std::ptrdiff_t>((part * count + i) * emb));
+        }
+    }
+    gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, stream.handle));
+    const auto row_bytes = static_cast<std::size_t>(emb) * count;
+    const float* xq = input.floats();
+    const float* xk = xq + row_bytes;
+    const float* xv = xk + row_bytes;
+    AttentionTrace traces[kAttentionDecodeRows];
+    require_ok(batched.forward_decode(visit, count, sequences, position.data(), w, {xq, xk, xv},
+                                      out_batched.floats(), error, traces),
+               error);
+    for (int i = 0; i < count; ++i) {
+        const auto offset = static_cast<std::size_t>(i) * emb;
+        const int s = sequences[i];
+        AttentionTrace single;
+        require_ok(alone[static_cast<std::size_t>(s)]->forward(
+                       visit, position[static_cast<std::size_t>(i)], 1, w,
+                       {xq + offset, xk + offset, xv + offset}, out_alone[static_cast<std::size_t>(s)]->floats(),
+                       error, &single),
+                   error);
+        const auto at = "sparse batched row " + std::to_string(i) + ": ";
+        require_same_trace(traces[i], single, 1, position[static_cast<std::size_t>(i)] + 1, stream.handle, at);
+        require_same(static_cast<const float*>(out_batched.floats()) + offset,
+                     static_cast<const float*>(out_alone[static_cast<std::size_t>(s)]->floats()),
+                     static_cast<std::size_t>(emb), stream.handle, at + "output");
+        REQUIRE(traces[i].pages != nullptr);
+        REQUIRE(traces[i].page_count == kSparseTopPages);
+    }
+    std::printf("sparse batched rows%s: %d rows at %d and %d tokens\n", kv4 ? " (kv4)" : "", count, position[0],
+                position[1]);
+}
+
 TEST_CASE("Inkling 2 CUDA attention: chunked tensor-core prefill matches the one-token path") {
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
@@ -1170,6 +1433,34 @@ TEST_CASE("Inkling 2 CUDA attention: compressed sequences interleaved in one obj
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
     check_sequence_axis(true);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: sparse paging equals dense with every page selected, and prunes past it") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_sparse_paging(false);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: sparse paging on the four-bit cache equals dense and prunes past it") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_sparse_paging(true);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: sparse batched decode rows match one-token steps") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_sparse_batched(false);
+    check_sparse_batched(true);
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif

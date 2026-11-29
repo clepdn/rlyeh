@@ -337,6 +337,9 @@ add_library(strata_inkling2_device STATIC
     # those bytes live here, so the format header is owned here too. Plain
     # host C++, built in CUDA and CPU-only configurations alike.
     src/models/inkling2/inkling2_kv4.cpp
+    # Sparse page sketches and their host oracle, same ownership: the kernels
+    # that produce these bytes live in this target.
+    src/models/inkling2/inkling2_sparse.cpp
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)
@@ -389,6 +392,26 @@ if(STRATA_HAS_INKLING2_CUDA)
         strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
     target_link_directories(strata-inkling2-kv4-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
     add_test(NAME strata-inkling2-kv4-device COMMAND strata-inkling2-kv4-device)
+
+    # Standalone check of opt-in sparse paging: the device page sketch, the
+    # page selection and paged attention against the host oracle in
+    # inkling2_sparse.hpp. Like the four-bit check it uses no tensor cores and
+    # also runs on the SM61 fallback build.
+    add_executable(strata-inkling2-sparse-device
+        tests/cuda/inkling2_sparse_device.cu
+        src/models/inkling2/inkling2_sparse.cpp
+        src/models/inkling2/inkling2_kv4.cpp
+    )
+    target_include_directories(strata-inkling2-sparse-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(strata-inkling2-sparse-device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata-inkling2-sparse-device PRIVATE
+        strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata-inkling2-sparse-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
+    add_test(NAME strata-inkling2-sparse-device COMMAND strata-inkling2-sparse-device)
 endif()
 
 add_library(strata_app STATIC
@@ -627,6 +650,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_kv4.cpp
+        tests/test_inkling2_sparse.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp

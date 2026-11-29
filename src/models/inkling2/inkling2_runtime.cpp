@@ -251,7 +251,9 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
-           flag("STRATA_INKLING2_KV4", o.kv4);
+           count("STRATA_INKLING2_SPARSE_TOPK", o.sparse_top_pages, 128) &&
+           flag("STRATA_INKLING2_KV4", o.kv4) &&
+           flag("STRATA_INKLING2_SPARSE", o.sparse);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
