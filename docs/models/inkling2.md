@@ -124,6 +124,21 @@ of them on the client's side of the wire:
   larger than the budget is not snapshotted, and the request then only reuses the
   live sequence by exact extension.
 
+### KV cartridges for repeated file content
+
+Both reuse paths above need the new prompt to extend something this sequence
+already consumed. A coding agent that re-reads the same file at a different
+offset needs neither: the eight full-attention visits have no RoPE, so a
+file's precomputed K/V can be pasted at any position. `STRATA_INKLING2_CARTRIDGES`
+points the runtime at a directory of cartridges built by
+`strata-inkling2-cartridge pack`; a request that contains a matching token span
+mounts it instead of prefilling it, and the sliding visits, short convs and FFN
+history come from the same cartridge when it carries them. The state is
+approximate when the cartridge was packed with a different prefix, and [KV
+cartridges](inkling2-cartridges.md) has the measurements, the format and the
+rules (rows-only cartridges need 1024 live tokens after the mount, which is what
+makes the cheap default safe).
+
 The expert cache survives between requests either way. Context capacity and
 prefill scratch are fixed at load. The generic
 placement planner does not model these allocations; verbose load output reports
@@ -143,6 +158,8 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 | `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
+| `STRATA_INKLING2_CARTRIDGES` | unset | Directory of `*.cart` KV cartridges to mount instead of prefilling a matching span. Off by default; mounted state is approximate. `STRATA_INKLING2_CARTRIDGE_MIN_TOKENS` (512) is the shortest span worth a mount. See [KV cartridges](inkling2-cartridges.md). |
+| `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens; `0` keeps the chunked path. See below. |
 
 ### Compressed full-attention KV (opt-in)
 
