@@ -61,7 +61,9 @@ private:
     alignas(64) std::atomic<std::uint32_t> done_{0};
     alignas(64) std::atomic<int> arrived_{0};
     alignas(64) std::atomic<std::uint32_t> generation_{0};
-    alignas(64) float situ_[kMoeTop][kMoeIntermediate]{};
+    // One SiTU staging row per route: a batched decode step hands the workers
+    // rows * kMoeTop routes in one request.
+    alignas(64) float situ_[kMoeMaxRoutes][kMoeIntermediate]{};
     std::atomic<std::uint64_t> requests_{0};
     std::atomic<std::uint64_t> routes_{0};
     std::atomic<std::uint64_t> busy_ns_{0};

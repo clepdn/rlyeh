@@ -9,6 +9,9 @@ inline constexpr int kMoeHidden = 2304;
 inline constexpr int kMoeIntermediate = 1152;
 inline constexpr int kMoeExperts = 128;
 inline constexpr int kMoeTop = 8;
+// A batched decode step is one token for up to kAttentionDecodeRows sequences
+// (8), so the hybrid CPU-expert mailbox carries at most that many rows' routes.
+inline constexpr int kMoeMaxRoutes = 8 * kMoeTop;
 inline constexpr int kMoeConvTaps = 4;
 inline constexpr int kMoeMaxBatch = 65535;
 

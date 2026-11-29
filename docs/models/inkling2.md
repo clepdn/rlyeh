@@ -236,6 +236,54 @@ path's last 64 decode tokens, that fell to 7.6 ms/token for projection
 for attention. Decode is not CUDA-graph captured. Prefill uses GPU expert
 compute only; CPU workers are used for one-token forwards.
 
+## Continuous batching
+
+`strata-server --batch-slots N` (default 1) makes the server hold N independent
+sequences in one runtime and advance one request per sequence in a shared decode
+step. Before it, Inkling 2 was served inline in the accept loop, so two requests
+could not overlap at all.
+
+- Memory. A sequence slot's KV is 192 KiB per token of context, so N slots at the
+  default 2,048-token context cost N x 384 MiB of VRAM. Page admission shrinks the
+  prefill page first; a context that does not fit with N slots is refused at load.
+  Two slots are the realistic envelope on an 8 GiB card.
+- Admission. The server detaches a connection thread per request, and the executor
+  enqueues it (64 requests, after which submission is refused rather than queued
+  forever). Prefill runs one slice at a time (`STRATA_INKLING2_PREFILL_SLICE`,
+  default min(prefill page, 256) tokens per scheduler iteration, `0` for a whole
+  prompt): a long prompt therefore streams in while the requests that already
+  decode keep their token per iteration. Then every request that has a token to
+  consume advances through one `decode_batch` step, so each expert is read once per
+  visit for the whole batch.
+- Expert misses in a batched step go to the CPU expert workers, exactly as in a
+  one-token forward: the mailbox carries up to `rows x top-k` routes, one input row
+  per route, and every route keeps the bits it has when it is the only route
+  (tests/test_inkling2_batch.cpp compares a batched hybrid step against the GPU
+  projection path bit for bit). Without that, a batched step fell back to reading
+  every miss over PCIe from the GPU stream and was 4x slower per row than a
+  one-token step.
+- Streaming. The generation thread produces a request's text pieces and the
+  request's own connection thread replays them, so a socket write never stalls
+  the batch. A client that disconnects cancels only its own request.
+- Per-slot reuse. Every slot keeps its own ledger of consumed tokens (exact
+  extension) and its own prompt-boundary snapshot (a client that replays only
+  `content`). `STRATA_INKLING2_SNAPSHOT_GIB` is the budget for all slots together
+  and is divided equally between them.
+- Bits. A row of a batched step is bit-identical to appending that token to its
+  own sequence alone: `RuntimeDevice::forward_batch` runs the same kernels with
+  per-row positions, per-sequence FFN post-conv histories and the attention row
+  form, and one row of sequence 0 delegates to the original `forward()`.
+  `tests/test_inkling2_batch.cpp` compares a batch against separate one-sequence
+  runs, and `tests/test_inkling2_batch_host.cpp` checks the scheduler (queueing,
+  per-request streaming, cancellation and per-slot reuse) against a fake runtime.
+- `--batch-slots 1` keeps the single-sequence executor path every measurement in
+  this document was taken on.
+
+What the batch buys is request concurrency, not a faster single request: a
+batched step costs more than a one-row step because its expert reads spread over
+more routes. Measure it on the target card with the real checkpoint before
+claiming a throughput number.
+
 ## Regression fixtures
 
 Set `STRATA_INKLING2_GGUF` and `STRATA_INKLING2_ACTIVATIONS` to the checkpoint

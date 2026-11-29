@@ -14,6 +14,11 @@ struct RuntimeOptions {
     int device{0};
     std::uint32_t context{2048};
     std::uint32_t chunk{1024};  // maximum prefill tokens per forward; may shrink to fit VRAM
+    // Independent sequences this runtime holds. Each owns its KV rings,
+    // short-conv histories and position, and one batched decode step advances one
+    // token of up to eight of them at once (see Inkling2Runtime::decode_batch).
+    // 1 is the single-sequence runtime every earlier path used.
+    std::uint32_t sequences{1};
     // Visit-major prompt prefill page, in tokens: a whole number of chunks, or
     // 0 to keep the chunked path. Every visit then runs over the whole page
     // before the next visit starts, so one expert record read from host RAM
@@ -23,8 +28,7 @@ struct RuntimeOptions {
     // (docs/models/inkling2-prefill-span.md). The page is admitted against the
     // VRAM budget with its fixed buffers, and the chunk used as its tile is the
     // one the budget left.
-    std::uint32_t prefill_span{0};
-    bool profile{};
+    std::uint32_t prefill_span{0};    bool profile{};
     // Keep the routed expert ids of the last forward chunk (last_routes()).
     bool record_routes{};
     // VRAM expert cache. Experts not resident are read from mapped pinned
@@ -130,6 +134,36 @@ public:
 
     [[nodiscard]] std::span<const float> logits() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
+
+    // --- Slots: several independent sequences on one device -----------------
+    // A runtime initialized with RuntimeOptions::sequences > 1 holds that many
+    // sequences. Slot 0 is the sequence every method above drives, so a
+    // one-slot runtime behaves exactly as it always has. The per-slot calls
+    // mirror the single-sequence ones; decode_batch advances one token of up to
+    // kAttentionDecodeRows slots in a single device step and stays bit-identical
+    // per row to appending that token to the slot alone, which is what
+    // continuous batching runs on.
+    [[nodiscard]] int slots() const noexcept;
+    // Drop one slot's KV rings, short-conv histories and position; the other
+    // slots keep everything.
+    [[nodiscard]] ValidationResult reset(int slot);
+    [[nodiscard]] ValidationResult append(int slot, std::span<const std::uint32_t> tokens,
+                                          const ResidualTrace& trace = {});
+    // tokens[i] is the next token of slots[i]; every slot must be distinct and
+    // at a position it has room for. logits(slot) is valid for each row after
+    // the step.
+    [[nodiscard]] ValidationResult decode_batch(std::span<const int> slots,
+                                                std::span<const std::uint32_t> tokens);
+    [[nodiscard]] std::span<const float> logits(int slot) const noexcept;
+    [[nodiscard]] std::uint32_t position(int slot) const noexcept;
+    [[nodiscard]] std::uint64_t sequence_state_bytes(int slot) const noexcept;
+    [[nodiscard]] ValidationResult save_sequence(int slot, std::span<std::byte> out) const;
+    [[nodiscard]] ValidationResult restore_sequence(int slot, std::span<const std::byte> in,
+                                                    std::uint32_t position);
+
+    // The options this runtime actually runs with, after the environment
+    // overrides (STRATA_INKLING2_*) and after page admission shrank the chunk.
+    [[nodiscard]] RuntimeOptions options() const noexcept;
     [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
     // With RuntimeOptions::record_routes: the expert ids chosen by the last

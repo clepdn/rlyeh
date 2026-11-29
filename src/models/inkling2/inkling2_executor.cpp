@@ -1,3 +1,4 @@
+#include "inkling2_batch.hpp"
 #include "inkling2_sequence.hpp"
 
 #include "strata/engine/model_executor.hpp"
@@ -7,8 +8,12 @@
 #include "strata/models/inkling2/inkling2_tokenizer.hpp"
 #include "strata/platform/gguf.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <utility>
 
@@ -38,6 +43,9 @@ public:
         }
         options.context = cfg.maximum_context_tokens;
         if (cfg.prefill_page_tokens != 0) options.chunk = cfg.prefill_page_tokens;
+        // One sequence slot per concurrent request the server allows. A single
+        // slot keeps the one-sequence path every earlier build ran.
+        options.sequences = std::max(1U, cfg.batch_slots);
         auto tokenizer = load_tokenizer(path);
         if (!tokenizer.ok()) return {std::move(tokenizer.errors)};
         if (cfg.verbose || cfg.load_progress) {
@@ -67,6 +75,41 @@ public:
         // capture rather than here.
         snapshot_ = inkling2::PromptSnapshot(static_cast<std::size_t>(
             options.snapshot_gib * 1024.0 * 1024.0 * 1024.0));
+        // Several slots: requests share the device, one prefill at a time and one
+        // batched decode step for every request that has a token to consume.
+        // Each slot gets an equal share of the snapshot budget, because every
+        // slot keeps the end of its own prompt.
+        const auto applied = runtime_.options();
+        if (runtime_.slots() > 1) {
+            inkling2::BatchLimits limits{};
+            limits.context = context_;
+            limits.slots = runtime_.slots();
+            limits.queue_limit = 64U;
+            limits.snapshot_bytes_per_slot = static_cast<std::size_t>(
+                applied.snapshot_gib * 1024.0 * 1024.0 * 1024.0) /
+                static_cast<std::size_t>(limits.slots);
+            limits.continuation = continuation_;
+            // Prefill one page per scheduler iteration so the decoding requests
+            // keep advancing. STRATA_INKLING2_PREFILL_SLICE=0 restores the
+            // whole-prompt prefill (one request at a time, as before).
+            limits.prefill_slice_tokens =
+                static_cast<std::uint32_t>(std::min<std::uint32_t>(applied.chunk, 256U));
+            if (const char* slice = std::getenv("STRATA_INKLING2_PREFILL_SLICE"); slice && *slice) {
+                char* end{};
+                const unsigned long value = std::strtoul(slice, &end, 10);
+                if (end != slice && *end == '\0' && value <= applied.chunk) {
+                    limits.prefill_slice_tokens = static_cast<std::uint32_t>(value);
+                }
+            }
+            scheduler_ = std::make_unique<inkling2::BatchScheduler<inkling2::Inkling2Runtime>>(runtime_, limits);
+            if (cfg.verbose || cfg.load_progress) {
+                std::cerr << "[inkling2] continuous batching over " << limits.slots
+                          << " sequence slots (queue " << limits.queue_limit
+                          << ", snapshot budget "
+                          << format_bytes(static_cast<std::uint64_t>(limits.snapshot_bytes_per_slot))
+                          << " per slot)\n";
+            }
+        }
         // A fresh runtime holds no history, whatever the previous executor did.
         ledger_.invalidate();
         continuation_ = cfg.enable_incremental_kv_continuation;
@@ -107,9 +150,21 @@ public:
             result.errors.emplace_back("Inkling 2 does not support future-entropy lookahead");
             return result;
         }
-        // The request keeps whatever this sequence already holds when its whole
+        // The request keeps whatever its slot already holds when its whole
         // prompt is an exact extension of it; see inkling2_sequence.hpp.
         auto presentation = presentation_for(options);
+        if (scheduler_) {
+            std::string admission;
+            auto ticket = scheduler_->submit(std::move(encoded.value), options, presentation, admission);
+            if (!ticket) {
+                result.errors.push_back(admission);
+                return result;
+            }
+            // The generation thread owns the device; this thread only streams the
+            // pieces of its own request, and a false return from on_token cancels
+            // just this one.
+            return scheduler_->pump(ticket, on_token);
+        }
         return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
                                            presentation, continuation_, on_token);
     }
@@ -141,6 +196,9 @@ private:
     // The state at the end of the last request's prompt, for a client that
     // replays its own history rather than the model's tokens.
     inkling2::PromptSnapshot snapshot_;
+    // Present when the runtime holds several slots: the admission queue and the
+    // generation thread that shares one batched decode step between requests.
+    std::unique_ptr<inkling2::BatchScheduler<inkling2::Inkling2Runtime>> scheduler_;
     bool continuation_{true};
     std::uint32_t context_{};
 };

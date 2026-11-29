@@ -148,6 +148,41 @@ public:
         live_ = true;
     }
 
+    // As capture(), for one slot of a multi-sequence runtime (the continuous
+    // batching path). Every slot keeps its own snapshot, so a client that
+    // replays its own history still restarts from the end of its prompt after
+    // another request used the device in between.
+    template <class Runtime>
+    void capture_slot(Runtime& runtime, int slot, std::span<const std::uint32_t> prompt) {
+        clear();
+        if (maximum_bytes_ == 0U) return;
+        const auto bytes = static_cast<std::size_t>(runtime.sequence_state_bytes(slot));
+        if (bytes == 0U || bytes > maximum_bytes_) return;
+        try {
+            bytes_.resize(bytes);
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        if (!runtime.save_sequence(slot, bytes_).ok()) {
+            clear();
+            return;
+        }
+        prompt_.assign(prompt.begin(), prompt.end());
+        live_ = true;
+    }
+
+    // As restore(), for one slot of a multi-sequence runtime.
+    template <class Runtime>
+    bool restore_slot(Runtime& runtime, int slot) {
+        if (!live_) return false;
+        const auto position = static_cast<std::uint32_t>(prompt_.size());
+        if (!runtime.restore_sequence(slot, bytes_, position).ok()) {
+            clear();
+            return false;
+        }
+        return true;
+    }
+
     // Put the runtime back at the end of the snapshotted prompt. A runtime that
     // refuses leaves the snapshot cleared, so the caller must fall back to a
     // full prefill rather than trust an unknown state.

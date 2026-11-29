@@ -85,6 +85,7 @@ __global__ void decode_output_project(const void* weights, const float* input, f
     if (row == 0) ++*position;
 }
 
+#if defined(STRATA_HAS_INKLING2_TENSOR_CORES)
 // Tensor-core prefill projection on SM75 mma.sync m16n8k8. Q8_0 codes are
 // small integers, exact in FP16. FP32 activations are split into an FP16 high
 // part and residual (two MMAs). The eight MMAs of one 32-wide Q8_0 block start
@@ -179,3 +180,64 @@ __global__ __launch_bounds__(128) void prefill_q8_mma(const GgmlBlockQ8_0* weigh
     }
 #endif  // __CUDA_ARCH__ < 750
 }
+
+#else  // !STRATA_HAS_INKLING2_TENSOR_CORES
+// Wider prefill uses a tiled GEMM; weights remain in their native Q8_0
+// format and are dequantized into FP32 shared memory for each K tile. No
+// extra rounding of the FP32 activations, or persistent widened weights.
+// This is the prefill projection of targets without tensor cores (SM61).
+__global__ void prefill_q8(const GgmlBlockQ8_0* weights, int rows, int columns,
+                           const float* input, int tokens, float* out) {
+    constexpr int m = 32; // tokens per block
+    constexpr int n = 64; // output channels per block
+    constexpr int k = 32; // a whole Q8_0 block along the reduction axis
+    constexpr int threads = 128;
+    __shared__ float a[k][n], b[k][m];
+    const int thread = threadIdx.x;
+    const int row = blockIdx.x * n;
+    const int token = blockIdx.y * m;
+    const int col_lane = thread % 16;
+    const int tok_lane = thread / 16;
+    const int blocks = columns / k;
+    float accum[4][4]{};
+    for (int block = 0; block < blocks; ++block) {
+        for (int i = thread; i < n * k; i += threads) {
+            const int r = i / k;
+            const int d = i % k;
+            const auto& wb = weights[static_cast<std::size_t>(row + r) * blocks + block];
+            const float scale = __half2float(__ushort_as_half(wb.d));
+            a[d][r] = scale * static_cast<float>(wb.qs[d]);
+        }
+        for (int i = thread; i < m * k; i += threads) {
+            const int t = i / k;
+            const int d = i % k;
+            b[d][t] = token + t < tokens ? input[static_cast<std::size_t>(token + t) * columns + block * k + d]
+                                         : 0.0F;
+        }
+        __syncthreads();
+        for (int d = 0; d < k; ++d) {
+            float x[4], w[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                x[i] = b[d][tok_lane + 8 * i];
+                w[i] = a[d][col_lane + 16 * i];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) accum[i][j] = fmaf(x[i], w[j], accum[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int t = token + tok_lane + 8 * i;
+        if (t >= tokens) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[static_cast<std::size_t>(t) * rows + row + col_lane + 16 * j] = accum[i][j];
+        }
+    }
+}
+#endif  // STRATA_HAS_INKLING2_TENSOR_CORES
