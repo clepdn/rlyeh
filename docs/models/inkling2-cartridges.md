@@ -309,10 +309,10 @@ the question: sixteen teacher-forced steps of a slightly different state
 accumulate, and one of the seventeen positions flips its argmax.
 
 The last row is the shape the feature is for: five files read into one prompt,
-only the first of which has 1024 tokens after it, so the traveller in the
-multi-file collapse does it exactly as designed — 5033 of 8948 prompt tokens
-came from disk (157 MiB) in 24.1 s instead of 52.5 s of forward, and every
-teacher-forced position kept its argmax.
+of which only the first has 1024 tokens after it, so the multi-file collapse
+applies exactly as designed — 5033 of 8948 prompt tokens came from disk
+(157 MiB) in 24.1 s instead of 52.5 s of forward, and every teacher-forced
+position kept its argmax.
 
 `qa` is the check that is not a logit metric: both paths answer the question —
 `72 bytes, 4 groups` — while their greedy continuations agree for only 6 of 48
