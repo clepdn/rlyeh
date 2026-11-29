@@ -172,6 +172,15 @@ public:
                                      std::string& error);    [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
     [[nodiscard]] std::span<const std::int32_t> last_routes(int& tokens) const noexcept;
+    // LoopCD (RuntimeOptions::loopcd): the reference logits z1 of the last
+    // forward, one unpadded-vocabulary row per row of that forward in row order,
+    // asserted against the guided weight the device applied to each row. `rows`
+    // is the row count of that forward (1 for the chunked path). Both spans are
+    // empty when the guidance is off, and are host staging copies valid until
+    // the next forward. They exist so a test can check the capture, the head
+    // pass and the combine against the CPU oracle without a second sampling path.
+    [[nodiscard]] std::span<const float> first_loop_logits(int rows) const noexcept;
+    [[nodiscard]] std::span<const float> loopcd_weights(int rows) const noexcept;
 
 private:
     // The one forward implementation. Batch = false is the contiguous

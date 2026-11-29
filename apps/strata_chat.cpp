@@ -70,6 +70,9 @@ struct Options {
     std::uint32_t context_size{2048U};
     std::uint32_t max_new_tokens{256U};
     std::uint32_t prefill_page_tokens{};
+    // LoopCD spec for a looped-core model (Inkling 2): "adaptive" or
+    // "fixed:<w>"; empty keeps the model's own default, which is off.
+    std::string loopcd;
     strata::SamplingOptions sampling{strata::greedy_sampling()};
     double vram_fraction{0.85};
     bool devices_explicit{};
@@ -146,7 +149,7 @@ bool takes_value(std::string_view argument) {
         "--model", "--model-type", "--prompt", "--system", "--plan-cache",
         "--reasoning-effort",
         "--decode-topology", "--context-size", "--max-context", "--max-new",
-        "--prefill-page-tokens", "--device-prefill",
+        "--prefill-page-tokens", "--device-prefill", "--loopcd",
         "--temperature", "--vram-fraction", "--seed", "--preset", "--top-k",
         "--top-p", "--min-p", "--typical-p", "--xtc-probability",
         "--xtc-threshold", "--presence-penalty", "--frequency-penalty",
@@ -191,6 +194,8 @@ execution:
   --device-resident-runtime   the whole DeepSeek device-resident decode contract
   --decode-topology T         centralized (default) | rank-local-tp2
   --prefill-page-tokens N     prompt rows per layer-major prefill page
+  --loopcd SPEC               Inkling 2 loop-wise contrastive decoding:
+                              adaptive | fixed:<w> | 0 (default 0)
   --pin-resident-arena        pin the resident weight arena
   --device-prefill            build prompt attention state on the device
   --no-prepack-mhc            keep mHC projections in their stored layout
@@ -353,6 +358,8 @@ bool parse_options(int argc, char** argv, Options& options) {
                 const auto value = next();
                 if (!strata::cli::parse_positive_u32(value, options.max_new_tokens)) return reject(value);
             }
+        } else if (argument == "--loopcd") {
+            options.loopcd = std::string(next());
         } else if (argument == "--prefill-page-tokens") {
             {
                 const auto value = next();
@@ -1053,6 +1060,7 @@ int main(int argc, char** argv) {
     config.deepseek_device_resident_runtime = options.device_resident_runtime;
     config.deepseek_rank_local_decode = options.rank_local_decode;
     config.prefill_page_tokens = options.prefill_page_tokens;
+    config.loopcd = options.loopcd;
     config.pin_resident_arena = options.pin_resident_arena;
     config.device_prefill = options.device_prefill;
     config.prepack_mhc_projection = options.prepack_mhc;

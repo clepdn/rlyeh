@@ -143,7 +143,8 @@ struct RuntimeDevice::State {
           stride(o.chunk * kHidden), route_pitch(rows * kMoeTop),
           sequences(static_cast<int>(o.sequences)),
           max_rows(static_cast<int>(std::min<std::uint32_t>(o.sequences, kAttentionDecodeRows))),
-          ffn_stride(static_cast<int>(o.sequences) * (kMoeConvTaps - 1) * kHidden) {}
+          ffn_stride(static_cast<int>(o.sequences) * (kMoeConvTaps - 1) * kHidden),
+          loopcd(o.loopcd) {}
     ~State() {
         (void)cudaSetDevice(device);
         if (stream) (void)cudaStreamSynchronize(stream);
@@ -160,6 +161,8 @@ struct RuntimeDevice::State {
         if (failed_host) (void)cudaFreeHost(failed_host);
         if (logits_host) (void)cudaFreeHost(logits_host);
         if (routes_host) (void)cudaFreeHost(routes_host);
+        if (loopcd_host) (void)cudaFreeHost(loopcd_host);
+        if (loopcd_weight_host) (void)cudaFreeHost(loopcd_weight_host);
         if (copy_stream) (void)cudaStreamDestroy(copy_stream);
         if (stream) (void)cudaStreamDestroy(stream);
     }
@@ -186,7 +189,22 @@ struct RuntimeDevice::State {
     // whole history is kAttentionVisits * ffn_stride floats -- not the other way
     // round: a stride that already counted the visits would reserve 48x the
     // memory this model has (a quarter of a GiB of arena at four slots).
-    const int ffn_stride;    cudaStream_t stream{};
+    const int ffn_stride;
+    // LoopCD (docs/models/inkling2-loopcd.md): the residual bank and current
+    // stream captured when the first core pass ends, the depth mix and head pass
+    // that turn them into the reference logits z1, and the per-row guidance
+    // weight. Every buffer exists only when the spec is not Off.
+    const LoopcdSpec loopcd;
+    float* loopcd_bank{};    // [kMaxStreams][max_rows][kHidden]
+    float* loopcd_mix{};     // [max_rows][kHidden]
+    float* loopcd_logits{};  // [max_rows * kLogitsVocabulary] z1 on the device
+    float* loopcd_weight{};  // [max_rows]
+    float* loopcd_host{};        // pinned z1 staging
+    float* loopcd_weight_host{}; // pinned weight staging
+    int loopcd_streams{};        // states captured from the last forward (bank + current)
+    int loopcd_rows{};           // rows of that capture
+    int loopcd_vocab{};          // unpadded vocabulary of that forward
+    cudaStream_t stream{};
     std::unique_ptr<Inkling2Attention> attention;
     std::vector<void*> vram;
     std::vector<void*> pinned;
@@ -271,7 +289,7 @@ struct RuntimeDevice::State {
         if (!reserve(ids, rows) || !reserve(current, elements) || !reserve(other, elements) ||
             !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
             !reserve(attn_inputs, 3 * tile) || !reserve(rank, 3 * page * kRank) ||
-            !reserve(logits, static_cast<std::size_t>(max_rows) * 200058) ||
+            !reserve(logits, static_cast<std::size_t>(max_rows) * kLogitsVocabulary) ||
             !reserve(ffn_history, static_cast<std::size_t>(ffn_stride) * kAttentionVisits) ||
             !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
             !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
@@ -280,6 +298,15 @@ struct RuntimeDevice::State {
         // Only the visit-major page path uses these; without a span the
         // chunked path's footprint and arena are exactly what they were.
         if (span > 0 && (!reserve(ffn_input, elements) || !reserve(attn_out, tile))) return false;
+        // LoopCD's reference buffers exist only when the guidance is on: the
+        // captured loop-exit bank (kMaxStreams rows of `hidden` per row of a
+        // forward), the mix/head workspace and the vocabulary-sized z1 row.
+        if (loopcd.enabled() &&
+            (!reserve(loopcd_bank, static_cast<std::size_t>(kMaxStreams) * static_cast<std::size_t>(max_rows) *
+                                      static_cast<std::size_t>(kHidden)) ||
+             !reserve(loopcd_mix, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(kHidden)) ||
+             !reserve(loopcd_logits, static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(kLogitsVocabulary)) ||
+             !reserve(loopcd_weight, static_cast<std::size_t>(max_rows)))) return false;
         return reserve(row_sequence, kAttentionDecodeRows) && reserve(table, kTableEntries) &&
                reserve(selected, routes) && reserve(resident, kTableEntries) &&
                reserve(seq, 1) && reserve(groups, kMoeExperts) && reserve(route_list, routes) &&
@@ -321,6 +348,70 @@ struct RuntimeDevice::State {
     bool copy(float* dst, const float* src, int n, std::string& error) const {
         return ok(cudaMemcpyAsync(dst, src, static_cast<std::size_t>(n) * sizeof(float),
                                   cudaMemcpyDeviceToDevice, stream), "copy residual stream", error);
+    }
+
+    // LoopCD: capture the state the output interface consumes when the first
+    // core pass ends -- the depth bank the pass retired plus the current stream.
+    // `every_row` keeps every row of a batched decode step; otherwise only the
+    // last row of the chunk is kept, because that is the row with logits.
+    bool loopcd_capture(int streams, const float* cur, int tokens, bool every_row, std::string& error) {
+        if (!loopcd.enabled()) return true;
+        if (streams < 0 || streams >= kMaxStreams) {
+            error = "Inkling 2: the first core pass retired " + std::to_string(streams) +
+                    " residual streams; LoopCD holds at most " + std::to_string(kMaxStreams - 1);
+            return false;
+        }
+        loopcd_streams = streams + 1;
+        loopcd_rows = every_row ? tokens : 1;
+        const int first_row = every_row ? 0 : tokens - 1;
+        for (int i = 0; i <= streams; ++i) {
+            // The order mix_current() uses -- latest bank first, current stream
+            // last -- so that a pass-1 exit that is also the output exit feeds
+            // the same pointers in the same order and reproduces its bits.
+            const float* src = (i < streams ? blocks[static_cast<std::size_t>(streams - 1 - i)] : cur) +
+                               static_cast<std::size_t>(first_row) * kHidden;
+            if (!ok(cudaMemcpyAsync(loopcd_bank + static_cast<std::size_t>(i) * max_rows * kHidden, src,
+                                    static_cast<std::size_t>(loopcd_rows) * kHidden * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream),
+                    "capture loop-exit stream", error)) return false;
+        }
+        return true;
+    }
+
+    // LoopCD: z1 = the same output interface (depth mix, output_norm, head,
+    // softcap) applied to the captured state, then the per-row guidance weight
+    // from the final logits in `final` and the combine in place, so the logits
+    // the caller samples from are the guided ones.
+    bool loopcd_finish(const RuntimeWeights& w, float* final, std::string& error) {
+        if (!loopcd.enabled()) return true;
+        if (loopcd_streams <= 0 || loopcd_rows <= 0) {
+            error = "Inkling 2: LoopCD found no loop-exit state to guide with";
+            return false;
+        }
+        const int rows = loopcd_rows;
+        const int width = rows * w.vocab;
+        loopcd_vocab = w.vocab;
+        MixInputs bank{};
+        for (int i = 0; i < loopcd_streams; ++i) {
+            bank.ptr[i] = loopcd_bank + static_cast<std::size_t>(i) * max_rows * kHidden;
+        }
+        bank.count = loopcd_streams;
+        mix(bank, w.output_query, 1, loopcd_mix, rows, w.eps, w.output_norm);
+        if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, loopcd_mix, rows, loopcd_logits, stream,
+                                     error)) return false;
+        softcap_logits<<<(width + 255) / 256, 256, 0, stream>>>(loopcd_logits, width, w.softcap);
+        loopcd_weight_rows<<<rows, kReduction, 0, stream>>>(
+            final, loopcd_weight, w.vocab, loopcd.mode == LoopcdMode::Adaptive ? 1 : 0,
+            static_cast<float>(loopcd.strength));
+        loopcd_combine_rows<<<(width + 255) / 256, 256, 0, stream>>>(final, loopcd_logits, loopcd_weight,
+                                                                     w.vocab, width);
+        if (!ok(cudaMemcpyAsync(loopcd_host, loopcd_logits,
+                                static_cast<std::size_t>(width) * sizeof(float), cudaMemcpyDeviceToHost,
+                                stream), "read LoopCD reference logits", error) ||
+            !ok(cudaMemcpyAsync(loopcd_weight_host, loopcd_weight,
+                                static_cast<std::size_t>(rows) * sizeof(float), cudaMemcpyDeviceToHost,
+                                stream), "read LoopCD weights", error)) return false;
+        return true;
     }
     bool trace(const ResidualTrace& cb, ResidualStage stage, int visit, int pos,
                const float* data, int n, std::string& error) {
@@ -427,7 +518,7 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
             "allocate status word", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->logits_host),
-                          static_cast<std::size_t>(s->max_rows) * 200058 * sizeof(float),
+                          static_cast<std::size_t>(s->max_rows) * kLogitsVocabulary * sizeof(float),
                           cudaHostAllocDefault),
             "allocate logits staging", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->routes_host), kAttentionVisits * routes * sizeof(int),
@@ -442,6 +533,15 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
         !ok(cudaStreamCreateWithFlags(&s->copy_stream, cudaStreamNonBlocking), "create copy stream", error) ||
         !ok(cudaEventCreateWithFlags(&s->copy_done, cudaEventDisableTiming), "create copy event", error) ||
         !ok(cudaEventCreateWithFlags(&s->table_ready, cudaEventDisableTiming), "create table event", error)) {
+        return false;
+    }
+    if (s->loopcd.enabled() &&
+        (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->loopcd_host),
+                           static_cast<std::size_t>(s->max_rows) * kLogitsVocabulary * sizeof(float),
+                           cudaHostAllocDefault), "allocate LoopCD logits staging", error) ||
+         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->loopcd_weight_host),
+                           static_cast<std::size_t>(s->max_rows) * sizeof(float), cudaHostAllocDefault),
+             "allocate LoopCD weight staging", error))) {
         return false;
     }
     if (s->profiling) {
@@ -792,6 +892,9 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
     int saved = 0;
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
+    // LoopCD guides the rows this forward answers with, so a chunk that produces
+    // no logits (a non-final prefill chunk) captures nothing.
+    const bool loopcd = s.loopcd.enabled() && !logits.empty();
     const MixInputs bank{{s.bank_first, s.bank_last}, 2};
     // These seven token-major spans are live only before expert projection
     // in each visit. The same stream then reuses their storage for routed down
@@ -941,6 +1044,10 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         }
         add_residual<<<(size + 255) / 256, 256, 0, s.stream>>>(cur, branch, size);
         if (!s.trace(trace, ResidualStage::Ffn, v, position, cur, size, error)) return false;
+        // LoopCD samples the state the output interface would consume if this
+        // pass were the last one: the bank the pass retired plus the current
+        // stream, read exactly where the next pass's restart reads it.
+        if (loopcd && v + 1 == w.core_end && !s.loopcd_capture(saved, cur, tokens, Batch, error)) return false;
     }
     if constexpr (Batch) {
         if (!logits.empty()) {
@@ -951,6 +1058,7 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, s.attn_inputs, tokens, s.logits, s.stream,
                                         error)) return false;
             softcap_logits<<<(width + 255) / 256, 256, 0, s.stream>>>(s.logits, width, w.softcap);
+            if (loopcd && !s.loopcd_finish(w, s.logits, error)) return false;
             if (!ok(cudaMemcpyAsync(s.logits_host, s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
                                     s.stream), "read logits", error)) return false;
         }
@@ -965,6 +1073,7 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             const float* last = s.attn_inputs + (trace ? (tokens - 1) * kHidden : 0);
             if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, last, 1, s.logits, s.stream, error)) return false;
             softcap_logits<<<(w.vocab + 255) / 256, 256, 0, s.stream>>>(s.logits, w.vocab, w.softcap);
+            if (loopcd && !s.loopcd_finish(w, s.logits, error)) return false;
             if (!ok(cudaMemcpyAsync(s.logits_host, s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
                                    s.stream), "read logits", error)) return false;
         }
@@ -1052,6 +1161,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     int saved = 0;
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
+    const bool loopcd = s.loopcd.enabled() && !logits.empty();
     // Stream mix of the tile at `offset` of the page, over `streams` saved
     // blocks plus the current stream. Inputs are page rows, the result is a
     // chunk-sized tile buffer, so the stream count is the only state that
@@ -1192,6 +1302,10 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
         }
         add_residual<<<(size + 255) / 256, 256, 0, s.stream>>>(cur, branch, size);
         if (!s.trace(trace, ResidualStage::Ffn, v, position, cur, size, error)) return false;
+        // LoopCD: the page's last row of the first core pass's exhaustion, taken
+        // after this visit's residual add and after its bank save, so it is the
+        // state the next pass's restart reads.
+        if (loopcd && v + 1 == w.core_end && !s.loopcd_capture(saved, cur, tokens, false, error)) return false;
     }
     if (trace) {
         for (int offset = 0; offset < tokens; offset += s.chunk) {
@@ -1208,6 +1322,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
             return false;
         }
         softcap_logits<<<(w.vocab + 255) / 256, 256, 0, s.stream>>>(s.logits, w.vocab, w.softcap);
+        if (loopcd && !s.loopcd_finish(w, s.logits, error)) return false;
         if (!ok(cudaMemcpyAsync(s.logits_host, s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
                                 s.stream), "read logits", error)) return false;
     }
@@ -1240,6 +1355,17 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
 }
 
 RuntimeProfile RuntimeDevice::profile() const noexcept { return state_->totals; }
+std::span<const float> RuntimeDevice::first_loop_logits(const int rows) const noexcept {
+    if (!state_ || !state_->loopcd.enabled() || rows <= 0 || rows > state_->max_rows) return {};
+    return {state_->loopcd_host,
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(state_->loopcd_vocab)};
+}
+
+std::span<const float> RuntimeDevice::loopcd_weights(const int rows) const noexcept {
+    if (!state_ || !state_->loopcd.enabled() || rows <= 0 || rows > state_->max_rows) return {};
+    return {state_->loopcd_weight_host, static_cast<std::size_t>(rows)};
+}
+
 std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noexcept {
     tokens = state_->route_tokens;
     return state_->routes;

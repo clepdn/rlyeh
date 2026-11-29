@@ -76,5 +76,7 @@ std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noex
     tokens = 0;
     return {};
 }
+std::span<const float> RuntimeDevice::first_loop_logits(int) const noexcept { return {}; }
+std::span<const float> RuntimeDevice::loopcd_weights(int) const noexcept { return {}; }
 
 }  // namespace strata::inkling2

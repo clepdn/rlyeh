@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -330,6 +331,71 @@ TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") 
     };
     verify(prompt, 0);
     verify(std::span(&teacher, 1), static_cast<int>(prompt.size()));
+}
+
+// LoopCD on the real checkpoint: the device's first-pass reference logits z1 and
+// the guided logits it samples from, against the in-tree CPU reference applying
+// the same rule to its own forward. The two paths differ in numeric mode (SM75
+// F32 activations vs the reference's double accumulations) and in the order the
+// depth mix visits its streams, so the bounds are the runtime's usual envelope,
+// not per-op equalities; the guidance weight is checked separately.
+TEST_CASE("Inkling 2 CUDA runtime: LoopCD matches the F32 CPU reference and keeps z3 bit-identical") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    constexpr std::array<std::uint32_t, 6> prompt{371, 151451, 152652, 149879, 151194, 149884};
+    constexpr std::uint32_t teacher = 152717;
+    const std::array<LoopcdSpec, 2> specs{{LoopcdSpec{LoopcdMode::Adaptive, 0.5},
+                                          LoopcdSpec{LoopcdMode::Fixed, 0.5}}};
+    // The off path and a fixed zero weight must produce the same logit bits: the
+    // capture and the combine may not touch the forward.
+    auto run_device = [&](const LoopcdSpec& spec) {
+        RuntimeOptions options{};
+        options.context = 32;
+        options.chunk = 32;
+        options.loopcd = spec;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        check(runtime.append(prompt));
+        std::vector<float> first(runtime.first_loop_logits().begin(), runtime.first_loop_logits().end());
+        const double weight = runtime.loopcd_weight();
+        std::vector<float> logits(runtime.logits().begin(), runtime.logits().end());
+        check(runtime.append(std::span(&teacher, 1)));
+        // The guided logits of the prefill's last row, its reference logits, and
+        // the weight that produced them.
+        return std::tuple{std::move(logits), std::move(first), weight};
+    };
+    const auto [off_logits, off_first, off_weight] = run_device(LoopcdSpec{});
+    REQUIRE(off_first.empty());
+    REQUIRE(off_weight == 0.0);
+    const auto [zero_logits, zero_first, zero_weight] = run_device(LoopcdSpec{LoopcdMode::Fixed, 0.0});
+    REQUIRE(std::memcmp(off_logits.data(), zero_logits.data(), off_logits.size() * sizeof(float)) == 0);
+    REQUIRE(zero_weight == 0.0);
+    REQUIRE(zero_first.size() == off_logits.size());
+
+    for (const auto& spec : specs) {
+        const auto [guided, first, weight] = run_device(spec);
+        auto reference = Inkling2Reference::open(
+            model.string(), {.threads = 4, .numerics = Inkling2Numerics::Fp32, .round_kv_to_f16 = true,
+                             .loopcd = spec});
+        if (!reference.ok()) throw std::runtime_error(reference.errors.front());
+        const auto expected = reference.value->prefill(prompt);
+        if (!expected.ok()) throw std::runtime_error(expected.errors.front());
+        const auto expected_first = reference.value->first_loop_logits();
+        REQUIRE(!expected_first.empty());
+        REQUIRE(expected_first.size() == first.size());
+        const Error first_error(first, expected_first);
+        const Error guided_error(guided, expected.value);
+        const double expected_weight = reference.value->loopcd_weight();
+        std::cout << "LoopCD " << loopcd_spec_name(spec) << ": z1 rel-L2=" << first_error.relative_l2
+                  << " max abs=" << first_error.max_abs << "; guided rel-L2=" << guided_error.relative_l2
+                  << " max abs=" << guided_error.max_abs << "; weight device=" << weight
+                  << " reference=" << expected_weight << '\n';
+        REQUIRE(first_error.relative_l2 < 2.0e-3);
+        REQUIRE(guided_error.relative_l2 < 3.0e-3);
+        REQUIRE(std::fabs(weight - expected_weight) < 2.0e-3);
+        if (spec.mode == LoopcdMode::Fixed) REQUIRE_NEAR(weight, spec.strength, 1e-12);
+        REQUIRE(top1(guided) == top1(expected.value) || guided_error.relative_l2 < 1.0e-3);
+    }
 }
 
 TEST_CASE("Inkling 2 CUDA runtime: expert residency, CPU workers and grouped prefill keep every logit bit") {

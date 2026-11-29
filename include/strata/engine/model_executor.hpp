@@ -93,6 +93,10 @@ struct RuntimeConfig {
     // continuous-batching model advances together; 1 keeps the single-sequence
     // path every earlier build ran. Models without a slot table ignore it.
     std::uint32_t batch_slots{1};
+    // LoopCD spec for a model whose core loops (Inkling 2): "0" or empty for
+    // off, "adaptive", or "fixed:<w>". The runtime parses it, so a model with no
+    // looped core ignores it and an invalid spec is refused at load.
+    std::string loopcd;
     // Routed-expert tier: a plan produced by the offline experiment planner,
     // VRAM each rank device spends holding its slice of it. The bytes come out
     // of the centralized prefill expert cache, which decode never reads.

@@ -3,6 +3,9 @@ constexpr int kHidden = kAttentionEmbedding;
 constexpr int kReduction = 256;
 constexpr int kMaxStreams = 5; // embedding, three saved blocks and current
 constexpr int kRank = 64;
+// Logits buffers are sized before the weights are read, so they are planned for
+// the Mini's unpadded vocabulary; a forward writes w.vocab of the rows.
+constexpr int kLogitsVocabulary = 200058;
 
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset > 0; offset /= 2) x += __shfl_down_sync(0xffffffffU, x, offset);
@@ -177,4 +180,83 @@ __global__ void add_residual(float* dst, const float* other, int n) {
 __global__ void softcap_logits(float* logits, int n, float cap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) logits[i] = cap * tanhf(logits[i] / cap);
+}
+
+__device__ float warp_max(float x) {
+    for (int offset = 16; offset > 0; offset /= 2) x = fmaxf(x, __shfl_down_sync(0xffffffffU, x, offset));
+    return x;
+}
+
+__device__ float block_max(float x) {
+    __shared__ float partial[kReduction / 32];
+    const int tid = threadIdx.x;
+    x = warp_max(x);
+    if (tid % 32 == 0) partial[tid / 32] = x;
+    __syncthreads();
+    return warp_max(tid < kReduction / 32 ? partial[tid] : -INFINITY);
+}
+
+// LoopCD guidance weight per row (docs/models/inkling2-loopcd.md): the paper's
+// Eq. (4), w = w_max (1 - (p1 - p2)) over p = softmax(z3) of that row, or the
+// fixed constant. One block per row, scanning the unpadded vocabulary twice so
+// the top-2 gap and the normaliser come from the same values; the top two
+// logits are found across the block's per-thread candidates, so the weight does
+// not depend on the thread count. mode 0 is fixed, 1 adaptive.
+__global__ void loopcd_weight_rows(const float* logits, float* weight, int vocab, int mode, float strength) {
+    const float* z = logits + static_cast<std::size_t>(blockIdx.x) * vocab;
+    if (mode == 0) {
+        if (threadIdx.x == 0) weight[blockIdx.x] = strength;
+        return;
+    }
+    float local_max = -INFINITY;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) local_max = fmaxf(local_max, z[i]);
+    const float mx = block_max(local_max);
+    __shared__ float first[kReduction];
+    __shared__ float second[kReduction];
+    float top1 = -INFINITY;
+    float top2 = -INFINITY;
+    float total = 0.0F;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        const float value = z[i];
+        if (value > top1) {
+            top2 = top1;
+            top1 = value;
+        } else if (value > top2) {
+            top2 = value;
+        }
+        total += expf(value - mx);
+    }
+    first[threadIdx.x] = top1;
+    second[threadIdx.x] = top2;
+    const float sum = block_sum(total);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float best1 = -INFINITY;
+        float best2 = -INFINITY;
+        for (int i = 0; i < static_cast<int>(blockDim.x); ++i) {
+            const float a = first[i];
+            const float b = second[i];
+            if (a > best1) {
+                best2 = best1 > b ? best1 : b;
+                best1 = a;
+            } else if (a > best2) {
+                best2 = a;
+            }
+            if (b > best2) best2 = b;
+        }
+        const float p1 = 1.0F / sum;
+        const float p2 = expf(best2 - mx) / sum;
+        const float w = strength * (1.0F - (p1 - p2));
+        weight[blockIdx.x] = w < 0.0F ? 0.0F : (w > strength ? strength : w);
+    }
+}
+
+// z' = z3 + w (z3 - z1) per vocabulary entry, w taken per row. With w == 0 the
+// fma returns the final logits bit for bit, which is the flag's identity gate.
+__global__ void loopcd_combine_rows(float* logits, const float* reference, const float* weight, int vocab,
+                                    int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float w = weight[i / vocab];
+    logits[i] = fmaf(w, logits[i] - reference[i], logits[i]);
 }

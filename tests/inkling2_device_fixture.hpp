@@ -1,0 +1,362 @@
+#pragma once
+
+// A model-free Inkling 2 device fixture: the real Mini topology (48 visits over
+// 24 physical blocks, 2304 hidden, 128 experts of 1152, 24/8 heads of 128, a
+// vocabulary of 8) whose 24 physical blocks share ONE copy of every matrix. That
+// is what keeps a full forward at ~1 GB of device memory instead of the model's
+// 15 GB: a forward does not care that two blocks hold the same bits, and both
+// sides of an equivalence comparison run on the same weights.
+//
+// tests/test_inkling2_batch.cpp (a batched decode step against one sequence at a
+// time) and tests/test_inkling2_loopcd.cpp (LoopCD's capture, head pass and
+// combine) both drive it through RuntimeDevice directly, so neither needs the
+// checkpoint. Everything here is host-side setup; nothing reads a GGUF.
+
+#include "../src/models/inkling2/inkling2_runtime_device.hpp"
+
+#include "strata/kernels/ggml_q5_k.hpp"
+#include "strata/kernels/ggml_q8_0.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace strata::inkling2::testing {
+
+
+using namespace strata::inkling2;
+
+constexpr int kEmb = kMoeHidden;                  // 2304
+constexpr int kIntermediate = kMoeIntermediate;   // 1152
+constexpr int kExperts = kMoeExperts;             // 128
+constexpr int kHeads = kAttentionHeads;           // 24
+constexpr int kKvHeads = kAttentionKvHeads;       // 8
+constexpr int kHeadSize = kAttentionHeadSize;     // 128
+constexpr int kRel = kAttentionRelative;          // 16
+constexpr int kTaps = kMoeConvTaps;               // 4
+constexpr int kPhysical = 24;
+constexpr int kRank = 64;
+constexpr std::uint32_t kVocab = 8;
+constexpr int kSequences = 4;
+constexpr std::uint32_t kContext = 64;
+constexpr std::uint32_t kChunk = 8;
+
+// f16 and bf16 bit patterns of the fixed magnitudes below.
+constexpr std::uint16_t kF16TwoToMinus8 = 0x1C00U;   // 0.00390625
+constexpr std::uint16_t kF16TwoToMinus11 = 0x1000U;  // 0.00048828125
+constexpr std::uint16_t kBf16TwoToMinus8 = 0x3B80U;  // 0.00390625
+
+inline int physical_block(int pass) {
+    constexpr int start = 6, core = 12, loops = 3;
+    if (pass < start) return pass;
+    const int in_core = pass - start;
+    if (in_core < core * loops) return start + in_core % core;
+    return pass - core * (loops - 1);
+}
+
+// All 24 physical blocks share one copy of every matrix. That is what keeps this
+// test at ~1 GB of device memory instead of the model's 15 GB: a forward does not
+// care that two blocks hold the same bits, and both sides of an equivalence
+// comparison use the same weights.
+class SyntheticModel {
+public:
+    void build_sources() {
+        std::uint32_t seed = 0x5eed1234U;
+        q8_q_ = q8_matrix(kHeads * kHeadSize, kEmb, seed, 100);
+        q8_k_ = q8_matrix(kKvHeads * kHeadSize, kEmb, seed, 100);
+        q8_v_ = q8_matrix(kKvHeads * kHeadSize, kEmb, seed, 100);
+        q8_rel_ = q8_matrix(kRel * kHeads, kEmb, seed, 20);
+        q8_gate_ = q8_matrix(kHeads * kHeadSize, kEmb, seed, 100);
+        q8_out_ = q8_matrix(kEmb, kHeads * kHeadSize, seed, 100);
+        q8_emb_ = q8_matrix(kVocab, kEmb, seed, 100);
+        q8_head_ = q8_matrix(kVocab, kEmb, seed, 100);
+        router_ = f32(kExperts * kEmb, 0.02F, seed);
+        selection_ = f32(kExperts, 0.002F, seed);
+        norm_a_ = positive(kEmb, seed);
+        norm_b_ = positive(kEmb, seed);
+        norm_c_ = positive(kEmb, seed);
+        ffn_norm_ = positive(kEmb, seed);
+        emb_norm_ = positive(kEmb, seed);
+        out_norm_ = positive(kEmb, seed);
+        out_query_ = positive(kEmb, seed);
+        ffn_query_ = positive(kEmb, seed);
+        loop_query_ = f32(kEmb * kPhysical, 0.05F, seed);
+        loop_kv_query_ = f32(kEmb * kPhysical, 0.05F, seed);
+        attn_query1_ = positive(kEmb, seed);
+        attn_query3_ = f32(kEmb * 3, 0.05F, seed);
+        ffn_conv_ = f32(kEmb * kTaps, 0.5F, seed);
+        post_conv_ = f32(kEmb * kTaps, 0.5F, seed);
+        k_conv_ = f32(kKvHeads * kHeadSize * kTaps, 0.5F, seed);
+        v_conv_ = k_conv_;
+        q_clip_ = f32(kHeadSize * kHeads, 0.0F, seed);
+        for (auto& value : q_clip_) value = 22.627416998F;
+        rel_clip_ = f32(kRel * kHeads, 0.0F, seed);
+        for (auto& value : rel_clip_) value = 8.0F;
+        rel_bias_ = f32(kRel * kAttentionExtent, 0.002F, seed);
+        sink_ = bf16(kHeads * kEmb, seed);
+        k_dynamic_ = bf16(kTaps * kKvHeads * kEmb, seed);
+        v_dynamic_ = k_dynamic_;
+        ctl_down_ = f32(2 * kEmb * kRank, 0.02F, seed);
+        ctl_gain_ = positive(kRank * kEmb, seed);
+        ctl_forget_ = positive(kRank * kEmb, seed);
+        expert_gate_up_ = q5_k_matrix(2 * kIntermediate, kEmb, kExperts, seed);
+        expert_down_ = q8_matrix(kEmb, kIntermediate, seed, 100, kExperts);
+    }
+
+    [[nodiscard]] std::uint64_t upload_bytes() const noexcept {
+        return q8_q_.size() + q8_k_.size() + q8_v_.size() + q8_rel_.size() + q8_gate_.size() +
+               q8_out_.size() + q8_emb_.size() + q8_head_.size() +
+               router_.size() * 4 + selection_.size() * 4 +
+               (norm_a_.size() + norm_b_.size() + norm_c_.size() + ffn_norm_.size() +
+                emb_norm_.size() + out_norm_.size() + out_query_.size() + ffn_query_.size() +
+                loop_query_.size() + loop_kv_query_.size() + attn_query1_.size() +
+                attn_query3_.size() + ffn_conv_.size() + post_conv_.size() + k_conv_.size() +
+                v_conv_.size() + q_clip_.size() + rel_clip_.size() + rel_bias_.size() +
+                ctl_down_.size() + ctl_gain_.size() + ctl_forget_.size()) * 4 +
+               (sink_.size() + k_dynamic_.size() + v_dynamic_.size()) * 2 +
+               expert_gate_up_.size() + expert_down_.size();
+    }
+
+    // `mapped_experts` uploads the expert matrices into mapped pinned memory, so
+    // the CPU expert workers can read them through host pointers: that is what
+    // the hybrid decode path needs.
+    void upload(RuntimeDevice& device, RuntimeWeights& w, std::string& error,
+                bool mapped_experts = false) {
+        auto q = [&](const std::vector<std::byte>& bytes) { return up(device, bytes, error); };
+        auto f = [&](const std::vector<float>& values) {
+            return static_cast<const float*>(up(device, values, error));
+        };
+        auto b = [&](const std::vector<std::uint16_t>& values) {
+            return static_cast<const std::uint16_t*>(up(device, values, error));
+        };
+        // One upload per source; every physical block points at the same copy.
+        const void* q_q = q(q8_q_);
+        const void* q_k = q(q8_k_);
+        const void* q_v = q(q8_v_);
+        const void* q_rel = q(q8_rel_);
+        const void* q_gate = q(q8_gate_);
+        const void* q_out = q(q8_out_);
+        w.embedding = q(q8_emb_);
+        w.output = q(q8_head_);
+        w.embedding_norm = f(emb_norm_);
+        w.output_norm = f(out_norm_);
+        w.output_query = f(out_query_);
+        w.loop_query = f(loop_query_);
+        w.loop_kv_query = f(loop_kv_query_);
+        const float* norm_a = f(norm_a_);
+        const float* norm_b = f(norm_b_);
+        const float* norm_c = f(norm_c_);
+        const float* ffn_norm = f(ffn_norm_);
+        const float* ffn_query = f(ffn_query_);
+        const float* ffn_conv = f(ffn_conv_);
+        const float* post_conv = f(post_conv_);
+        const float* k_conv = f(k_conv_);
+        const float* v_conv = f(v_conv_);
+        const float* q_clip = f(q_clip_);
+        const float* rel_clip = f(rel_clip_);
+        const float* rel_bias = f(rel_bias_);
+        const float* attn_query1 = f(attn_query1_);
+        const float* attn_query3 = f(attn_query3_);
+        const float* gate = f(router_);
+        const float* bias = f(selection_);
+        const float* ctl_down = f(ctl_down_);
+        const float* ctl_gain = f(ctl_gain_);
+        const float* ctl_forget = f(ctl_forget_);
+        const std::uint16_t* sink = b(sink_);
+        const std::uint16_t* k_dynamic = b(k_dynamic_);
+        const std::uint16_t* v_dynamic = b(v_dynamic_);
+        const auto* expert_gate_up = static_cast<const std::byte*>(up(device, expert_gate_up_, error, mapped_experts));
+        const auto* expert_down = static_cast<const std::byte*>(up(device, expert_down_, error, mapped_experts));
+        if (!error.empty()) return;
+        w.core_begin = 6;
+        w.core_end = 18;
+        w.core_loops = 3;
+        w.residual_block_size = 6;
+        w.vocab = static_cast<int>(kVocab);
+        w.eps = 1.0e-6F;
+        w.softcap = 30.0F;
+        w.beta = 4.0F;
+        w.linear_beta = 4.0F;
+        for (int visit = 0; visit < kAttentionVisits; ++visit) w.physical[visit] = physical_block(visit);
+        for (int p = 0; p < kPhysical; ++p) {
+            auto& layer = w.layer[p];
+            // Same rule as the loader: the first logical pass of the block
+            // decides whether its weights are a sliding-window set.
+            const int pass = p < 18 ? p : p + 24;
+            layer.sliding = (pass + 1) % 6 != 0;
+            auto& a = layer.attention;
+            a.q_norm = norm_a;
+            a.k_norm = layer.sliding ? norm_a : norm_b;
+            a.v_norm = layer.sliding ? norm_a : norm_c;
+            a.q = q_q;
+            a.k = q_k;
+            a.v = q_v;
+            a.rel = q_rel;
+            a.gate = q_gate;
+            a.output = q_out;
+            a.sink = sink;
+            // validate_weights() requires the dynamic taps to be null on a
+            // sliding-window visit and present on a full one.
+            a.k_dynamic = layer.sliding ? nullptr : k_dynamic;
+            a.v_dynamic = layer.sliding ? nullptr : v_dynamic;
+            a.k_conv = k_conv;
+            a.v_conv = v_conv;
+            a.post_conv = post_conv;
+            a.q_clip = q_clip;
+            a.rel_clip = rel_clip;
+            a.rel_bias = rel_bias;
+            // Block 0 has no attention residual query, exactly like the loader.
+            layer.attn_query = p == 0 ? nullptr : (layer.sliding ? attn_query1 : attn_query3);
+            layer.router = {gate, bias, 1.0F};
+            layer.ffn_query = ffn_query;
+            layer.ffn_norm = ffn_norm;
+            layer.ffn_conv = ffn_conv;
+            layer.experts.format = MoeExpertFormat::Q5K_Q8_0;
+            layer.experts.gate_up = expert_gate_up;
+            layer.experts.down = expert_down;
+            layer.gate_up_bytes = static_cast<std::size_t>(2 * kIntermediate * (kEmb / 256)) *
+                                  strata::kGgmlQ5_KBlockBytes;
+            layer.down_bytes = static_cast<std::size_t>(kEmb) * (kIntermediate / 32) *
+                               strata::kGgmlQ8_0BlockBytes;
+            if (p >= w.core_begin && p < w.core_end) {
+                const ControllerWeights c{ctl_down, ctl_gain, ctl_forget};
+                for (auto& control : layer.control) control = c;
+            }
+        }
+    }
+
+private:
+    template <class T>
+    static const void* up(RuntimeDevice& device, const std::vector<T>& source, std::string& error,
+                          bool mapped = false) {
+        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), mapped, error, false);
+        return pointer;
+    }
+
+    static std::vector<std::byte> q8_matrix(int rows, int columns, std::uint32_t& seed, int spread,
+                                            int records = 1) {
+        const std::size_t blocks = static_cast<std::size_t>(columns) / 32;
+        std::vector<std::byte> out(static_cast<std::size_t>(rows) * blocks * 34U * static_cast<std::size_t>(records));
+        for (std::size_t b = 0; b < out.size(); b += 34) {
+            // Little-endian binary16 of 2^-8.
+            out[b] = static_cast<std::byte>(kF16TwoToMinus8 & 0xffU);
+            out[b + 1] = static_cast<std::byte>(kF16TwoToMinus8 >> 8U);
+            for (int i = 0; i < 32; ++i) {
+                const auto value = static_cast<int>(seed_step(seed) % static_cast<unsigned>(2 * spread + 1)) - spread;
+                out[b + 2 + static_cast<std::size_t>(i)] =
+                    static_cast<std::byte>(static_cast<std::int8_t>(value));
+            }
+        }
+        return out;
+    }
+
+    static std::vector<std::byte> q5_k_matrix(int rows, int columns, int records, std::uint32_t& seed) {
+        const std::size_t blocks = static_cast<std::size_t>(columns) / 256;
+        std::vector<std::byte> out(static_cast<std::size_t>(records) * static_cast<std::size_t>(rows) * blocks * 176U);
+        for (std::size_t b = 0; b < out.size(); b += 176) {
+            out[b] = static_cast<std::byte>(kF16TwoToMinus11 & 0xffU);
+            out[b + 1] = static_cast<std::byte>(kF16TwoToMinus11 >> 8U);
+            out[b + 2] = std::byte{0};  // dmin = 0, so the quantized mins are inert
+            out[b + 3] = std::byte{0};
+            // Six-bit scales: groups 0..3 read low six bits of bytes 0..3 and
+            // groups 4..7 borrow the high two bits; 1 everywhere means scale 1,
+            // min 0 (dmin is zero anyway).
+            for (std::size_t i = 0; i < 8; ++i) out[b + 4 + i] = std::byte{1};
+            for (std::size_t i = 8; i < 12; ++i) out[b + 4 + i] = std::byte{0};
+            for (std::size_t i = 0; i < 32; ++i) {
+                out[b + 16 + i] = static_cast<std::byte>(seed_step(seed) & 0xffU);        // qh
+            }
+            for (std::size_t i = 0; i < 128; ++i) {
+                out[b + 48 + i] = static_cast<std::byte>(seed_step(seed) & 0xffU);        // qs
+            }
+        }
+        return out;
+    }
+
+    static std::vector<float> f32(std::size_t count, float scale, std::uint32_t& seed) {
+        std::vector<float> out(count);
+        for (auto& value : out) {
+            const auto unit = static_cast<float>(seed_step(seed) % 2001U) / 1000.0F - 1.0F;  // [-1, 1]
+            value = unit * scale;
+        }
+        return out;
+    }
+
+    static std::vector<float> positive(std::size_t count, std::uint32_t& seed) {
+        std::vector<float> out(count);
+        for (auto& value : out) value = 0.5F + static_cast<float>(seed_step(seed) % 1000U) / 1000.0F;
+        return out;
+    }
+
+    static std::vector<std::uint16_t> bf16(std::size_t count, std::uint32_t&) {
+        return std::vector<std::uint16_t>(count, kBf16TwoToMinus8);
+    }
+
+    static std::uint32_t seed_step(std::uint32_t& state) {
+        state = state * 1664525U + 1013904223U;
+        return state >> 8U;
+    }
+
+    std::vector<std::byte> q8_q_, q8_k_, q8_v_, q8_rel_, q8_gate_, q8_out_, q8_emb_, q8_head_;
+    std::vector<float> router_, selection_, norm_a_, norm_b_, norm_c_, ffn_norm_, emb_norm_,
+        out_norm_, out_query_, ffn_query_, loop_query_, loop_kv_query_, attn_query1_,
+        attn_query3_, ffn_conv_, post_conv_, k_conv_, v_conv_, q_clip_, rel_clip_, rel_bias_,
+        ctl_down_, ctl_gain_, ctl_forget_;
+    std::vector<std::uint16_t> sink_, k_dynamic_, v_dynamic_;
+    std::vector<std::byte> expert_gate_up_, expert_down_;
+};
+
+inline RuntimeOptions device_options(std::uint32_t sequences) {
+    RuntimeOptions options{};
+    options.device = 0;
+    options.context = kContext;
+    options.chunk = kChunk;
+    options.sequences = sequences;
+    options.expert_cache_gib = 0.0;
+    options.cpu_threads = 0;
+    options.snapshot_gib = 0.0;
+    options.preload_experts = false;
+    options.profile = false;
+    return options;
+}
+
+inline void reset_slot(RuntimeDevice& device, int slot) {
+    std::string error;
+    if (!device.reset(slot, error)) throw std::runtime_error(error);
+}
+
+inline bool bits_equal(std::span<const float> a, std::span<const float> b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+inline std::uint32_t argmax(std::span<const float> values) {
+    return static_cast<std::uint32_t>(std::max_element(values.begin(), values.end()) - values.begin());
+}
+
+// Consumes tokens at the sequence's own position, one chunk at a time, and
+// returns the logits of the last chunk.
+inline std::vector<float> append_chunked(RuntimeDevice& device, const RuntimeWeights& w, int sequence,
+                                  std::span<const std::uint32_t> tokens, std::string& error) {
+    std::vector<float> final_logits;
+    while (!tokens.empty()) {
+        const auto n = std::min<std::size_t>(tokens.size(), kChunk);
+        const bool last = n == tokens.size();
+        std::vector<float> logits(last ? kVocab : 0U, 0.0F);
+        const auto out = last ? std::span<float>(logits) : std::span<float>{};
+        if (!device.forward_sequence(w, sequence, device.position(sequence), tokens.first(n), out, {}, error)) {
+            throw std::runtime_error(error);
+        }
+        if (last) final_logits = std::move(logits);
+        tokens = tokens.subspan(n);
+    }
+    return final_logits;
+}
+
+
+}  // namespace strata::inkling2::testing

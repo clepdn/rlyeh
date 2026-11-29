@@ -241,6 +241,18 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
         value = static_cast<std::uint32_t>(v);
         return true;
     };
+    // A string, not a number: the guidance is `0`, `adaptive` or `fixed:<w>`.
+    auto loopcd = [&] {
+        const char* text = std::getenv("STRATA_INKLING2_LOOPCD");
+        if (text == nullptr) return true;
+        auto spec = parse_loopcd_spec(text);
+        if (!spec.ok()) {
+            error = "STRATA_INKLING2_LOOPCD: " + spec.errors.front();
+            return false;
+        }
+        o.loopcd = spec.value;
+        return true;
+    };
     return number("STRATA_INKLING2_VRAM_HEADROOM_GIB", o.vram_headroom_gib, 0.0, 64.0) &&
            number("STRATA_INKLING2_EXPERT_CACHE_GIB", o.expert_cache_gib, -1.0, 1024.0) &&
            count("STRATA_INKLING2_PROMOTE_DECODE", o.decode_promotions, 4096) &&
@@ -251,7 +263,7 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
-           flag("STRATA_INKLING2_KV4", o.kv4);
+           flag("STRATA_INKLING2_KV4", o.kv4) && loopcd();
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
@@ -319,6 +331,10 @@ struct Inkling2Runtime::State {
     // scattered into `logits`.
     std::vector<float> logits;
     std::vector<float> batch_logits;
+    // LoopCD: the reference logits and guidance weight of each slot's last
+    // forward, so first_loop_logits(slot) answers without a second device call.
+    std::vector<float> loopcd_logits;
+    std::vector<float> loopcd_weights;
     std::vector<std::uint32_t> slot_position;
     std::vector<char> slot_logits_valid;
     bool failed{};
@@ -414,6 +430,10 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     state->options.sequences = std::max<std::uint32_t>(1U, state->options.sequences);
     const auto slots_count = static_cast<std::size_t>(state->options.sequences);
     state->logits.assign(slots_count * c.vocab_size_unpadded, 0.0F);
+    if (state->options.loopcd.enabled()) {
+        state->loopcd_logits.assign(slots_count * c.vocab_size_unpadded, 0.0F);
+        state->loopcd_weights.assign(slots_count, 0.0F);
+    }
     state->batch_logits.assign(static_cast<std::size_t>(kAttentionDecodeRows) * c.vocab_size_unpadded, 0.0F);
     state->slot_position.assign(slots_count, 0U);
     state->slot_logits_valid.assign(slots_count, 0);
@@ -519,6 +539,14 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         position += static_cast<std::uint32_t>(n);
         s.slot_logits_valid[static_cast<std::size_t>(slot)] = !logits.empty();
+        if (!logits.empty() && s.options.loopcd.enabled()) {
+            const auto reference = s.device.first_loop_logits(1);
+            if (reference.size() == vocab) {
+                std::copy(reference.begin(), reference.end(),
+                          s.loopcd_logits.begin() + static_cast<std::ptrdiff_t>(slot) * static_cast<std::ptrdiff_t>(vocab));
+                s.loopcd_weights[static_cast<std::size_t>(slot)] = s.device.loopcd_weights(1).front();
+            }
+        }
         tokens = tokens.subspan(n);
     }
     s.failed = false;
@@ -577,6 +605,14 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
     for (std::size_t i = 0; i < slot_rows.size(); ++i) {
         const auto slot = static_cast<std::size_t>(slot_rows[i]);
         std::copy_n(rows.data() + i * vocab, vocab, s.logits.data() + slot * vocab);
+        if (s.options.loopcd.enabled()) {
+            const auto reference = s.device.first_loop_logits(static_cast<int>(slot_rows.size()));
+            if (reference.size() == slot_rows.size() * vocab) {
+                std::copy_n(reference.begin() + static_cast<std::ptrdiff_t>(i) * static_cast<std::ptrdiff_t>(vocab),
+                            vocab, s.loopcd_logits.begin() + static_cast<std::ptrdiff_t>(slot) * static_cast<std::ptrdiff_t>(vocab));
+                s.loopcd_weights[slot] = s.device.loopcd_weights(static_cast<int>(slot_rows.size()))[i];
+            }
+        }
         s.slot_position[slot] += 1U;
         s.slot_logits_valid[slot] = 1;
     }
@@ -644,6 +680,27 @@ std::span<const float> Inkling2Runtime::logits(int slot) const noexcept {
     if (state_->slot_position[index] == 0 || state_->slot_logits_valid[index] == 0) return {};
     const auto vocab = static_cast<std::size_t>(state_->weights.vocab);
     return std::span<const float>(state_->logits.data() + index * vocab, vocab);
+}
+
+std::span<const float> Inkling2Runtime::first_loop_logits(int slot) const noexcept {
+    if (!state_ || state_->failed || slot < 0 || slot >= slots()) return {};
+    const auto index = static_cast<std::size_t>(slot);
+    if (!state_->options.loopcd.enabled() || state_->loopcd_logits.empty() ||
+        state_->slot_position[index] == 0 || state_->slot_logits_valid[index] == 0) return {};
+    const auto vocab = static_cast<std::size_t>(state_->weights.vocab);
+    return std::span<const float>(state_->loopcd_logits.data() + index * vocab, vocab);
+}
+
+double Inkling2Runtime::loopcd_weight(int slot) const noexcept {
+    if (!state_ || slot < 0 || slot >= slots()) return 0.0;
+    const auto index = static_cast<std::size_t>(slot);
+    if (!state_->options.loopcd.enabled() || state_->loopcd_weights.empty()) return 0.0;
+    return state_->loopcd_weights[index];
+}
+
+const LoopcdSpec& Inkling2Runtime::loopcd() const noexcept {
+    static const LoopcdSpec off{};
+    return state_ ? state_->options.loopcd : off;
 }
 
 std::uint32_t Inkling2Runtime::position() const noexcept { return position(0); }

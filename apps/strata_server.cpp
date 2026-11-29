@@ -72,6 +72,9 @@ struct Options {
     // Independent sequence slots: continuous-batching models advance one request
     // per slot in a shared step. 1 keeps the single-sequence path.
     std::uint32_t batch_slots{1U};
+    // LoopCD spec for a looped-core model (Inkling 2); empty is the default,
+    // which is off. One setting per served runtime.
+    std::string loopcd;
     std::string static_expert_plan;
     std::uint64_t static_expert_bytes{};
     std::string plan_cache;
@@ -107,7 +110,7 @@ void usage() {
         << "                     [--device-resident-runtime]\n"
         << "                     [--decode-topology centralized|rank-local-tp2]\n"
         << "                     [--prefill-page-tokens N] [--device-prefill]\n"
-        << "                     [--batch-slots N]\n"
+        << "                     [--batch-slots N] [--loopcd SPEC]\n"
         << "                     [--static-expert-plan PATH]\n"
         << "                     [--static-expert-bytes BYTES]\n"
         << "                     [--dry-run] [--replan]\n"
@@ -229,6 +232,9 @@ bool parse_options(int argc, char** argv, Options& options) {
         else if (argument == "--batch-slots") {
             if (!strata::cli::parse_positive_u32(next(), options.batch_slots) ||
                 options.batch_slots > 8U) return false;
+        }
+        else if (argument == "--loopcd") {
+            options.loopcd = next();
         }
         else if (argument == "--prefill-page-tokens") {
             if (!strata::cli::parse_positive_u32(
@@ -1791,6 +1797,7 @@ int main(int argc, char** argv) {
     config.deepseek_device_resident_runtime = options.device_resident_runtime;
     config.prefill_page_tokens = options.prefill_page_tokens;
     config.batch_slots = options.batch_slots;
+    config.loopcd = options.loopcd;
     config.deepseek_rank_local_decode = options.rank_local_decode;
     config.deepseek_static_expert_plan = options.static_expert_plan;
     config.deepseek_static_expert_bytes = options.static_expert_bytes;

@@ -46,6 +46,11 @@ public:
         // One sequence slot per concurrent request the server allows. A single
         // slot keeps the one-sequence path every earlier build ran.
         options.sequences = std::max(1U, cfg.batch_slots);
+        // LoopCD: off unless the session asked for a spec. The runtime's own
+        // STRATA_INKLING2_LOOPCD override is applied inside initialize().
+        auto loopcd = inkling2::parse_loopcd_spec(cfg.loopcd);
+        if (!loopcd.ok()) return {std::move(loopcd.errors)};
+        options.loopcd = loopcd.value;
         auto tokenizer = load_tokenizer(path);
         if (!tokenizer.ok()) return {std::move(tokenizer.errors)};
         if (cfg.verbose || cfg.load_progress) {
@@ -57,7 +62,8 @@ public:
         if (cfg.verbose || cfg.load_progress) {
             const auto mem = runtime_.profile();
             std::cerr << "[inkling2] context " << options.context << ", prefill page " << mem.prefill_chunk_tokens
-                      << " tokens; device allocations " << format_bytes(mem.vram_bytes)
+                      << " tokens, LoopCD " << inkling2::loopcd_spec_name(runtime_.loopcd())
+                      << "; device allocations " << format_bytes(mem.vram_bytes)
                       << " (spine " << format_bytes(mem.spine_bytes)
                       << ", attention+KV " << format_bytes(mem.attention_bytes) << " (full-attention KV "
                       << format_bytes(mem.full_kv_bytes) << ")"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/models/inkling2/inkling2_loopcd.hpp"
 #include "strata/platform/result.hpp"
 
 #include <cstdint>
@@ -60,6 +61,13 @@ struct RuntimeOptions {
     // exact FP16, in every sequence and in prompt-boundary snapshots too.
     // Default off: exact FP16 KV.
     bool kv4{false};
+    // LoopCD (docs/models/inkling2-loopcd.md): score the next token with
+    // z3 + w (z3 - z1), where z1 are the logits of the state the first pass
+    // through the looped core leaves behind. `mode` Off is exactly the path
+    // every earlier build ran; Adaptive weights each token by the top-2 margin
+    // of softmax(z3) up to `strength`; Fixed uses `strength` unchanged. Costs
+    // one extra vocabulary head read per forward that produces logits.
+    LoopcdSpec loopcd{};
 };
 
 struct RuntimeProfile {
@@ -133,6 +141,12 @@ public:
                                                     std::uint32_t position);
 
     [[nodiscard]] std::span<const float> logits() const noexcept;
+    // LoopCD: the reference logits z1 the last forward of `slot` compared
+    // against, over the unpadded vocabulary, and the guidance weight the device
+    // applied. Empty when the runtime's LoopCD mode is Off. `logits()` already
+    // holds the guided z', so a sampler needs no change.
+    [[nodiscard]] std::span<const float> first_loop_logits(int slot = 0) const noexcept;
+    [[nodiscard]] const LoopcdSpec& loopcd() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
 
     // --- Slots: several independent sequences on one device -----------------
@@ -155,6 +169,7 @@ public:
     [[nodiscard]] ValidationResult decode_batch(std::span<const int> slots,
                                                 std::span<const std::uint32_t> tokens);
     [[nodiscard]] std::span<const float> logits(int slot) const noexcept;
+    [[nodiscard]] double loopcd_weight(int slot = 0) const noexcept;
     [[nodiscard]] std::uint32_t position(int slot) const noexcept;
     [[nodiscard]] std::uint64_t sequence_state_bytes(int slot) const noexcept;
     [[nodiscard]] ValidationResult save_sequence(int slot, std::span<std::byte> out) const;
