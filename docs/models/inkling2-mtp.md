@@ -1,0 +1,269 @@
+# Inkling 2 Mini: speculative decoding with the bundled DSpark drafter
+
+`mtp.safetensors` is the checkpoint's own **DSpark block drafter** (a semi
+autoregressive block proposer), not a DeepSeek-style chained MTP head and not
+plain DFlash. Read as a reference: SGLang `--speculative-algorithm DSPARK`
+(`speculative/dspark_components/`, `models/dspark.py`, `models/inkling2_mtp.py`),
+vLLM `vllm/models/inkling2/nvidia/dspark.py`, and Unsloth's
+`Inkling-2-Mini-GGUF/dspark/README.md`. This document is the design the rlyeh
+implementation follows; numbers marked *measured* are on the RTX 2080 SUPER.
+
+```sh
+export STRATA_INKLING2_GGUF="$HOME/models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf"
+export STRATA_INKLING2_MTP="$HOME/models/inkling2/mtp.safetensors"
+STRATA_INKLING2_SPEC=1 ./build-sm75/strata-chat --model "$GGUF" ...
+```
+
+Speculation is greedy-only: it engages when the request's sampler is greedy
+(temperature 0 / top-k 1) and the runtime holds one sequence. Anything else
+decodes exactly as before.
+
+## What the drafter is
+
+| Piece | Value |
+| --- | --- |
+| Layers | 3 dense pre-norm decoder layers, hidden 2304, MLP 9216 (SiLU gate) |
+| Attention | 24 q heads / 8 kv heads, head_dim 128 (GQA group 3), rope_theta 1e6, neox RoPE on the full head |
+| Local layers | 0 and 2, sliding window 1024 **context** positions before the block |
+| Full layer | 1, all context positions |
+| Block | 8 slots: slot 0 is the last accepted token, slots 1..7 are mask embeddings |
+| Markov head | `rnn_hidden`, rank 256, a gated single-step RNN over the previously proposed token |
+| Taps | the target's residual streams entering visits 5, 23 and 41, plus the final normalized hidden (visit "48") |
+| Shared | the target's token embedding (after its embedding RMSNorm) and output head |
+| Weights | 54 BF16 tensors, 606 MiB |
+
+The drafter is conditioned on the target's own hidden states ("taps") rather
+than on the target's KV: every context position gets its own draft K/V row
+computed from the tapped features, so the draft never reads the target's
+attention cache.
+
+## Exact drafter math
+
+Notation: `H = 2304`, rank `R = 256`, `V = 200058` (unpadded vocabulary),
+`vocab_padded = 201024` (`markov_w1`'s row count), `eps = 1e-6`, `softcap = 30`
+(the target's `final_logit_softcapping`), taps `T = 4`.
+
+### Taps
+
+`t_0, t_1, t_2` are the target's residual stream *entering* execution visits 5,
+23 and 41 (in this runtime: the stream after visit 4, 22 and 40's FFN residual
+add), `t_3` is the final normalized hidden after visit 47. All four are BF16 in
+the reference (`state.partial.to(lm_head.weight.dtype)`).
+
+### Feature mixing
+
+```
+alpha[l] = softmax(fuse_weight[l])            # fuse_weight [4, 4], l = 0..3
+mix(x)   = rmsnorm(sum_i alpha[i] * x[i])     # fp32 mix, then RMSNorm(weight, eps)
+```
+`x` is the 4-tap vector at one position. Layer `l`'s context features use
+`alpha[l]` and `layer.dflare_norm.weight`; the Markov head's `f_rnn` uses
+`alpha[3]` (`fuse_weight[-1]`) and `markov_head.dflare_norm.weight`.
+
+### Context K/V (one row per consumed position)
+
+For each draft layer `l`:
+```
+c_l(p)   = mix(taps at position p)                       # alpha[l], layer l dflare_norm
+k_ctx(p) = k_norm_ctx(k_proj_ctx(c_l(p)))  -> RoPE(p)    # [8 kv heads, 128]
+v_ctx(p) = v_proj_ctx(c_l(p))                            # [8 kv heads, 128]
+```
+`k_norm_ctx` is a per-head RMSNorm over 128 coordinates, then neox RoPE at the
+absolute position (fp32 cos/sin, rounded to BF16). These rows *are* the draft's
+KV cache for committed positions: position-addressed, so a rewritten suffix
+overwrites and nothing rewinds.
+
+### The block (one forward, 8 rows)
+
+Anchor `b` = the next unconsumed token at position `p` (the target's greedy
+choice from the previous step, or the argmax of the prompt's last logits).
+
+```
+x[p]     = embed_norm(embed_tokens(b))        # the target's embedding stage output
+x[p+i]   = mask_embed                          # i = 1..7, one shared vector
+positions: p .. p+7
+```
+Then three pre-norm layers: `h = rmsnorm_in(r); a = attn(h); r += a;
+h = rmsnorm_post(r); r += mlp(h)`, and finally `out = rmsnorm_final(r)`.
+
+Per layer the attention query/key/value come from `qkv_proj` on the layer input,
+`q_norm`/`k_norm` are per-head RMSNorms, then neox RoPE at the row's absolute
+position; the block's own K/V rows are written to a transient 8-row window. The
+key set every row sees is **the same for all 8 rows** (no causal mask inside the
+block):
+
+- full layer: all context positions `0..p-1` and the block's 8 rows;
+- local layer: context positions `max(0, p-1024)..p-1` and the block's 8 rows.
+
+Score scale is `1/sqrt(128)`; there is no gate, sink or relative bias in the
+draft. Block rows and context rows use different projections (`qkv_proj` vs
+`kv_proj_ctx`), which is why the same position can hold either kind of row.
+
+### Base logits and the Markov head
+
+`base_i = W_head · out[p+i]` for `i = 1..7` (row 0's output is unused). The 7
+x 200058 product is one GEMM over the target's Q8_0 output head.
+
+The Markov head walks the 7 slots in token order, each after the previous
+proposed token. With `fold_weight = W_head · hidden_out.weight` and
+`fold_bias = W_head · hidden_out.bias` folded once at load (fp64, then BF16):
+
+```
+s_0 = 0 ;  prev_0 = b
+for i = 1..7:
+    u_i   = [s_{i-1}, markov_w1(prev_{i-1})]              # 2R = 512, BF16
+    c_i   = rnn_bias + [out[p+i], f_rnn] @ rnn_proj[:, 512:]^T   # fp32
+    raw   = c_i + u_i @ rnn_proj[:, :512]^T               # fp32, 3R
+    gate  = bf16(sigmoid(bf16(raw[0:R])))
+    s_i   = bf16(bf16(gate * s_{i-1}) + bf16(bf16(1-gate) * bf16(tanh(bf16(raw[R:2R])))))
+    lat_i = bf16(tanh(raw[2R:3R]))
+    bias  = fold_bias + lat_i @ fold_weight^T             # 200058
+    logits_i = bf16(softcap * tanh(bf16(base_i + bias) / softcap))
+    prev_i = argmax(logits_i[0:V])
+```
+`f_rnn` is the Markov mix of the taps at the **last committed** position
+(`p-1`), not at the anchor. Each BF16 rounding above matches the reference's
+torch ops; a CPU reference (`Inkling2MtpReference`) reproduces them exactly and
+a device test compares against it.
+
+`prev_i` is what the block proposes for position `p+i`. Drafts are greedy
+(argmax); the pieces are exactly the reference's, so a temperature-0 request can
+be verified by the target without any probabilistic bookkeeping.
+
+## Verify and accept
+
+Given the sequence at `p` (positions `0..p-1` consumed) and the pending logits
+`L(p)`:
+
+1. `b = argmax(L(p))`.
+2. Draft `d_0..d_6` from the block at `p` with anchor `b` (drafts for `p+1..p+7`).
+3. One target forward of `[b, d_0..d_6]` at positions `p..p+7` gives target
+   logits `L(p+1)..L(p+8)` (one row per candidate - the multi-token chunk path,
+   which today computes logits only for its last row; see below).
+4. Accept the longest prefix `d_0..d_{k-1}` with `d_i == argmax(L(p+i+1))`, then
+   the bonus `argmax(L(p+k+1))`. Emit `d_0..d_{k-1}` and the bonus, and leave the
+   sequence at `p+k+1` with `L(p+k+1)` as the pending logits.
+
+`k = 0` is possible (the block was useless): one token per verify. The number of
+drafts is adaptive: an exponential moving average of the acceptance rate bounds
+it to about `1.4 x` the recent acceptance, so a bad drafter costs one wasted
+slot instead of seven (SGLang does the same with a survival-probability budget).
+
+## State rollback
+
+The verify consumes up to 8 positions but keeps `k+1`. Nothing is snapshotted:
+every piece of per-sequence state is **position-addressed**, so the rollback is
+one counter write and the rejected rows are simply never read again.
+
+| State | Addressing | Rollback |
+| --- | --- | --- |
+| Attention KV rings (48 visits) | `position % slots` | none: rows past the kept position are never attended and are overwritten by the next forward |
+| KV4 ring (opt-in) | same | same |
+| Short-conv history (k/v/post, per visit) | `position & 3` | none |
+| FFN post-conv history (per visit) | `position & 3` | none |
+| Attention position counters | exact | set to `p+k+1` |
+| Runtime `slot_position` | exact | set to `p+k+1` |
+| Loop controllers, residual bank | forward-local scratch | none |
+
+The short-conv and FFN histories are shift registers today
+(`[channel][3]`, shifted per token), which is why the runtime cannot rewind at
+all. This work makes them 4-slot rings indexed by the absolute position: `q`
+reads the taps of `q-1, q-2, q-3` from slots `(q-i) & 3` (a position `< 0` reads
+zero, which is what a fresh sequence has) and writes `q & 3`. The conv itself is
+the same four-tap FMA in the same order, so single-token forwards keep their
+bits - the existing goldens are the check. `4` slots suffice: a forward of `k`
+rows writes positions `p..p+k-1` and a row's taps are at most 3 positions back,
+so 4 distinct slots cover it for any `k`.
+
+Rollback also has to work with the prompt-boundary snapshot: a restore puts the
+position back and the rings are position-addressed, so the restored state is
+self-consistent. The drafter's own context K/V needs no snapshot at all: row `q`
+is a pure function of the token prefix at `q`, and a restore only ever goes back
+to a position whose prefix the drafter has already seen (that is what the
+snapshot holds), so the rows before the restore point are already correct and
+everything after it is rewritten as the suffix is prefilled.
+
+Batching (`--batch-slots N`) stays unsupported with speculation on: a verify is
+one sequence's multi-token forward, and the batched path is a one-token row per
+sequence. The server refuses `--batch-slots > 1` together with speculation.
+
+## Bit-exactness of the verify
+
+The requirement is that a greedy run with speculation emits the same tokens as
+one without it. That holds structurally only if the verify's arithmetic for a
+row equals a one-token forward's. The runtime is close to that already, and the
+places where it is not are listed here with what they cost:
+
+| Stage | Multi-token (verify) | One-token (decode) | Identical? |
+| --- | --- | --- | --- |
+| Q8_0 projections | `ggml_q8_0_matvec` for up to 8 rows | same matvec | yes (one warp per row, per-lane accumulation) |
+| Expert routes | grouped by expert | hybrid CPU workers or per-route | yes (`tests/test_inkling2_moe_grouped.cpp`, `test_inkling2_batch.cpp`) |
+| Attention score/softmax | `attention_splits` (fp32) or `prefill_mma` (bf16 tensor cores) | decode split kernels | `attention_splits` yes per row **if** the split shape matches; `prefill_mma` no (bf16 staging) |
+| Split shape | `split_shape(position, tokens, full)` | `split_shape(position, 1, full)` | no: the partition depends on `tokens` |
+| Short-conv / FFN conv | taps from `history` + chunk rows | taps from `history` | yes |
+| Output head | matvec with `m` rows | matvec with 1 row | yes |
+| Softcap, norms, mixes | per row | per row | yes |
+
+So there are exactly two gaps: the tensor-core attention tile (bf16 activations,
+different accumulation) and the split partition. Both can be closed by forcing
+`attention_splits` (no MMA), passing `split_shape(position + tokens - 1, 1, full)`
+and never letting a verify straddle a split-shape band boundary (bands are 64
+keys wide for sliding visits below 1024 positions and 8192-wide for full visits),
+which reduces the draft count at those blocks. That mode is planned as an option
+(`STRATA_INKLING2_SPEC_EXACT`), because it costs the KV reuse across the block's
+rows: at 1024-token context attention is 5.3 ms/token *measured*, so eight rows
+one at a time pay ~8x that, while the tiled path pays little more than one row.
+
+The shipped default therefore uses the tiled verify and is **empirically**
+token-identical: the gate in this work compares 256-token greedy runs with and
+without the flag on prose and code at 1k and 10k context, and additionally
+reports the worst `argmax` disagreement between the verify's logits and
+sequential one-token logits, which is the exposure a near-tie would need.
+
+## Device plan
+
+- **Weights.** The 27 attention and MLP projections are quantized to Q8_0 at
+  load (the Unsloth drafter ships Q8_0 for exactly that reason: worst relative
+  RMSE 0.62%, same accept rate), so both the ≤8-row block projections and the
+  wide context projection reuse the existing Q8_0 matvec and tensor-core
+  kernels. Norms, `mask_embed` and `fuse_weight` stay F32; `markov_w1`,
+  `rnn_proj` and `hidden_out` stay BF16 (the reference's own precision).
+  `fold_weight` is BF16 `[256, 200058]` (103 MiB) and the step's bias is a
+  bandwidth-bound gemv over it (103 MiB per step, ~0.3 ms).
+- **Context rows.** One `mix_rmsnorm` + `project_q8` pass per prefill chunk over
+  the tapped rows: 3 layers x 2048 outputs, ~29 GFLOP per 1024-token chunk.
+- **VRAM** (measured arena cost, to be confirmed): Q8_0 projections 228 MiB,
+  `markov_w1` 103 MiB, fold 103 MiB, misc 8 MiB, context K/V 12 KiB/token with
+  the two local layers as 1024-slot rings (12 MiB at 1k, 139 MiB at 32k). It
+  comes out of the expert arena.
+- **Taps.** The runtime device allocates `[4][rows][hidden]` BF16 and copies the
+  four tap nodes into it during the forward (device to device, no sync), with
+  the visit hook the residual trace already has. Cost at a 1024-token chunk:
+  19 MiB of VRAM and one extra copy per tap.
+
+## Cost model
+
+Per block of `1 + k` accepted tokens:
+
+```
+t_block = t_verify(1+N) + t_draft + t_accept
+t_verify(n) ~= fixed(48 visits) + attention(n) + expert reads(n)
+```
+`fixed` is the per-forward launch and residual-stream overhead that a decode
+step pays once; the expert reads are shared across the n rows (each expert
+record is read once per visit for the whole block) and attention is amortized by
+the query tile. The token rate becomes `(k+1) / t_block`; the win needs
+`(k+1)/t_block > 1/t_decode`. Measured on the RTX 2080 SUPER (see below), the
+multi-token forward costs far less than `n` decode steps, which is what makes
+drafts shorter than the block still pay for themselves.
+
+## Validation plan
+
+1. Tensor census: every one of the 54 tensors, its shape and dtype, against the
+   reference names (`tests/test_inkling2_mtp.cpp`, model-free).
+2. CPU FP32 reference of the drafter, checked against the device on random
+   inputs (norms, RoPE, block forward, Markov recurrence, folded head).
+3. Real-checkpoint gate: 256 greedy tokens with `STRATA_INKLING2_SPEC=0` and
+   `1`, prose and code, 1k and 10k context; identical token ids required.
+4. Existing goldens and long-context gates unchanged with the flag off.
+5. Acceptance length and decode tok/s with a time breakdown, 1k/10k/32k.

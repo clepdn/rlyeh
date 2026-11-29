@@ -691,6 +691,11 @@ if(BUILD_TESTING)
             LABELS "inkling2-long" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${long_timeout})
     endforeach()
 
+    # Verify-cost probe for speculative decoding: a human-run measurement tool,
+    # not part of the suite (it needs the checkpoint and a GPU).
+    add_executable(strata-inkling2-spec-bench tests/inkling2_spec_bench.cpp)
+    target_link_libraries(strata-inkling2-spec-bench PRIVATE strata_core)
+
     add_executable(strata-router-test-child tests/router_test_child.cpp)
     add_test(
         NAME strata-router-smoke
