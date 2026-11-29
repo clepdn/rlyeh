@@ -1,9 +1,17 @@
 #include "test.hpp"
 
+#include "inkling2_synthetic.hpp" // full Mini topology, device-loadable GGUF
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
 #include "strata/platform/gguf.hpp"
+#if STRATA_HAS_INKLING2_CUDA
+#include "strata/models/inkling2/inkling2_runtime.hpp"
+#endif
 
 #include <bit>
+#include <cmath>
+#include <chrono>
+#include <cstring>
+#include <iostream>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -372,3 +380,119 @@ TEST_CASE("Inkling2 Mini real GGUF matches the pinned tensor census") {
     REQUIRE(tokenizer.token_type[tokenizer.eos_token_id] == 3);
     REQUIRE(tokenizer.chat_template.size() == 6868);
 }
+
+// The full Mini topology can only be admitted by the CUDA runtime
+// (supports_cuda_profile() rejects smaller fixtures), so the writer derives the
+// census from expected_tensors() and the accent is on the profile values and on
+// the stored layout rather than on hand-written shapes.
+// The full Mini topology can only be admitted by the CUDA runtime
+// (supports_cuda_profile() rejects smaller fixtures), so the writer derives the
+// census from expected_tensors() and the accent is on the profile values and on
+// the stored layout rather than on hand-written shapes. The fixture's payload is
+// never read here, so only the header is written (a sparse ~4 KB file).
+TEST_CASE("Inkling2 synthetic Mini GGUF opens with the full Mini profile and census") {
+    const auto model = strata::inkling2::testing::synthetic_mini_gguf_metadata();
+    const auto opened = open_inkling2_checkpoint(model.path.string());
+    require_open(opened);
+    const auto& checkpoint = opened.value;
+    const auto& config = checkpoint.config;
+    REQUIRE(model.vocab == 8);
+    REQUIRE(config.context_length == model.context);
+    REQUIRE(config.logical_block_count == 48);
+    REQUIRE(config.block_count == 24);
+    REQUIRE(config.embedding_length == 2304);
+    REQUIRE(config.feed_forward_length == 2304);
+    REQUIRE(config.expert_feed_forward_length == 1152);
+    REQUIRE(config.expert_count == 128);
+    REQUIRE(config.expert_used_count == 8);
+    REQUIRE(config.key_length == 128);
+    REQUIRE(config.value_length == 128);
+    REQUIRE(config.key_length_swa == 128);
+    REQUIRE(config.value_length_swa == 128);
+    REQUIRE(config.rope_dimension_count == 0);
+    REQUIRE(config.sliding_window == 1024);
+    REQUIRE(config.num_loops == 3);
+    REQUIRE(config.loop_core_start == 6);
+    REQUIRE(config.loop_core_end == 18);
+    REQUIRE(config.loop_gate_rank == 64);
+    REQUIRE(config.shortconv_l_cache == 4);
+    REQUIRE(config.attn_res_block_size == 6);
+    REQUIRE(config.attention_relative_length == 16);
+    REQUIRE(config.attention_relative_extent == 1024);
+    REQUIRE(config.attention_log_scale_floor == 8192);
+    REQUIRE(config.vocab_size == model.vocab);
+    REQUIRE(config.vocab_size_unpadded == model.vocab);
+    REQUIRE(static_cast<float>(config.rms_norm_eps) == 1.0e-6F);
+    REQUIRE(static_cast<float>(config.attention_qk_clip) == 22.627416998F);
+    REQUIRE(static_cast<float>(config.attention_relative_clip) == 8.0F);
+    REQUIRE(static_cast<float>(config.attention_log_scale_alpha) == 0.1F);
+    REQUIRE(config.final_logit_softcapping > 0.0);
+    REQUIRE(config.head_count.size() == 48);
+    REQUIRE(config.head_count_kv.size() == 48);
+    REQUIRE(config.sliding_window_pattern.size() == 48);
+    for (std::uint32_t pass = 0; pass < config.logical_block_count; ++pass) {
+        REQUIRE(config.head_count[pass] == 24);
+        REQUIRE(config.head_count_kv[pass] == 8);
+        REQUIRE(config.sliding_window_pattern[pass] == ((pass + 1) % 6 != 0));
+    }
+    // The fixture follows the production UD-Q4_K_M expert mix the reader pins.
+    REQUIRE(config.expert_quant.size() == 24);
+    for (std::uint32_t block = 0; block < config.block_count; ++block) {
+        REQUIRE(config.expert_quant[block] ==
+                (block < 20 ? Inkling2ExpertQuant::Nvfp4 : Inkling2ExpertQuant::Q5K_Q8_0));
+    }
+
+    const auto expected = expected_tensors(config);
+    REQUIRE(checkpoint.tensors.size() == expected.size());
+    for (const auto& spec : expected) {
+        const auto* view = checkpoint.find(spec.name);
+        REQUIRE(view != nullptr);
+        REQUIRE(view->ggml_type == spec.ggml_type);
+        REQUIRE(view->shape == spec.shape);
+        const auto bytes = strata::gguf_tensor_bytes(spec.ggml_type, spec.shape);
+        REQUIRE(bytes.has_value());
+        REQUIRE(view->bytes == *bytes);
+        REQUIRE(view->absolute_offset % kAlignment == 0);
+        REQUIRE(view->absolute_offset + view->bytes <= checkpoint.file_size);
+    }
+    // The header-only file still has the full length the descriptors address.
+    REQUIRE(checkpoint.file_size == std::filesystem::file_size(model.path));
+}
+
+#if STRATA_HAS_INKLING2_CUDA
+// Off by default: the payload is ~15.6 GB on disk and the load maps ~14.8 GB of
+// experts into pinned host RAM (plus ~1.3 GB of VRAM) for the duration of the
+// runtime, which is the real Mini's footprint and far too much for a normal test
+// run on a 31 GB box. expert_cache_gib = 0 keeps the optional VRAM expert arena
+// out of it; the fixture file itself is reused across runs.
+TEST_CASE("Inkling2 synthetic Mini GGUF loads and decodes on CUDA") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    if (std::getenv("STRATA_INKLING2_SYNTHETIC_CUDA") == nullptr) {
+        SKIP("synthetic full-Mini load pins ~15 GB of host RAM; set STRATA_INKLING2_SYNTHETIC_CUDA=1");
+    }
+    const auto model = strata::inkling2::testing::synthetic_mini_gguf();
+    {
+        Inkling2Runtime runtime;
+        const auto start = std::chrono::steady_clock::now();
+        const auto initialized = runtime.initialize(
+            model.path.string(),
+            {.context = 64, .chunk = 8, .expert_cache_gib = 0.0, .cpu_threads = 0, .snapshot_gib = 0.0});
+        const double load_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start).count();
+        if (!initialized.ok()) throw std::runtime_error(initialized.errors.front());
+        const auto profile = runtime.profile();
+        const std::uint32_t tokens[] = {0, model.vocab / 2};
+        const auto appended = runtime.append(tokens);
+        if (!appended.ok()) throw std::runtime_error(appended.errors.front());
+        const auto logits = runtime.logits();
+        std::cout << "Inkling 2 synthetic Mini: load " << load_seconds << " s, pinned "
+                  << profile.pinned_expert_bytes / (1ULL << 20) << " MiB experts + "
+                  << profile.pinned_other_bytes / (1ULL << 20) << " MiB other, vram "
+                  << profile.vram_bytes / (1ULL << 20) << " MiB, prefill chunk "
+                  << profile.prefill_chunk_tokens << ", logits " << logits.size() << '\n';
+        REQUIRE(runtime.position() == 2);
+        REQUIRE(logits.size() == static_cast<std::size_t>(model.vocab));
+        for (const float value : logits) REQUIRE(std::isfinite(value));
+    }
+}
+#endif
