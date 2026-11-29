@@ -297,6 +297,9 @@ TEST_CASE("Inkling 2 CUDA runtime: tensor-core experts stay inside the prefill e
         options.cpu_threads = 0;
         Inkling2Runtime runtime;
         check(runtime.initialize(model.string(), options));
+        // The runtime may shrink the chunk to fit VRAM; below the switch the
+        // flag changes nothing and this comparison would be vacuous.
+        if (runtime.profile().prefill_chunk_tokens <= 32) SKIP("the VRAM budget left a chunk under the variant switch");
         check(runtime.append(prompt));
         return std::vector<float>(runtime.logits().begin(), runtime.logits().end());
     };
