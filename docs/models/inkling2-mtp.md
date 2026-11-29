@@ -308,7 +308,7 @@ What is in place, on branch `inkling2/mtp`:
 | Position-addressed conv histories (rollback without a snapshot) | done | attention bit-identity, snapshot restore, batched decode, batched hybrid, grouped MoE suites |
 | Verify step (`Inkling2Runtime::verify`, per-row logits, row-exact attention partition) + `rewind` | done, **bit-exact** | `tests/test_inkling2_spec.cpp`: verify rows vs one-token logits differ by exactly 0 at 1200 tokens; the accepted prefix continues on the plain-decode trajectory |
 | Hybrid multi-token MoE (CPU workers for misses, grouped residents) | done | measured below |
-| Drafter device path (`MtpDevice`, Q8_0 projections, BF16 Markov tensors) | block matches the reference's drafts; context ring fixed this round | `tests/test_inkling2_mtp_device.cpp` |
+| Drafter device path (`MtpDevice`, Q8_0 projections, BF16 Markov tensors) | block matches the reference's drafts; context-ring barrier in, waiting for a device run to confirm | `tests/test_inkling2_mtp_device.cpp` |
 | Drafter precision budget (Q8_0 weights, BF16 context) | measured: 0.97% / 0.95% of the hidden peak | `tests/test_inkling2_mtp_reference.cpp` |
 | Adaptive draft width (measured rates, plain fallback) | done | this document, "Verify and accept" |
 | Speculation driver + `--speculative` / `STRATA_INKLING2_SPEC` | written, gated on the drafter | `strata-inkling2-spec-bench spec` |
