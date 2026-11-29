@@ -1,5 +1,7 @@
 #include "inkling2_runtime_device.hpp"
 
+#include "strata/models/inkling2/inkling2_kv4.hpp"
+
 #include "strata/kernels/ggml_q8_0.hpp"
 #include "strata/kernels/ggml_quant_device.hpp"
 
@@ -343,7 +345,13 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
             if (free_after >= spine_bytes + workspace + reserve) {
                 s->totals.vram_bytes = free_before - free_after;
                 s->totals.attention_bytes = free_before - free_after;
-                s->totals.full_kv_bytes = 8ULL * options.context * (kAttentionKvHeads * kAttentionHeadSize) * 2 * sizeof(std::uint16_t);
+                // The eight full-attention visits' ring: kKvHeads * 128 halves
+                // per token, or the four-bit vector when the compressed cache
+                // is on.
+                const std::uint64_t full_rows = 8ULL * options.context;
+                s->totals.full_kv_bytes = options.kv4
+                    ? full_rows * kAttentionKvHeads * kKv4VectorBytes
+                    : full_rows * (kAttentionKvHeads * kAttentionHeadSize) * 2 * sizeof(std::uint16_t);
                 options.chunk = page;
                 break;
             }
