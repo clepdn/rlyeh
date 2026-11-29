@@ -270,6 +270,42 @@ TEST_CASE("Inkling 2 sparse: dropping a dominant page changes the mix, keeping i
     REQUIRE(worst_kept <= 1e-6);
 }
 
+TEST_CASE("Inkling 2 sparse: a page whose relevance is one key ranks low on a mean sketch") {
+    // This pins the limitation that keeps the flag off (docs/models/
+    // inkling2-sparse.md): the sketch summarizes a sub-block by its mean key, so
+    // a page that matters through one key among sixteen looks irrelevant to it.
+    Random random(0x2d9e6f1a4b7c3058ULL);
+    std::array<float, kDim> dominant{};
+    for (auto& value : dominant) value = 0.0F;
+    // Sixteen unrelated keys and one that lines up with the query.
+    std::array<float, kDim> query{};
+    for (auto& value : query) value = random.normal();
+    const auto rotated_query = rotated(query);
+    std::array<float, kDim> mean{};
+    for (int i = 0; i < kSparseSubTokens; ++i) {
+        for (int d = 0; d < kDim; ++d) mean[static_cast<std::size_t>(d)] += 0.05F * random.normal();
+    }
+    for (int d = 0; d < kDim; ++d) {
+        mean[static_cast<std::size_t>(d)] += 6.0F * query[static_cast<std::size_t>(d)];
+    }
+    for (int d = 0; d < kDim; ++d) mean[static_cast<std::size_t>(d)] /= static_cast<float>(kSparseSubTokens);
+
+    SparseSubSketch sketch;
+    sparse_sketch_encode(mean.data(), sketch);
+    double exact = 0.0;  // the hooky key itself, which the mean only partially carries
+    for (int d = 0; d < kDim; ++d) {
+        exact += static_cast<double>(rotated_query[static_cast<std::size_t>(d)]) * 6.0 *
+                 static_cast<double>(rotated_query[static_cast<std::size_t>(d)]);
+    }
+    const double sketch_score = sparse_sketch_score(rotated_query.data(), sketch);
+    // The mean dilutes the hook by kSparseSubTokens, so the sketch finds roughly
+    // a sixteenth of the page's real match.
+    std::printf("  one hooky key of sixteen: exact %.1f, sketch %.1f (%.0f%%)\n", exact, sketch_score,
+                100.0 * sketch_score / exact);
+    REQUIRE(exact > 0.0);
+    REQUIRE(sketch_score < 0.25 * exact);
+}
+
 TEST_CASE("Inkling 2 sparse: the sketch size matches the page count and its limit") {
     REQUIRE(sparse_sketch_bytes(0) == 0U);
     REQUIRE(sparse_sketch_bytes(64) == 8U * kKvHeads * kSparseSubs * sizeof(SparseSubSketch));

@@ -239,6 +239,39 @@ The decisive cheap experiment is already scripted: `scripts/gate3k.sh` runs the
 dense attention exactly. A pass there points at selection quality, a failure at
 plumbing.
 
+### Why the ranking is the suspect
+
+The sketch summarizes a page by the two-bit quantization of each 16-token
+sub-block's **mean** key, and a page's score is the best of those four means.
+A decode query's real score is a **max over keys**: one key in the page that
+happens to line up with the query makes the page relevant, and 63 unrelated keys
+drown it in the mean. Random i.i.d. keys hide this (their exact top-125 and the
+sketch's top-125 overlap by 0.71 in an offline probe, because neither ranking is
+structured); real keys are not i.i.d., and a retrieval head's page then ranks low
+and gets pruned. That is consistent with everything measured: the synthetic
+gates pass, the per-page arithmetic matches the oracle exactly, and only the
+*real* weights drift.
+
+The same offline probe rules out the other plausible explanation, a global scale
+being set by an outlier key channel: adding a 20x outlier coordinate to every
+key leaves the top-125 overlap at 0.71, so per-group scales would not fix this.
+
+What should replace it, in order of preference:
+
+1. **Per-coordinate bounds (Quest).** Store each page's `k_min`/`k_max` per
+   coordinate as int8 and score a page with `sum_d max(q_d * k_max_d, q_d *
+   k_min_d)`, which is a true upper bound on the page's best q.k. It is 256 B per
+   page per head (32 MiB at 128k for all eight visits) and 128 MACs per page,
+   i.e. *cheaper* than the current 4 x 3 x 128 two-bit scan, and it ranks a
+   page by its best key instead of its mean.
+2. **Eight sub-blocks of 8 tokens** instead of four of 16, which halves the mean
+   blur for 2x the sketch bytes and scan work.
+3. Both, if the bytes are affordable.
+
+The page/split/merge machinery does not change: only
+`sparse_sketch_encode`/`sparse_sketch_score` and the sketch kernel's inner loop
+depend on the format, so the swap is contained.
+
 The needle harness is the second quality probe, and it is also inconclusive as
 it stands: at 32,768 tokens both arms quote the needle sentence in their
 reasoning ("I see: \"The secret pas...") but stop inside the quote, so a
