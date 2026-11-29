@@ -61,6 +61,9 @@ run on a copy stream and only become visible after the copy completes. On
 one-token forwards the GPU projects the VRAM residents while CPU workers
 compute the misses. In multi-token prefill, the GPU groups routes by expert
 and reuses the expert weights across routed tokens; misses read mapped RAM.
+`STRATA_INKLING2_PREFILL_SPAN` extends that reuse from one chunk to a whole
+page; [prefill spans](inkling2-prefill-span.md) has its design, cost model and
+validation procedure, and it defaults off pending a measurement on SM75+.
 Both paths preserve selection, FP32 expert arithmetic and combine order.
 There is no expert substitution or reduced-precision activation mode.
 
@@ -138,6 +141,7 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_SNAPSHOT_GIB` | `2` | Host budget for one prompt-boundary snapshot of the live sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies); a prompt whose state exceeds it is prefilled in full. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
+| `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 
 Measured on an RTX 2080 SUPER (8 GiB, SM75) and Ryzen 7 7800X3D;
 1,024-token chunks, one sequence, greedy decode, load time excluded. Each

@@ -2,6 +2,7 @@
 
 #include "inkling2_cpu_workers.hpp"
 #include "inkling2_runtime_device.hpp"
+#include "strata/models/inkling2/inkling2_prefill_span.hpp"
 #include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
 
@@ -248,7 +249,8 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
            number("STRATA_INKLING2_SNAPSHOT_GIB", o.snapshot_gib, 0.0, 64.0) &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
-           flag("STRATA_INKLING2_PRELOAD", o.preload_experts);
+           flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
+           count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
@@ -271,6 +273,7 @@ struct Inkling2Runtime::State {
     CpuExpertWorkers workers;
     RuntimeWeights weights{};
     RuntimeOptions options;
+    PrefillSpanPlan plan;
     ExpertFrequencyCache cache;
     std::vector<ExpertPromotion> promotions;
     std::uint64_t expert_uses{};
@@ -339,6 +342,12 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     state->options.chunk = std::min(options.chunk, options.context);
     std::string error;
     if (!apply_environment(state->options, error)) return failure(std::move(error));
+    // The visit-major page must be whole chunks; see
+    // docs/models/inkling2-prefill-span.md. Checked against the requested chunk
+    // first, so a bad shape fails before any VRAM is allocated.
+    const auto requested = plan_prefill_span({state->options.chunk, state->options.prefill_span,
+                                              state->options.context});
+    if (!requested.ok()) return {requested.errors};
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
@@ -346,6 +355,22 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
         !state->device.configure_experts(state->weights, state->options, slots, error)) {
         return failure(std::move(error));
+    }
+    // The VRAM budget may have shrunk the chunk, so the page is re-derived from
+    // the chunk the device actually admitted. Halving keeps a whole number of
+    // chunks whole; a span that no longer divides is clamped down rather than
+    // silently dropped off a chunk boundary.
+    if (state->options.prefill_span != 0) {
+        auto page = static_cast<std::uint32_t>(state->options.chunk);
+        auto span_tokens = state->options.prefill_span;
+        if (span_tokens % page != 0) span_tokens -= span_tokens % page;
+        if (span_tokens <= page) span_tokens = 0;
+        const auto admitted = plan_prefill_span({page, span_tokens, state->options.context});
+        if (!admitted.ok()) return {admitted.errors};
+        state->options.prefill_span = span_tokens;
+        state->plan = admitted.value;
+    } else {
+        state->plan = requested.value;
     }
     const auto layers = expert_layers(state->weights);
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
@@ -416,12 +441,20 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         ~Resume() { if (w.running()) w.pause(); }
     };
     while (!tokens.empty()) {
-        const auto n = std::min(tokens.size(), static_cast<std::size_t>(s.options.chunk));
+        const auto page = static_cast<std::size_t>(s.plan.page());
+        const auto n = std::min(tokens.size(), page);
         const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
         std::string error;
+        const bool visit_major = s.plan.visit_major() && n > 1;
         if (n == 1 && s.workers.running()) {
             Resume resume(s.workers);
             if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+                return failure(std::move(error));
+            }
+        } else if (visit_major) {
+            // One page: every visit runs over all n tokens before the next.
+            if (!s.device.forward_span(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace,
+                                       error)) {
                 return failure(std::move(error));
             }
         } else if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
@@ -490,6 +523,7 @@ RuntimeProfile Inkling2Runtime::profile() const noexcept {
     p.cpu_routes = cpu.routes;
     p.cpu_ms = cpu.busy_ms;
     p.residency_ms = state_->residency_ms;
+    p.prefill_page_tokens = static_cast<std::uint32_t>(state_->plan.page());
     return p;
 }
 void Inkling2Runtime::clear_timings() noexcept {
