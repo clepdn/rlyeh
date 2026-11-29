@@ -288,12 +288,29 @@ the rest are 16 teacher-forced decode steps on the same inputs.
 
 | Case | Mount | Prefill | `max abs` | rel-L2 | mean-KL(top64) | top-1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `verify`, mount at the position the cartridge was cut from (900 tokens) | same position | - | 0 | 0 | 0 | same |
 | mid-prompt, 8778-token prompt, 3336 tokens after the mount | 2433 tok at 3009 | 51.3 s -> 38.3 s (1.3x) | 9.18 | 0.29 | 0.096 (prefill row 0.032) | 16/17 |
 | the same prompt, cartridge cut from the prompt's own prefix | 2433 tok at 3009 | 51.3 s -> 38.3 s | 1.83 | 0.038 | 0.0032 (prefill row 0.0008) | 16/17 |
-| `verify`, mount at 0 (machinery only) | same position | - | PENDING | PENDING | PENDING | PENDING |
-| `verify --split`, no cartridge (partition noise) | none | - | PENDING | PENDING | PENDING | PENDING |
-| re-read then ask, 5493-token prompt, 51 tokens after the mount | 2433 tok at 3009 | PENDING | PENDING | PENDING | PENDING | PENDING |
-| `qa`, same prompt, "72 bytes / 32 coordinates" | 2433 tok | PENDING | - | - | - | PENDING |
+| re-read then ask, 5493-token prompt, 51 tokens after the mount | 2433 tok at 3009 | 32.4 s -> 19.0 s (1.7x) | 15.8 | 0.52 | 0.259 (prefill row 0.0373) | 16/17 |
+| the same prompt, cartridge cut from the prompt's own prefix | 2433 tok at 3009 | 32.4 s -> 19.0 s | 2.68 | 0.061 | 0.0109 (prefill row 0.000112) | 17/17 |
+| `qa` on that prompt: "72 bytes, one scale per 4 groups" | 2433 tok | - | - | - | - | both answer `72 bytes, 4 groups` |
+
+`verify` is the machinery gate: a cartridge mounted at the position it was cut
+from produces the *bit-identical* next token, which is the only state that
+matters — a byte-wise comparison of the whole state buffer also reports the
+ring slots no query can read, and the device never clears those, so they hold
+whatever the previous run left there. The two mid-prompt and two re-read rows
+are the same measurement with and without the prefix, and they say the mount
+contributes partition noise (KL 1e-4 at the prompt position, 17/17 top-1) while
+the prefix contributes the rest. Note that the re-read row's *decode* steps are
+worse than its prefill row even though only 51 tokens separate the mount from
+the question: sixteen teacher-forced steps of a slightly different state
+accumulate, and one of the seventeen positions flips its argmax.
+
+`qa` is the check that is not a logit metric: both paths answer the question —
+`72 bytes, 4 groups` — while their greedy continuations agree for only 6 of 48
+tokens after that, which is what an approximation with KL 1e-4 at the decision
+point looks like once the model starts paraphrasing.
 
 The two mid-prompt rows split the error into its two causes. A cartridge cut
 from the prompt's own prefix leaves the mount machinery as the only difference:

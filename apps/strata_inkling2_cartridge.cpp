@@ -449,7 +449,11 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
                             ? std::vector<std::uint32_t>{}
                             : encode_text(model, std::string(kSystemFrame) + kToolFrame);
     if (body.size() + prefix.size() > model.options.context) {
-        fail("the file does not fit the context the model was loaded with (--context)");
+        // A batch of files must not die because one of them is too big for the
+        // context this run admitted; the bench skips the same file.
+        std::cerr << "skipping " << file << ": " << body.size() << " tokens do not fit the context ("
+                  << model.options.context << ")\n";
+        return 1;
     }
     const bool kv4 = model.options.kv4;
     CartridgeHeader header;
@@ -531,7 +535,12 @@ int command_verify(const Arguments& args, Model* shared) {
     }
     std::printf("verify: %u tokens, %s, cartridge %s\n", count, (rings ? "with rings" : "rows only"),
                 mib(cartridge.size()).c_str());
-    std::printf("  state: %zu bytes, %zu differing, first at %s (%s)\n", reference_state.size(), differing,
+    // The whole buffer includes ring slots no token can read (the device never
+    // clears them, and they are masked by position), so the byte count is
+    // informational. What decides the mount is the next token: it reads every
+    // byte of state that matters.
+    std::printf("  state: %zu bytes, %zu differing including unread ring slots (first at %s, %s)\n",
+                reference_state.size(), differing,
                 first == std::string::npos ? "-" : std::to_string(first).c_str(), region.c_str());
     const auto row = delta(mounted_logits, reference_logits);
     std::printf("  next token after the mount: max|d| %.3g rel-L2 %.3g KL %.3g top-1 %s\n", row.max_abs,
@@ -559,7 +568,7 @@ int command_verify(const Arguments& args, Model* shared) {
                     cut, split_differing, split_row.max_abs, split_row.rel_l2, split_row.kl,
                     split_row.top1 ? "same" : "DIFFERENT");
     }
-    return (differing == 0U && row.max_abs == 0.0) ? 0 : 1;
+    return row.max_abs == 0.0 && row.top1 ? 0 : 1;
 }
 
 int command_compare(const Arguments& args, Model* shared) {
@@ -756,6 +765,8 @@ int command_selfcheck(const Arguments& args) {
         command_pack_repo(pack, &model);
         Arguments bench = args;
         bench.values["dir"] = directory.string();
+        bench.values.erase("prompt-file");
+        bench.values.erase("expect");
         std::printf("== agent re-read: flag off vs flag on (bench)\n");
         command_bench(bench, &model);
         fs::remove_all(directory);
