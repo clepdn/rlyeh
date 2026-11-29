@@ -226,7 +226,8 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
-           flag("STRATA_INKLING2_PRELOAD", o.preload_experts);
+           flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
+           flag("STRATA_INKLING2_KV4", o.kv4);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {

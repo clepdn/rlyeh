@@ -296,7 +296,8 @@ bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error
     s->attention = std::make_unique<Inkling2Attention>();
     std::size_t free_before{}, free_after{}, capacity{};
     if (!ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) ||
-        !s->attention->initialize(static_cast<int>(options.context), static_cast<int>(options.chunk), s->stream, error) ||
+        !s->attention->initialize(static_cast<int>(options.context), static_cast<int>(options.chunk), s->stream,
+                                  error, options.kv4) ||
         !ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) return false;
     // S4 owns its own KV, attention workspace and attention-conv histories.
     s->totals.vram_bytes = free_before > free_after ? free_before - free_after : 0;

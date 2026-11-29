@@ -80,6 +80,35 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
+| `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
+
+### Compressed full-attention KV (opt-in)
+
+`STRATA_INKLING2_KV4=1` (`RuntimeOptions::kv4`) replaces the KV ring of the
+eight full-attention visits with a four-bit cache; every sliding visit stays
+exact FP16. Each head's 128-coordinate K and V vector is rotated with a
+normalized Walsh-Hadamard transform, then quantized symmetrically to levels
+-7..7 with one scale per 32-coordinate group. The transform is orthonormal and
+its own inverse, so scores use a rotated query (`dot(qH, kH) == dot(q, k)`) and
+the value mix is rotated back once per head before the gate. One stored vector
+is 72 bytes (64 of nibbles, four binary16 scales) instead of 256 FP16 bytes,
+so a full visit's ring is 3.55x smaller.
+
+The format and the interfaces of the host reference live in
+`include/strata/models/inkling2/inkling2_kv4.hpp`, its quantize/dequantize and
+attention oracle in `src/models/inkling2/inkling2_kv4.cpp`, and the device
+storage and packed loads in
+`kernels/cuda/detail/inkling2_attn_kv4.inc.cuh`.
+`tests/test_inkling2_kv4.cpp` checks the transform, the round-trip bounds and
+attention from the compressed cache against FP16 attention on synthetic data;
+`tests/cuda/inkling2_kv4_device.cu` (`strata-inkling2-kv4-device`) checks the
+device store and the packed read path, and runs on any SM61+ card because it
+uses no tensor cores.
+
+This path has not been measured or compared against a real-model golden on
+SM75: the card available during bring-up is SM61, where the attention kernels
+refuse to run. Its accuracy cost is therefore characterized on synthetic
+distributions only.
 
 Measured on an RTX 2080 SUPER (8 GiB, SM75) and Ryzen 7 7800X3D;
 1,024-token chunks, one sequence, greedy decode, load time excluded. Each

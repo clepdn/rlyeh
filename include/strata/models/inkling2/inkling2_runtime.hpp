@@ -34,6 +34,10 @@ struct RuntimeOptions {
     bool grouped_prefill{true};
     // Fill the VRAM cache at load, whole layers by passes per token.
     bool preload_experts{true};
+    // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard
+    // rotated groups (inkling2_attention.hpp: initialize's kv4 flag) instead of
+    // exact FP16. Default off: exact FP16 KV.
+    bool kv4{false};
 };
 
 struct RuntimeProfile {
