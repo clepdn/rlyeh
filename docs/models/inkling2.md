@@ -124,3 +124,32 @@ and verifies that reset followed by partitioned prefill preserves the sequence.
 A separate test compares all 48 residual streams plus the prefill and first
 decode logits against the in-tree FP32 CPU reference with matching FP16 KV,
 without llama.cpp's activation rounding.
+
+## Long context and the VRAM budget
+
+`--context-size` fixes the exact FP16 KV capacity: the 8 full-attention visits
+cost 32 KiB per token (4.0 GiB at 131,072 tokens); the 40 sliding-window
+visits use fixed 1,024-token rings. Load reserves memory in this order: KV and
+attention scratch, the remaining workspace, the spine weights (1.24 GiB) and
+`STRATA_INKLING2_VRAM_HEADROOM_GIB`. The expert arena gets what is left.
+If the requested `--prefill-page-tokens` does not fit, only the page is halved
+until it does; context and KV precision never change. If even a one-token page
+does not fit, load fails and names the sizes. Verbose load output reports the
+breakdown. At 131,072 tokens on an 8 GiB card (page 1,024): spine 1.24 GiB,
+attention+KV 4.53 GiB, workspace 0.21 GiB, expert arena 0.78 GiB (180 slots),
+0.5 GiB free. Most routed experts are therefore computed by the CPU workers.
+
+Hybrid decode CPU workers are memory-bandwidth bound: at 128K with the small
+arena (about 210 CPU routes per token, ~1 GB of expert weights) 4, 6, 8 and 12
+workers decoded 18.1, 20.8, 21.9 and 21.5 tok/s (synthetic history, see
+below), and 16 workers collapsed to 4.4 tok/s because the spinning workers
+oversubscribe the 16 hardware threads. Keep the default of 8 (one per physical
+core). Reading some misses over PCIe from the GPU instead of on the CPU
+(probe only, not shipped) changed decode from 21.9 to 22.1 tok/s, within noise.
+
+Synthetic long-decode check (8 GiB RTX 2080 SUPER, Ryzen 7 7800X3D, one real
+1,024-token prefill whose KV is repeated to fill the context; decode of 48
+tokens after 16 burn-in; not a real long-prompt measurement): 64K context
+decoded at 33.9 tok/s (attention 10.2 ms/token, MoE 12.6 ms/token, 80% arena
+hits) and 128K at 21.9 tok/s (attention 15.2 ms/token, MoE 25.1 ms/token, 45%
+arena hits, 210 CPU routes/token).
