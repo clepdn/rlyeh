@@ -210,7 +210,6 @@ add_library(strata_models STATIC
     src/models/inkling2/inkling2_tokenizer.cpp
     src/models/inkling2/inkling2_chat.cpp
     src/models/inkling2/inkling2_reference.cpp
-    src/models/inkling2/inkling2_kv4.cpp
     src/models/inkling2/inkling2_cpu_experts.cpp
     src/models/inkling2/inkling2_cpu_workers.cpp
     src/models/deepseek/deepseek_manifest.cpp
@@ -323,6 +322,10 @@ add_library(strata_inkling2_device STATIC
     ${STRATA_INKLING2_MOE_SOURCE}
     ${STRATA_INKLING2_MOE_GROUPED_SOURCE}
     ${STRATA_INKLING2_ATTENTION_SOURCE}
+    # The four-bit KV format and its host oracle: the kernels that produce
+    # those bytes live here, so the format header is owned here too. Plain
+    # host C++, built in CUDA and CPU-only configurations alike.
+    src/models/inkling2/inkling2_kv4.cpp
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)

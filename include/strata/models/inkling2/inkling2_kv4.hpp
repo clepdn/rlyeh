@@ -24,7 +24,9 @@
 // is binary16.
 //
 // Everything declared here is exact, single-threaded host code and is the
-// oracle the CUDA path is tested against.
+// oracle the CUDA path is tested against. The header and its source belong to
+// strata_inkling2_device, the target that produces these bytes, so the device
+// kernels can include the format without depending upward on strata_models.
 
 #include "strata/models/inkling2/inkling2_attention.hpp"
 
