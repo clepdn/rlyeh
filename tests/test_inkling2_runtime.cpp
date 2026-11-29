@@ -32,7 +32,8 @@ constexpr std::size_t steps = 32;
 
 std::filesystem::path fixture_path(const char* env, std::string_view fallback) {
     if (const char* value = std::getenv(env); value && *value) {
-        REQUIRE(std::filesystem::exists(value));
+        // A sanitized suite points this at /nonexistent; that is "no fixture".
+        if (!std::filesystem::exists(value)) SKIP(std::string(env) + " does not exist: " + value);
         return value;
     }
     if (const char* home = std::getenv("HOME")) {
@@ -233,6 +234,49 @@ TEST_CASE("Inkling 2 CUDA runtime: prefill, teacher-forced decode and residual g
             REQUIRE(Error(runtime.logits(), one_append).relative_l2 < 5.0e-4);
         }
     }
+}
+
+TEST_CASE("Inkling 2 CUDA runtime: a visit-major prefill page keeps every bit") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    // 160 tokens over 40-token chunks: pages of 120 (three tiles) and a
+    // 40-token tail, so the tail keeps the chunked path's boundaries instead of
+    // shifting them. Both paths are above the grouped projection's 32-token
+    // variant switch, so this compares one kernel variant with itself.
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358,
+                                             149876, 13, 70646, 198};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 160; ++i) prompt.push_back(pattern[(i * 7) % pattern.size()]);
+    auto run = [&](RuntimeOptions options, std::vector<float>& logits, std::vector<std::int32_t>& routes) {
+        options.context = 256;
+        options.chunk = 40;
+        options.record_routes = true;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        check(runtime.append(prompt));
+        logits.assign(runtime.logits().begin(), runtime.logits().end());
+        int tokens = 0;
+        const auto last = runtime.last_routes(tokens);
+        REQUIRE(tokens == 40);  // the tail chunk and the tail page agree
+        routes.assign(last.begin(), last.end());
+    };
+    std::vector<float> chunked_logits, span_logits;
+    std::vector<std::int32_t> chunked_routes, span_routes;
+    run({}, chunked_logits, chunked_routes);
+    RuntimeOptions span{};
+    span.prefill_span = 120;
+    run(span, span_logits, span_routes);
+    REQUIRE(chunked_logits.size() == span_logits.size());
+    REQUIRE(std::memcmp(chunked_logits.data(), span_logits.data(),
+                        chunked_logits.size() * sizeof(float)) == 0);
+    REQUIRE(chunked_routes == span_routes);
+
+    // A span that is not a whole number of chunks is rejected, not rounded.
+    RuntimeOptions ragged{};
+    ragged.chunk = 40;
+    ragged.prefill_span = 60;
+    Inkling2Runtime rejected;
+    REQUIRE(!rejected.initialize(model.string(), ragged).ok());
 }
 
 TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {

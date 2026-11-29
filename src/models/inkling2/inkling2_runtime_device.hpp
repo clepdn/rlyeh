@@ -140,6 +140,14 @@ public:
     [[nodiscard]] bool forward(const RuntimeWeights& w, int position,
                                std::span<const std::uint32_t> tokens, std::span<float> logits,
                                const ResidualTrace& trace, std::string& error);
+    // Visit-major page: every visit runs over all `tokens` (<= the configured
+    // prefill span, a whole number of chunks) before the next visit starts, so
+    // the grouped expert projection reads one record per visit per page. The
+    // attention, loop-message and controller work is still issued per chunk.
+    // Bit-identical to `forward` over the same page split into chunks.
+    [[nodiscard]] bool forward_span(const RuntimeWeights& w, int position,
+                                    std::span<const std::uint32_t> tokens, std::span<float> logits,
+                                    const ResidualTrace& trace, std::string& error);
     // One decode step for a batch of independent sequences: row i is token
     // ids[i], belonging to sequence sequences[i] at positions[i], which must be
     // that sequence's next position on this device. Rows name distinct
@@ -161,8 +169,7 @@ public:
     [[nodiscard]] bool forward_batch(const RuntimeWeights& w, std::span<const int> positions,
                                      std::span<const int> sequences,
                                      std::span<const std::uint32_t> ids, std::span<float> logits,
-                                     std::string& error);
-    [[nodiscard]] RuntimeProfile profile() const noexcept;
+                                     std::string& error);    [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
     [[nodiscard]] std::span<const std::int32_t> last_routes(int& tokens) const noexcept;
 

@@ -60,7 +60,7 @@ public:
                       << " tokens; device allocations " << format_bytes(mem.vram_bytes)
                       << " (spine " << format_bytes(mem.spine_bytes)
                       << ", attention+KV " << format_bytes(mem.attention_bytes) << " (full-attention KV "
-                      << format_bytes(mem.full_kv_bytes) << ", FP16)"
+                      << format_bytes(mem.full_kv_bytes) << ")"
                       << ", workspace " << format_bytes(mem.workspace_bytes)
                       << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
                       << mem.expert_cache_slots << " slots); device free " << format_bytes(mem.free_vram_bytes)

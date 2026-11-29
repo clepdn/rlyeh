@@ -64,9 +64,15 @@ struct AttentionTrace {
     const float* bias{}; // [tokens, 24, 1025], includes negative sink logit
     const float* value_mix{}; // [tokens, 24, 128], before the gate
     // Physical FP16 slots for this visit, [cache_slots, 8, 128]. Unwritten
-    // slots are undefined. Token p maps to slot p % cache_slots.
+    // slots are undefined. Token p maps to slot p % cache_slots. Null when the
+    // visit uses the compressed cache, which reports keys4/values4 instead.
     const std::uint16_t* keys{};
     const std::uint16_t* values{};
+    // Four-bit rotated rows for this visit, [cache_slots, 8, 72] bytes, same
+    // slot mapping. See inkling2_kv4.hpp for the format; null unless the visit
+    // is compressed.
+    const std::uint8_t* keys4{};
+    const std::uint8_t* values4{};
     int cache_slots{};
     // This visit's FP32 short-conv history after the call, [2*1024 + 2304, 3].
     const float* history{};
@@ -78,8 +84,9 @@ struct AttentionTrace {
 enum class AttentionDecodePath { Optimized, Reference };
 
 // Mini, one device/stream, holding a fixed number of independent sequences.
-// Owns FP16 KV and FP32 short-conv history per (sequence, logical visit), plus
-// a workspace shared by the 48 visits and every sequence. It does not own the
+// Owns KV (exact FP16, or four-bit for the full visits when asked) and FP32
+// short-conv history per (sequence, logical visit), plus a workspace shared by
+// the 48 visits and every sequence. It does not own the
 // caller's stream; keep it alive through destruction. Not thread safe, but
 // calls are serialized on the stream, so one object can advance several
 // sequences interleaved. Select the device before initialize, forward, reset
@@ -94,14 +101,18 @@ public:
     [[nodiscard]] static bool cuda_available() noexcept;
     // Context capacity in tokens; max_chunk bounds prefill scratch footprint.
     // stream is a cudaStream_t, or nullptr for the default stream. This
-    // overload holds one sequence.
-    [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error);
+    // overload holds one sequence. With kv4 the eight full-attention visits
+    // keep their ring as four-bit rotated groups (inkling2_kv4.hpp) instead of
+    // FP16; the default keeps every visit exact.
+    [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error,
+                                  bool kv4 = false);
     // As above, with room for `sequences` independent sequences (1 to
     // kAttentionMaxSequences). Each sequence owns its KV rings, short-conv
     // histories and position counters, so KV memory and the cost of reset()
     // scale with this number. Sequence 0 stores exactly what the one-sequence
-    // overload stores.
-    [[nodiscard]] bool initialize(int context, int max_chunk, int sequences, void* stream, std::string& error);
+    // overload stores. The kv4 flag applies to every sequence.
+    [[nodiscard]] bool initialize(int context, int max_chunk, int sequences, void* stream, std::string& error,
+                                  bool kv4 = false);
     // Reset the positions and short-conv histories of every sequence.
     [[nodiscard]] bool reset(std::string& error);
     // Reset one sequence, leaving every other sequence's state untouched.
@@ -142,11 +153,14 @@ public:
                                       const AttentionWeights& weights, AttentionInputs inputs,
                                       float* output, std::string& error, AttentionTrace* trace = nullptr);
 
-    // Host copy of everything this object carries across tokens: the FP16 K/V
-    // of every visit, the short-conv history of every visit, and the position
-    // counters. Used by the runtime's prompt-boundary snapshots, which let a
-    // later request restart from the end of an earlier prompt instead of
-    // prefilling it again.
+    // Host copy of everything this object carries across tokens: the K/V of
+    // every visit (FP16 rows, or four-bit rows on a compressed visit), the
+    // short-conv history of every visit, and the position counters. Used by the
+    // runtime's prompt-boundary snapshots, which let a later request restart
+    // from the end of an earlier prompt instead of prefilling it again.
+    //
+    // A compressed visit stores kKv4VectorBytes per row instead of the FP16
+    // row, and a snapshot carries exactly what the visit keeps.
     //
     // The size depends on how many positions the sequence has consumed. A
     // full-attention visit never wraps, so only its consumed rows are worth

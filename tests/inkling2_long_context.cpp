@@ -348,6 +348,12 @@ int main(int argc, char** argv) try {
         std::cout << "SKIP: set STRATA_INKLING2_GGUF and STRATA_INKLING2_LONG_GOLDENS\n";
         return 77;
     }
+    // A sanitized suite (tools/quiet) points these at /nonexistent: skip
+    // rather than fail on a fixture that is deliberately absent.
+    if (!fs::is_regular_file(model) || !fs::is_directory(root)) {
+        std::cout << "SKIP: " << model << " or " << root << " does not exist\n";
+        return 77;
+    }
     if (mode == "probe-llamacpp" || mode == "probe-fp32") {
         const Fixture fixture(root, "alice-3k", 3137, true);
         return run_probe(model, fixture, 1025, mode == "probe-fp32") ? 0 : 1;

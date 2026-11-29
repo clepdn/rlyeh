@@ -66,6 +66,10 @@ bool RuntimeDevice::forward_batch(const RuntimeWeights&, std::span<const int>, s
                                   std::span<const std::uint32_t>, std::span<float>, std::string& error) {
     return unavailable(error);
 }
+bool RuntimeDevice::forward_span(const RuntimeWeights&, int, std::span<const std::uint32_t>,
+                                 std::span<float>, const ResidualTrace&, std::string& error) {
+    return unavailable(error);
+}
 RuntimeProfile RuntimeDevice::profile() const noexcept { return {}; }
 void RuntimeDevice::clear_timings() noexcept {}
 std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noexcept {

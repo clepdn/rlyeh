@@ -19,7 +19,16 @@ struct RuntimeOptions {
     // token of up to eight of them at once (see Inkling2Runtime::decode_batch).
     // 1 is the single-sequence runtime every earlier path used.
     std::uint32_t sequences{1};
-    bool profile{};
+    // Visit-major prompt prefill page, in tokens: a whole number of chunks, or
+    // 0 to keep the chunked path. Every visit then runs over the whole page
+    // before the next visit starts, so one expert record read from host RAM
+    // serves `prefill_span` tokens instead of `chunk`. Only the residual
+    // streams cross a visit; attention and the loop scratch stay chunk-sized.
+    // The tile is the chunk, so both paths produce identical logits
+    // (docs/models/inkling2-prefill-span.md). The page is admitted against the
+    // VRAM budget with its fixed buffers, and the chunk used as its tile is the
+    // one the budget left.
+    std::uint32_t prefill_span{0};    bool profile{};
     // Keep the routed expert ids of the last forward chunk (last_routes()).
     bool record_routes{};
     // VRAM expert cache. Experts not resident are read from mapped pinned
@@ -46,6 +55,11 @@ struct RuntimeOptions {
     // than the budget is not kept, and the request then only reuses the live
     // sequence by exact extension.
     double snapshot_gib{2.0};
+    // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard
+    // rotated groups (inkling2_attention.hpp: initialize's kv4 flag) instead of
+    // exact FP16, in every sequence and in prompt-boundary snapshots too.
+    // Default off: exact FP16 KV.
+    bool kv4{false};
 };
 
 struct RuntimeProfile {
@@ -63,6 +77,9 @@ struct RuntimeProfile {
     std::uint64_t workspace_bytes{};      // temporary activations and sequence metadata, including short-conv
     std::uint64_t free_vram_bytes{};      // device-wide free memory after allocating the arena, at load
     std::uint32_t prefill_chunk_tokens{}; // selected maximum prefill chunk
+    // Visit-major page in tokens (0: the chunked path); always a whole number
+    // of the admitted chunk (docs/models/inkling2-prefill-span.md).
+    std::uint32_t prefill_page_tokens{};
     std::uint64_t pinned_expert_bytes{};
     std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
@@ -77,8 +94,10 @@ struct RuntimeProfile {
     double launch_ms{};                   // host time enqueueing forwards (before the final wait)
 };
 
-// Optional, synchronous host checkpoint of [chunk_tokens, hidden]. Visit is
-// -1 for embedding and final norm. Data is borrowed only during the callback.
+// Optional, synchronous host checkpoint of [tokens, hidden] for one tile of
+// the forward. Visit is -1 for embedding and final norm. `position` is the
+// absolute position of the tile's first row, so a visit-major page reports one
+// call per tile. Data is borrowed only during the callback.
 enum class ResidualStage { Embedding, Attention, Ffn, OutputNorm };
 using ResidualTrace = std::function<void(ResidualStage, int visit, int position,
                                          std::span<const float>)>;

@@ -1,6 +1,7 @@
 #include "test.hpp"
 
 #include "strata/models/inkling2/inkling2_attention.hpp"
+#include "strata/models/inkling2/inkling2_kv4.hpp"
 
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
 #include "strata/kernels/ggml_half.hpp"
@@ -87,7 +88,8 @@ struct MappedCheckpoint {
 
 std::filesystem::path fixture_path(const char* env, std::string_view suffix) {
     if (const char* p = std::getenv(env); p && *p) {
-        if (!std::filesystem::exists(p)) throw std::runtime_error(std::string(env) + " does not exist: " + p);
+        // A sanitized suite points this at /nonexistent; that is "no fixture".
+        if (!std::filesystem::exists(p)) SKIP(std::string(env) + " does not exist: " + p);
         return p;
     }
     if (const char* home = std::getenv("HOME")) {
@@ -682,10 +684,19 @@ void require_same_trace(const AttentionTrace& a, const AttentionTrace& b, int to
     require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width) * n, stream, at + "mix");
     require_same(a.history, b.history, static_cast<std::size_t>(3 * (2 * kv_width + emb)), stream, at + "history");
     REQUIRE(a.cache_slots == b.cache_slots);
+    REQUIRE((a.keys4 != nullptr) == (b.keys4 != nullptr));
     if (written > 0) {
-        const auto slots = static_cast<std::size_t>(std::min(written, a.cache_slots)) * kv_width;
-        require_same(a.keys, b.keys, slots, stream, at + "keys");
-        require_same(a.values, b.values, slots, stream, at + "values");
+        const auto slots = static_cast<std::size_t>(std::min(written, a.cache_slots));
+        if (a.keys4 != nullptr) {
+            // A compressed visit keeps four-bit rows instead of FP16.
+            const auto bytes = slots * static_cast<std::size_t>(kAttentionKvHeads) * kKv4VectorBytes;
+            require_same(a.keys4, b.keys4, bytes, stream, at + "keys4");
+            require_same(a.values4, b.values4, bytes, stream, at + "values4");
+        } else {
+            const auto elements = slots * kv_width;
+            require_same(a.keys, b.keys, elements, stream, at + "keys");
+            require_same(a.values, b.values, elements, stream, at + "values");
+        }
     }
 }
 
@@ -723,7 +734,7 @@ void require_sequence_step(Inkling2Attention& shared, Inkling2Attention& alone, 
 // sequences (and different visits) interleave in any order. Every step must be
 // bit-identical to the same sequence driven alone through its own object,
 // which is also the batch=1 bit-identity claim for the sequence axis.
-void check_sequence_axis() {
+void check_sequence_axis(bool kv4) {
     constexpr int count = 3;
     constexpr int context = 1216;
     constexpr int max_chunk = 64;
@@ -738,11 +749,11 @@ void check_sequence_axis() {
     std::string error;
 
     Inkling2Attention shared;
-    require_ok(shared.initialize(context, max_chunk, count, stream.handle, error), error);
+    require_ok(shared.initialize(context, max_chunk, count, stream.handle, error, kv4), error);
     std::array<std::unique_ptr<Inkling2Attention>, count> alone;
     for (auto& one : alone) {
         one = std::make_unique<Inkling2Attention>();
-        require_ok(one->initialize(context, max_chunk, stream.handle, error), error);
+        require_ok(one->initialize(context, max_chunk, stream.handle, error, kv4), error);
     }
     DeviceBytes input(3U * emb * static_cast<std::size_t>(max_chunk) * sizeof(float));
     DeviceBytes out_shared(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
@@ -781,7 +792,7 @@ void check_sequence_axis() {
     // behave like a fresh object, and its neighbours must not notice.
     require_ok(shared.reset(1, error), error);
     Inkling2Attention fresh;
-    require_ok(fresh.initialize(context, max_chunk, stream.handle, error), error);
+    require_ok(fresh.initialize(context, max_chunk, stream.handle, error, kv4), error);
     for (std::size_t v = 0; v < 2; ++v) {
         SequenceStep restarted{1, visits[v], static_cast<int>(v), chunk[1], chunk[1], 0};
         require_sequence_step(shared, fresh, weights[v], restarted, chunk[1], (visits[v] + 1) % 6 == 0, true, input,
@@ -815,7 +826,7 @@ void check_sequence_axis() {
 // A batched decode step advances one token of each of several sequences in one
 // call per visit. Every row must be bit-identical to a separate one-token
 // forward on that sequence, at its own position, in its own KV ring.
-void check_batched_decode() {
+void check_batched_decode(bool kv4) {
     constexpr int count = 3;
     constexpr int context = 1200;
     constexpr int max_chunk = 64;
@@ -827,11 +838,11 @@ void check_batched_decode() {
     std::string error;
 
     Inkling2Attention batched;
-    require_ok(batched.initialize(context, max_chunk, count, stream.handle, error), error);
+    require_ok(batched.initialize(context, max_chunk, count, stream.handle, error, kv4), error);
     std::array<std::unique_ptr<Inkling2Attention>, count> alone;
     for (auto& one : alone) {
         one = std::make_unique<Inkling2Attention>();
-        require_ok(one->initialize(context, max_chunk, stream.handle, error), error);
+        require_ok(one->initialize(context, max_chunk, stream.handle, error, kv4), error);
     }
     DeviceBytes input(3U * emb * static_cast<std::size_t>(max_chunk) * sizeof(float));
     DeviceBytes out_batched(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
@@ -1140,7 +1151,7 @@ TEST_CASE("Inkling 2 CUDA attention: a host state snapshot restores an exact pre
 TEST_CASE("Inkling 2 CUDA attention: sequences interleaved in one object are bit-identical to separate objects") {
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
-    check_sequence_axis();
+    check_sequence_axis(false);
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif
@@ -1149,7 +1160,25 @@ TEST_CASE("Inkling 2 CUDA attention: sequences interleaved in one object are bit
 TEST_CASE("Inkling 2 CUDA attention: a batched decode step is bit-identical to per-sequence one-token steps") {
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
-    check_batched_decode();
+    check_batched_decode(false);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: compressed sequences interleaved in one object match separate objects") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_sequence_axis(true);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: a compressed batched decode step is bit-identical to one-token steps") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_batched_decode(true);
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif
