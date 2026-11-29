@@ -54,6 +54,16 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte>, int, std::strin
 bool RuntimeDevice::restore_sequence(std::span<const std::byte>, int, int, std::string& error) {
     return unavailable(error);
 }
+// No CUDA means no state to write or mount; reporting zero bytes keeps a
+// cartridge directory from being planned against a runtime that cannot use it.
+bool RuntimeDevice::kv4() const noexcept { return false; }
+std::size_t RuntimeDevice::cartridge_bytes(int, bool) const noexcept { return 0U; }
+bool RuntimeDevice::save_cartridge(std::span<std::byte>, int, int, int, bool, std::string& error) {
+    return unavailable(error);
+}
+bool RuntimeDevice::mount_cartridge(std::span<const std::byte>, int, int, int, bool, std::string& error) {
+    return unavailable(error);
+}
 bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uint32_t>,
                             std::span<float>, const ResidualTrace&, std::string& error) {
     return unavailable(error);

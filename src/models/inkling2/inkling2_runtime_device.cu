@@ -1,5 +1,7 @@
 #include "inkling2_runtime_device.hpp"
 
+#include "strata/models/inkling2/inkling2_cartridge.hpp"
+
 #include "strata/models/inkling2/inkling2_kv4.hpp"
 
 #include "strata/kernels/ggml_q8_0.hpp"
@@ -1327,6 +1329,84 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position
     }
     if (!ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) return false;
     s.positions[static_cast<std::size_t>(sequence)] = static_cast<std::uint32_t>(position);
+    error.clear();
+    return true;
+}
+
+
+bool RuntimeDevice::kv4() const noexcept {
+    return state_ && state_->attention && state_->attention->kv4();
+}
+
+std::size_t RuntimeDevice::cartridge_bytes(int tokens, bool rings) const noexcept {
+    if (!state_ || !state_->attention || tokens <= 0) return 0U;
+    return state_->attention->cartridge_bytes(tokens, rings);
+}
+
+bool RuntimeDevice::save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                   bool rings, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before saving a cartridge";
+        return false;
+    }
+    auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences || tokens <= 0 || out.size() != cartridge_bytes(tokens, rings)) {
+        error = "Inkling 2: cartridge buffer has the wrong size for this span";
+        return false;
+    }
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    if (!s.attention->save_cartridge(out, sequence, prefix, tokens, rings, error)) return false;
+    if (!rings) {
+        error.clear();
+        return true;
+    }
+    const auto layout = cartridge_state_layout(static_cast<std::uint32_t>(tokens),
+                                               CartridgeGeometry{kv4(), rings});
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    for (int v = 0; v < kAttentionVisits; ++v) {
+        const auto* source = s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps;
+        auto* destination = out.data() + layout.ffn_off + static_cast<std::size_t>(v) * taps * sizeof(float);
+        if (!ok(cudaMemcpyAsync(destination, source, taps * sizeof(float), cudaMemcpyDeviceToHost, s.stream),
+                "copy FFN conv history into the cartridge", error)) return false;
+    }
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for the cartridge FFN copy", error)) return false;
+    error.clear();
+    return true;
+}
+
+bool RuntimeDevice::mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                    bool rings, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before mounting a cartridge";
+        return false;
+    }
+    auto& s = *state_;
+    // The attention object owns the context capacity, so it validates at + tokens.
+    if (sequence < 0 || sequence >= s.sequences || tokens <= 0 || at < 0 ||
+        in.size() != cartridge_bytes(tokens, rings)) {
+        error = "Inkling 2: a mounted cartridge needs a valid span and a matching buffer";
+        return false;
+    }
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    if (!s.attention->mount_cartridge(in, sequence, tokens, at, rings, error)) return false;
+    // The next forward starts at the end of the mounted span, exactly as after
+    // restore_sequence: forward_sequence refuses a position that disagrees with
+    // this counter.
+    s.positions[static_cast<std::size_t>(sequence)] = static_cast<std::uint32_t>(at + tokens);
+    if (!rings) {
+        error.clear();
+        return true;
+    }
+    const auto layout = cartridge_state_layout(static_cast<std::uint32_t>(tokens),
+                                               CartridgeGeometry{kv4(), rings});
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    for (int v = 0; v < kAttentionVisits; ++v) {
+        auto* destination = s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps;
+        const auto* source = in.data() + layout.ffn_off + static_cast<std::size_t>(v) * taps * sizeof(float);
+        if (!ok(cudaMemcpyAsync(destination, source, taps * sizeof(float), cudaMemcpyHostToDevice, s.stream),
+                "copy FFN conv history out of the cartridge", error)) return false;
+    }
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for the cartridge FFN mount", error)) return false;
     error.clear();
     return true;
 }

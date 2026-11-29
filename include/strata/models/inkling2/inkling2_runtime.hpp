@@ -131,6 +131,21 @@ public:
     // invalid afterwards until the next append.
     [[nodiscard]] ValidationResult restore_sequence(std::span<const std::byte> in,
                                                     std::uint32_t position);
+    // --- KV cartridges (docs/models/inkling2-cartridges.md) -----------------
+    // A cartridge is the state of a span (full-attention rows, sliding window,
+    // short-conv and FFN post-conv histories) in the chunk-free cartridge
+    // layout, so it can be pasted at a position other than the one it was built
+    // at. save_cartridge() writes the span that ends at position(): `prefix`
+    // tokens came before it, `tokens` are the span. mount_cartridge() places a
+    // span at `at`, which the slot must be at, and leaves logits invalid; the
+    // `rings` flag is implied by the buffer's size. A rows-only cartridge
+    // (rings == false) leaves the sliding and conv state alone, so the caller
+    // must prefill at least a window of live tokens after it before decoding.
+    [[nodiscard]] std::uint64_t cartridge_bytes(std::uint32_t tokens, bool rings) const noexcept;
+    [[nodiscard]] ValidationResult save_cartridge(std::span<std::byte> out, std::uint32_t prefix,
+                                                  std::uint32_t tokens, bool rings) const;
+    [[nodiscard]] ValidationResult mount_cartridge(int slot, std::span<const std::byte> in,
+                                                   std::uint32_t tokens, std::uint32_t at);
 
     [[nodiscard]] std::span<const float> logits() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
