@@ -88,7 +88,8 @@ struct MappedCheckpoint {
 
 std::filesystem::path fixture_path(const char* env, std::string_view suffix) {
     if (const char* p = std::getenv(env); p && *p) {
-        if (!std::filesystem::exists(p)) throw std::runtime_error(std::string(env) + " does not exist: " + p);
+        // A sanitized suite points this at /nonexistent; that is "no fixture".
+        if (!std::filesystem::exists(p)) SKIP(std::string(env) + " does not exist: " + p);
         return p;
     }
     if (const char* home = std::getenv("HOME")) {
