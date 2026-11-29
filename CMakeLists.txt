@@ -641,6 +641,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_batch_host.cpp
         tests/test_inkling2_batch.cpp
         tests/test_inkling2_spec.cpp
+        tests/test_inkling2_spec_plan.cpp
         tests/test_inkling2_mtp_reference.cpp
         tests/test_inkling2_mtp.cpp
         tests/test_inkling2_mtp_device.cpp

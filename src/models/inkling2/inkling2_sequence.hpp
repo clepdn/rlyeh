@@ -355,7 +355,7 @@ template <class Runtime>
 struct SpeculationPlan {
     static constexpr int kMaximum = 7;         // drafts() of the block geometry
     static constexpr int kCalibration = 4;     // plain appends before the first block
-    static constexpr int kProbeTokens = 64;    // plain appends before retrying
+    static constexpr int kProbeTokens = 128;   // plain appends before retrying
     static constexpr double kBackOff = 0.97;   // a block this much worse is waste
     static constexpr double kGrow = 1.10;      // a full block this much better grows
 

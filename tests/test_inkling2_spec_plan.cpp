@@ -1,0 +1,163 @@
+#include "test.hpp"
+
+#include "../src/models/inkling2/inkling2_sequence.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <vector>
+
+// The speculative draft width (SpeculationPlan in inkling2_sequence.hpp) is host
+// code: it decides, from measured rates, how many drafts a block proposes and
+// when to fall back to plain appends. These cases drive it with synthetic timings
+// so the "never worse than plain decode" property is checked without a model.
+namespace {
+
+using namespace strata::inkling2;
+
+// A cost model with the shape measured on the RTX 2080 SUPER (one decode step
+// 31.5 ms; a verify of n rows 16.1 + 15.4 n ms, which is 31.5 / 52.8 / 88.6 / 139
+// for 1 / 2 / 4 / 8 rows) and a 9 ms draft.
+struct Timing {
+    double decode_ms{31.5};
+    double draft_ms{9.0};
+    double verify_fixed_ms{16.1};
+    double verify_row_ms{15.4};
+
+    [[nodiscard]] double verify_ms(int rows) const noexcept {
+        return verify_fixed_ms + verify_row_ms * static_cast<double>(rows);
+    }
+};
+
+struct Run {
+    std::size_t tokens{};
+    double elapsed_ms{};
+};
+
+// Decodes `tokens` tokens through the plan, `landed_of` deciding how many of a
+// block's proposals the target accepts (it is called with the proposal count).
+template <typename Landed>
+Run simulate(SpeculationPlan plan, const Timing& timing, std::size_t tokens, Landed landed_of) {
+    Run run;
+    while (run.tokens < tokens) {
+        const auto remaining = static_cast<std::uint32_t>(tokens - run.tokens);
+        const int proposable = plan.drafts(static_cast<int>(run.tokens), remaining + 1);
+        if (proposable == 0) {
+            run.elapsed_ms += timing.decode_ms;
+            run.tokens += 1;
+            plan.observe_plain(timing.decode_ms);
+            continue;
+        }
+        const int landed = std::min<int>(proposable, landed_of(proposable, run.tokens));
+        const double spent = timing.draft_ms + timing.verify_ms(proposable + 1);
+        run.elapsed_ms += spent;
+        run.tokens += static_cast<std::size_t>(1 + landed);
+        plan.observe_block(proposable, landed, timing.draft_ms, timing.verify_ms(proposable + 1), 0.0);
+    }
+    return run;
+}
+
+}  // namespace
+
+TEST_CASE("Inkling 2 speculation plan calibrates a plain decode step first") {
+    SpeculationPlan plan;
+    const Timing timing;
+    // Nothing is proposed before the calibration appends have measured a plain
+    // step: a block is only worth it if the rate it must beat is known.
+    REQUIRE(plan.drafts(0, 64U) == 0);
+    for (int i = 0; i < SpeculationPlan::kCalibration - 1; ++i) {
+        plan.observe_plain(timing.decode_ms);
+        REQUIRE(plan.drafts(0, 64U) == 0);
+    }
+    plan.observe_plain(timing.decode_ms);
+    REQUIRE(plan.drafts(0, 64U) == 2);
+    REQUIRE(std::abs(plan.plain_ms - timing.decode_ms) < 1e-9);
+}
+
+TEST_CASE("Inkling 2 speculation plan backs off to plain appends and probes again") {
+    SpeculationPlan plan;
+    const Timing timing;
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms);
+    REQUIRE(plan.drafts(0, 256U) == 2);
+    // A block that lands nothing costs 1 token for the draft plus a three-row
+    // verify: worse than one plain append, so the width goes to zero.
+    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    REQUIRE(plan.drafts(0, 256U) == 0);
+    // Plain appends accumulate until the probe, which retries with two drafts.
+    for (int i = 0; i < SpeculationPlan::kProbeTokens - 1; ++i) {
+        plan.observe_plain(timing.decode_ms);
+        REQUIRE(plan.drafts(0, 256U) == 0);
+    }
+    plan.observe_plain(timing.decode_ms);
+    REQUIRE(plan.drafts(0, 256U) == 2);
+}
+
+TEST_CASE("Inkling 2 speculation plan grows on full blocks and stops at the block size") {
+    SpeculationPlan plan;
+    const Timing timing;
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms);
+    // A drafter that lands every draft: each block is faster per token, so the
+    // width climbs by one per full block and never past the block geometry.
+    int last = plan.drafts(0, 4096U);
+    for (int i = 0; i < 16; ++i) {
+        const int proposed = plan.drafts(0, 4096U);
+        plan.observe_block(proposed, proposed, timing.draft_ms, timing.verify_ms(proposed + 1), 0.0);
+        const int grown = plan.drafts(0, 4096U);
+        REQUIRE(grown >= last);
+        REQUIRE(grown <= SpeculationPlan::kMaximum);
+        last = grown;
+    }
+    REQUIRE(plan.drafts(0, 4096U) == SpeculationPlan::kMaximum);
+    REQUIRE(std::abs(plan.acceptance - 1.0) < 1e-6);
+}
+
+TEST_CASE("Inkling 2 speculation plan never proposes past the context or a split band") {
+    SpeculationPlan plan;
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(30.0);
+    for (int i = 0; i < 8; ++i) plan.observe_block(7, 7, 9.0, 130.0, 0.0);
+    REQUIRE(plan.drafts(0, 4096U) == SpeculationPlan::kMaximum);
+    // The last rows of a prompt: `remaining + 1` is what the caller passes, and a
+    // block must not propose more drafts than there are tokens left to emit.
+    REQUIRE(plan.drafts(0, 1U) == 0);
+    REQUIRE(plan.drafts(0, 3U) == 2);
+    // A verify must not straddle a multiple of 8192 positions (the full-attention
+    // split shape changes there), so the block shrinks as it approaches one.
+    REQUIRE(plan.drafts(8191, 4096U) == 0);
+    REQUIRE(plan.drafts(8189, 4096U) == 2);
+    REQUIRE(plan.drafts(8192, 4096U) == SpeculationPlan::kMaximum);
+}
+
+TEST_CASE("Inkling 2 speculation plan is never much worse than plain decode") {
+    const Timing timing;
+    // A drafter that lands nothing at all: the plan must find its way back to
+    // plain appends and stay near plain cost (the calibration and one probe are
+    // the only waste).
+    const std::size_t tokens = 400;
+    const Run plain_only = simulate(SpeculationPlan{}, timing, tokens, [](int, std::size_t) { return 0; });
+    const double plain_ms = static_cast<double>(tokens) * timing.decode_ms;
+    std::cout << "  dead drafter: " << plain_only.elapsed_ms << " ms vs plain " << plain_ms << " ms ("
+              << (plain_only.elapsed_ms / plain_ms) << "x)\n";
+    REQUIRE(plain_only.elapsed_ms < plain_ms * 1.03);
+
+    // A drafter that lands everything: the block rate has to beat plain decode by
+    // a wide margin, or the plan would be pointless.
+    const Run perfect = simulate(SpeculationPlan{}, timing, tokens,
+                                [](int proposed, std::size_t) { return proposed; });
+    std::cout << "  perfect drafter: " << perfect.elapsed_ms << " ms vs plain " << plain_ms << " ms ("
+              << (plain_ms / perfect.elapsed_ms) << "x faster)\n";
+    REQUIRE(perfect.elapsed_ms < plain_ms * 0.75);
+
+    // Half of the drafts land: at the measured costs that is about break-even, so
+    // the plan may settle at a small width or fall back; either way it must not
+    // cost much more than plain.
+    const Run half = simulate(SpeculationPlan{}, timing, tokens,
+                             [](int proposed, std::size_t at) {
+                                 int landed = 0;
+                                 for (int i = 0; i < proposed; ++i) landed += ((at + static_cast<std::size_t>(i)) % 2U) == 0U ? 1 : 0;
+                                 return landed;
+                             });
+    std::cout << "  half landing: " << half.elapsed_ms << " ms vs plain " << plain_ms << " ms ("
+              << (plain_ms / half.elapsed_ms) << "x)\n";
+    REQUIRE(half.elapsed_ms < plain_ms * 1.03);
+}

@@ -162,12 +162,16 @@ plain decode by more than one exploration step:
 - a block below `kBackOff` (0.97x) of the plain rate drops the width by two and
   reaches 0 if it was 3 or less, which switches the loop to plain appends;
 - a *full* block (`k == drafts`) above `kGrow` (1.10x) adds one draft, up to 7;
-- while the width is 0 every `kProbeTokens` (64) plain appends retry with two
+- while the width is 0 every `kProbeTokens` (128) plain appends retry with two
   drafts, so a prompt (or a phase of one) the drafter can help with is not lost
   to an earlier bad stretch.
 
-Only the first probe of a turn costs anything: dropping to 0 happens after a
-worse-than-plain block, and each block it wastes is bounded by its own width.
+The only unavoidable waste is the probes: one wasted block per 128 plain
+appends, which is a 1% tax on a drafter that never lands. `-fsanitize` free
+`tests/test_inkling2_spec_plan.cpp` drives the plan with the measured cost model
+(31.5 ms decode, 16.1 + 15.4 n ms verify, 9 ms draft) and asserts that a drafter
+which lands nothing stays within 3% of plain decode and one that lands
+everything is at least 1.3x faster.
 
 ## State rollback
 
