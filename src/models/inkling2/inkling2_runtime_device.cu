@@ -746,8 +746,11 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     auto& s = *state_;
     const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
-    // Fail closed on a partition that would move: a page must start on a tile
-    // boundary, and a page is a whole number of tiles except for the tail.
+    // Fail closed on a partition that would move. A page from any chunk-aligned
+    // start keeps the chunked boundaries (both paths step by chunk from the
+    // current position), so this is deliberately strict: a caller that appends
+    // one token and then a page is refused here rather than reasoned about.
+    // The executor appends one prompt then one-token decodes, so it never is.
     if (s.span <= 0 || tokens <= 1 || tokens > s.span || position < 0 || position % s.chunk != 0) {
         error = "Inkling 2: a prefill page must hold 2.." + std::to_string(s.span) +
                 " tokens from a chunk-aligned position";
@@ -842,17 +845,17 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
                 k = q + s.stride;
                 val = k + s.stride;
             }
-            if (!s.mark(ev.attention_begin, error) ||
+            // The visit's timing spans are recorded once: before its first
+            // tile and after its last one, so attention_ms covers the visit's
+            // whole tile loop. Reading an event pair before the stream has
+            // reached it would fail with cudaErrorNotReady, so every sum
+            // happens after the synchronize at the end of this call.
+            const bool first_tile = offset == 0;
+            const bool last_tile = offset + n == tokens;
+            if ((first_tile && !s.mark(ev.attention_begin, error)) ||
                 !s.attention->forward(v, position + offset, n, l.attention, {q, k, val}, s.attn_out, error) ||
-                !s.mark(ev.attention_end, error)) {
+                (last_tile && !s.mark(ev.attention_end, error))) {
                 error = "Inkling 2 attention visit " + std::to_string(v) + ": " + error;
-                return false;
-            }
-            // The visit has as many attention spans as it has tiles, so the
-            // per-tile pairs are summed here instead of once per visit.
-            if (s.profiling &&
-                ((offset == 0 && !s.sum(s.totals.pre_attention_ms, ev.visit_begin, ev.attention_begin, error)) ||
-                 !s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error))) {
                 return false;
             }
             if (block_start) {
@@ -886,7 +889,6 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
         MoeExpertAccess experts = l.experts;
         experts.selected = s.selected;
         if (!s.mark(ev.moe_begin, error) ||
-            (s.profiling && !s.sum(s.totals.pre_moe_ms, ev.attention_end, ev.moe_begin, error)) ||
             !moe_route(l.router, s.ffn_input, tokens, moe, {}, s.stream, error)) {
             error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
             return false;
@@ -952,13 +954,14 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     if (!logits.empty()) std::memcpy(logits.data(), s.logits_host, logits.size_bytes());
     s.routes.assign(s.routes_host, s.routes_host + static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
     if (s.profiling) {
-        // attention_ms, pre_attention_ms and pre_moe_ms are already summed per
-        // tile above; the visit-wide spans are summed here.
         if (!s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
         for (const auto& ev : s.visit_events) {
-            if (!s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
+            if (!s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error) ||
+                !s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
                 !s.sum(s.totals.projection_ms, ev.project_begin, ev.project_end, error) ||
-                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error)) return false;
+                !s.sum(s.totals.gather_ms, ev.gather_begin, ev.project_end, error) ||
+                !s.sum(s.totals.pre_attention_ms, ev.visit_begin, ev.attention_begin, error) ||
+                !s.sum(s.totals.pre_moe_ms, ev.attention_end, ev.moe_begin, error)) return false;
         }
     }
     return true;
