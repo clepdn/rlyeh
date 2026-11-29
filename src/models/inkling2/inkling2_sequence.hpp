@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <new>
 #include <random>
 #include <span>
 #include <string>
@@ -87,6 +88,87 @@ private:
     bool live_{};
 };
 
+// At most one host snapshot of the state at the end of the last request's
+// prompt.
+//
+// Extension-alone reuse (SequenceLedger) requires the next prompt to reproduce
+// the generated tokens as well, which a client rarely does: it replays its own
+// history, drops or normalizes the reasoning, re-renders tool-call arguments
+// with sorted keys, and re-tokenizes the text. The end of the request's prompt is
+// the one boundary the client cannot rewrite, so the state there is worth
+// keeping: when the next prompt starts with that prompt but not with everything
+// the sequence consumed, the snapshot is restored and only the client's version
+// of the suffix is prefilled.
+//
+// One snapshot, capped by bytes: at the shipping 2048-token context the state of
+// a sequence is a few hundred MiB, so two are a rounding error in host RAM but a
+// whole extra generation is not.
+class PromptSnapshot {
+public:
+    // `maximum_bytes` 0 disables capture; a state larger than it is not kept.
+    explicit PromptSnapshot(std::size_t maximum_bytes = 0U)
+        : maximum_bytes_(maximum_bytes) {}
+
+    [[nodiscard]] bool live() const noexcept { return live_; }
+    [[nodiscard]] std::span<const std::uint32_t> prompt() const noexcept { return prompt_; }
+    [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return bytes_; }
+
+    // The tokens `prompt` must extend for the snapshot to be usable, and the
+    // number of them.
+    [[nodiscard]] std::size_t reusable(std::span<const std::uint32_t> prompt) const noexcept {
+        return live_ ? incremental_kv_prefix_tokens(prompt_, prompt) : 0U;
+    }
+
+    void clear() noexcept {
+        live_ = false;
+        prompt_.clear();
+        bytes_.clear();
+    }
+
+    // Capture the sequence's state as it stands right after `prompt` was
+    // consumed. Failure (a runtime without snapshot support, or a state over the
+    // budget) leaves the snapshot empty rather than half-written; the caller
+    // keeps working with extension-alone reuse.
+    template <class Runtime>
+    void capture(Runtime& runtime, std::span<const std::uint32_t> prompt) {
+        clear();
+        if (maximum_bytes_ == 0U) return;
+        const auto bytes = static_cast<std::size_t>(runtime.sequence_state_bytes());
+        if (bytes == 0U || bytes > maximum_bytes_) return;
+        try {
+            bytes_.resize(bytes);
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        if (!runtime.save_sequence(bytes_).ok()) {
+            clear();
+            return;
+        }
+        prompt_.assign(prompt.begin(), prompt.end());
+        live_ = true;
+    }
+
+    // Put the runtime back at the end of the snapshotted prompt. A runtime that
+    // refuses leaves the snapshot cleared, so the caller must fall back to a
+    // full prefill rather than trust an unknown state.
+    template <class Runtime>
+    bool restore(Runtime& runtime) {
+        if (!live_) return false;
+        const auto position = static_cast<std::uint32_t>(prompt_.size());
+        if (!runtime.restore_sequence(bytes_, position).ok()) {
+            clear();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    std::size_t maximum_bytes_{};
+    std::vector<std::byte> bytes_;
+    std::vector<std::uint32_t> prompt_;
+    bool live_{};
+};
+
 // The chat protocol's view of a token stream, so the loop below needs no
 // tokenizer object: which tokens end a turn, which ones the text stream
 // suppresses without tools, and how a token decodes.
@@ -113,23 +195,42 @@ struct SequencePresentation {
 // position.
 template <class Runtime>
 [[nodiscard]] GenerationResult generate_sequence(
-    Runtime& runtime, SequenceLedger& ledger, std::span<const std::uint32_t> prompt,
-    const GenerationOptions& options, const SequencePresentation& presentation,
-    bool continuation_enabled, const TokenStreamCallback& on_token) {
+    Runtime& runtime, SequenceLedger& ledger, PromptSnapshot& snapshot,
+    std::span<const std::uint32_t> prompt, const GenerationOptions& options,
+    const SequencePresentation& presentation, bool continuation_enabled,
+    const TokenStreamCallback& on_token) {
     using Clock = std::chrono::steady_clock;
     GenerationResult result;
     result.prompt_token_ids.assign(prompt.begin(), prompt.end());
     result.metrics.prompt_tokens = prompt.size();
     if (options.maximum_new_tokens == 0) return result;
 
-    const auto reused = continuation_enabled ? ledger.prefill_offset(prompt) : 0U;
     const auto prefill_started = Clock::now();
-    auto checked = reused == 0U ? runtime.reset() : ValidationResult{};
-    if (checked.ok()) checked = runtime.append(prompt.subspan(reused));
+    // Fast path: the live sequence already holds an exact prefix of this prompt.
+    auto reused = continuation_enabled ? ledger.prefill_offset(prompt) : 0U;
+    ValidationResult checked;
+    if (reused != 0U) {
+        checked = runtime.append(prompt.subspan(reused));
+    } else {
+        // Second chance: restart from the end of the previous request's prompt,
+        // which is the boundary the client cannot rewrite, and prefill the
+        // client's own version of everything after it.
+        if (continuation_enabled) reused = snapshot.reusable(prompt);
+        if (reused != 0U && snapshot.restore(runtime)) {
+            checked = runtime.append(prompt.subspan(reused));
+        } else {
+            reused = 0U;
+            snapshot.clear();
+            checked = runtime.reset();
+            if (checked.ok()) checked = runtime.append(prompt);
+        }
+    }
     if (!checked.ok()) {
         // A failed append (or a refused reset) leaves the runtime's state
-        // unknown, so the next request may not extend it.
+        // unknown, so the next request may neither extend it nor restart from
+        // the snapshot.
         ledger.invalidate();
+        snapshot.clear();
         result.errors = std::move(checked.errors);
         return result;
     }
@@ -139,6 +240,8 @@ template <class Runtime>
     result.metrics.incremental_kv_continuation = reused != 0U;
     result.metrics.prefill_seconds =
         std::chrono::duration<double>(Clock::now() - prefill_started).count();
+    // The end of this request's prompt is the boundary worth keeping.
+    snapshot.capture(runtime, prompt);
 
     const auto decode_started = Clock::now();
     StopSequenceBuffer output(options.stop);

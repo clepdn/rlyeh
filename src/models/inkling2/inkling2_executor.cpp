@@ -56,6 +56,13 @@ public:
         }
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;
+        // One prompt-boundary snapshot, if the sequence state fits the host
+        // budget (STRATA_INKLING2_SNAPSHOT_GIB; 0 disables it).
+        const auto budget = static_cast<std::size_t>(
+            options.snapshot_gib * 1024.0 * 1024.0 * 1024.0);
+        const auto state_bytes = static_cast<std::size_t>(runtime_.sequence_state_bytes());
+        snapshot_ = inkling2::PromptSnapshot(state_bytes != 0U && state_bytes <= budget
+                                                 ? state_bytes : 0U);
         // A fresh runtime holds no history, whatever the previous executor did.
         ledger_.invalidate();
         continuation_ = cfg.enable_incremental_kv_continuation;
@@ -99,7 +106,7 @@ public:
         // The request keeps whatever this sequence already holds when its whole
         // prompt is an exact extension of it; see inkling2_sequence.hpp.
         auto presentation = presentation_for(options);
-        return inkling2::generate_sequence(runtime_, ledger_, encoded.value, options,
+        return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
                                            presentation, continuation_, on_token);
     }
 
@@ -127,6 +134,9 @@ private:
     // What this sequence has consumed, so the next request can prefill only its
     // suffix. Reset by initialize(); never shared between executors.
     inkling2::SequenceLedger ledger_;
+    // The state at the end of the last request's prompt, for a client that
+    // replays its own history rather than the model's tokens.
+    inkling2::PromptSnapshot snapshot_;
     bool continuation_{true};
     std::uint32_t context_{};
 };

@@ -55,8 +55,41 @@ public:
 
     [[nodiscard]] std::span<const float> logits() const noexcept { return logits_; }
 
+    // Prompt-boundary snapshot support: the fake's whole state is its consumed
+    // token vector, so a snapshot is a copy of it.
+    [[nodiscard]] std::uint64_t sequence_state_bytes() const noexcept { return sizeof(std::uint32_t); }
+    strata::ValidationResult save_sequence(std::span<std::byte> out) {
+        strata::ValidationResult result;
+        if (out.size() != sizeof(std::uint32_t)) {
+            result.errors.emplace_back("wrong snapshot size");
+            return result;
+        }
+        ++saves_;
+        return result;
+    }
+    strata::ValidationResult restore_sequence(std::span<const std::byte> in,
+                                              std::uint32_t position) {
+        strata::ValidationResult result;
+        if (in.size() != sizeof(std::uint32_t) || position > consumed_.size()) {
+            result.errors.emplace_back("bad restore");
+            return result;
+        }
+        if (fail_next_restore_) {
+            fail_next_restore_ = false;
+            result.errors.emplace_back("simulated restore failure");
+            return result;
+        }
+        consumed_.resize(position);
+        recompute_logits();
+        ++restores_;
+        return result;
+    }
+
     // Test controls and observations.
     void fail_next_append() noexcept { fail_next_append_ = true; }
+    void fail_next_restore() noexcept { fail_next_restore_ = true; }
+    [[nodiscard]] int saves() const noexcept { return saves_; }
+    [[nodiscard]] int restores() const noexcept { return restores_; }
     [[nodiscard]] std::vector<std::uint32_t> consumed() const { return consumed_; }
     [[nodiscard]] const std::vector<std::vector<std::uint32_t>>& appends() const noexcept {
         return appends_;
@@ -84,7 +117,10 @@ private:
     std::vector<std::vector<std::uint32_t>> appends_;
     std::vector<float> logits_;
     int resets_{};
+    int saves_{};
+    int restores_{};
     bool fail_next_append_{};
+    bool fail_next_restore_{};
 };
 
 SequencePresentation presentation() {
@@ -130,10 +166,20 @@ strata::GenerationResult run(FakeRuntime& runtime, SequenceLedger& ledger,
                              const std::vector<std::uint32_t>& prompt,
                              std::uint32_t maximum_new_tokens, bool continuation = true,
                              const GenerationOptions* overrides = nullptr) {
+    PromptSnapshot none;
     const auto options =
         overrides != nullptr ? *overrides : options_for(maximum_new_tokens);
-    return generate_sequence(runtime, ledger, prompt, options, presentation(),
+    return generate_sequence(runtime, ledger, none, prompt, options, presentation(),
                              continuation, kNoStream);
+}
+
+// Same, with a prompt-boundary snapshot carried between calls.
+strata::GenerationResult run_with_snapshot(FakeRuntime& runtime, SequenceLedger& ledger,
+                                          PromptSnapshot& snapshot,
+                                          const std::vector<std::uint32_t>& prompt,
+                                          std::uint32_t maximum_new_tokens) {
+    return generate_sequence(runtime, ledger, snapshot, prompt, options_for(maximum_new_tokens),
+                             presentation(), true, kNoStream);
 }
 
 }  // namespace
@@ -356,4 +402,131 @@ TEST_CASE("Inkling2 prefix continuation leaves the same state as a full prefill"
     REQUIRE(reused_result.text == fresh_result.text);
     REQUIRE(reused_result.metrics.reused_prompt_tokens.value_or(0U) == consumed.size());
     REQUIRE(fresh_result.metrics.reused_prompt_tokens.value_or(99U) == 0U);
+}
+
+TEST_CASE("Inkling2 prompt snapshot restarts from the prompt boundary, not the generated tokens") {
+    // The case this exists for: the client replays its own history and
+    // normalizes the reasoning away, so the new prompt is an extension of the
+    // previous *prompt* but not of what the runtime consumed while generating.
+    FakeRuntime runtime;
+    SequenceLedger ledger;
+    PromptSnapshot snapshot(sizeof(std::uint32_t));
+    const auto first = tokens({10U, 11U, 12U});
+    const auto first_result = run_with_snapshot(runtime, ledger, snapshot, first, 2U);
+    REQUIRE(first_result.ok());
+    REQUIRE(snapshot.live());
+    REQUIRE(runtime.saves() >= 1);
+    REQUIRE(!snapshot.reusable(first));   // identical prompt is not an extension
+
+    // The consumed state has advanced past the prompt; the snapshot has not.
+    REQUIRE(ledger.consumed().size() == first.size() + 1U);
+    const auto snapshot_position = snapshot.prompt().size();
+    REQUIRE(snapshot_position == first.size());
+
+    runtime.clear_appends();
+    const auto second = with(first, {40U, 41U});
+    const auto second_result = run_with_snapshot(runtime, ledger, snapshot, second, 1U);
+    REQUIRE(second_result.ok());
+    REQUIRE(runtime.restores() == 1);
+    REQUIRE(runtime.resets() == 1);                        // only the first request reset
+    REQUIRE(runtime.first_append() == tokens({40U, 41U}));  // the client's suffix only
+    REQUIRE(second_result.metrics.reused_prompt_tokens.value_or(0U) == snapshot_position);
+    REQUIRE(second_result.metrics.prefill_tokens == 2U);
+    REQUIRE(second_result.metrics.incremental_kv_continuation == true);
+    REQUIRE(ledger.consumed().size() == second.size());
+}
+
+TEST_CASE("Inkling2 prompt snapshot prefers extension reuse when it applies") {
+    FakeRuntime runtime;
+    SequenceLedger ledger;
+    PromptSnapshot snapshot(sizeof(std::uint32_t));
+    const auto first = tokens({1U, 2U, 3U, 4U});
+    REQUIRE(run_with_snapshot(runtime, ledger, snapshot, first, 1U).ok());
+    const auto consumed = ledger.consumed();
+    runtime.clear_appends();
+    // An exact extension of everything consumed: no restore, no reset.
+    const auto second = with(std::vector<std::uint32_t>(consumed.begin(), consumed.end()),
+                             {9U, 10U});
+    const auto result = run_with_snapshot(runtime, ledger, snapshot, second, 1U);
+    REQUIRE(result.ok());
+    REQUIRE(runtime.restores() == 0);
+    REQUIRE(runtime.resets() == 1);
+    REQUIRE(runtime.first_append() == tokens({9U, 10U}));
+    REQUIRE(result.metrics.reused_prompt_tokens.value_or(0U) == consumed.size());
+}
+
+TEST_CASE("Inkling2 prompt snapshot falls back to a full prefill when it cannot be used") {
+    FakeRuntime runtime;
+    SequenceLedger ledger;
+    PromptSnapshot snapshot(sizeof(std::uint32_t));
+    const auto first = tokens({5U, 6U, 7U});
+    REQUIRE(run_with_snapshot(runtime, ledger, snapshot, first, 1U).ok());
+
+    // A prompt that does not extend the snapshotted prompt at all.
+    runtime.clear_appends();
+    const auto rewritten = tokens({5U, 6U, 99U, 100U});
+    // Two tokens so the sequence consumes one generated token: the next request
+    // then cannot extend what was consumed, while the snapshot (taken at the end
+    // of this prompt) still applies. That is the path under test below.
+    const auto result = run_with_snapshot(runtime, ledger, snapshot, rewritten, 2U);
+    REQUIRE(result.ok());
+    REQUIRE(runtime.restores() == 0);
+    REQUIRE(runtime.first_append() == rewritten);
+    REQUIRE(result.metrics.reused_prompt_tokens.value_or(99U) == 0U);
+
+    // A restore the runtime refuses must not be trusted: the next request
+    // prefills in full and the snapshot is dropped.
+    REQUIRE(snapshot.live());
+    runtime.fail_next_restore();
+    runtime.clear_appends();
+    REQUIRE(ledger.consumed().size() == rewritten.size() + 1U);
+    const auto generated = ledger.consumed().back();
+    const auto third = with(rewritten, {generated == 101U ? 102U : 101U});
+    const auto failed = run_with_snapshot(runtime, ledger, snapshot, third, 1U);
+    REQUIRE(failed.ok());
+    REQUIRE(runtime.first_append() == third);
+    REQUIRE(failed.metrics.reused_prompt_tokens.value_or(99U) == 0U);
+    REQUIRE(snapshot.live());   // the snapshot was retaken for this request's prompt
+}
+
+TEST_CASE("Inkling2 prompt snapshot is bounded by its byte budget") {
+    FakeRuntime runtime;
+    SequenceLedger ledger;
+    // A budget under the fake's four-byte state: capture must decline rather
+    // than allocate or half-write, and reuse degrades to extension only.
+    PromptSnapshot too_small(1U);
+    REQUIRE(run_with_snapshot(runtime, ledger, too_small, tokens({1U, 2U}), 1U).ok());
+    REQUIRE(!too_small.live());
+    REQUIRE(runtime.saves() == 0);
+
+    PromptSnapshot disabled(0U);
+    REQUIRE(run_with_snapshot(runtime, ledger, disabled, tokens({1U, 2U}), 1U).ok());
+    REQUIRE(!disabled.live());
+}
+
+TEST_CASE("Inkling2 prompt snapshot keeps the ledger and the runtime state aligned") {
+    // Whatever path a request takes (extension, restore, full prefill), the
+    // resulting state must equal what consuming the prompt in full would give.
+    FakeRuntime reused;
+    SequenceLedger reused_ledger;
+    PromptSnapshot snapshot(sizeof(std::uint32_t));
+    const auto prompt_a = tokens({20U, 21U, 22U});
+    REQUIRE(run_with_snapshot(reused, reused_ledger, snapshot, prompt_a, 1U).ok());
+    // The client's next history differs from what the model generated, so only
+    // the snapshot can help.
+    const auto prompt_b = with(prompt_a, {30U, 31U, 32U});
+    const auto reused_result = run_with_snapshot(reused, reused_ledger, snapshot, prompt_b, 3U);
+    REQUIRE(reused_result.ok());
+
+    FakeRuntime fresh;
+    SequenceLedger fresh_ledger;
+    PromptSnapshot fresh_snapshot(sizeof(std::uint32_t));
+    const auto fresh_result = run_with_snapshot(fresh, fresh_ledger, fresh_snapshot, prompt_b, 3U);
+    REQUIRE(fresh_result.ok());
+
+    REQUIRE(reused.consumed() == fresh.consumed());
+    REQUIRE(std::equal(reused.logits().begin(), reused.logits().end(), fresh.logits().begin()));
+    REQUIRE(reused_result.generated_token_ids == fresh_result.generated_token_ids);
+    REQUIRE(reused_result.text == fresh_result.text);
+    REQUIRE(reused_result.metrics.reused_prompt_tokens.value_or(0U) == prompt_a.size());
 }

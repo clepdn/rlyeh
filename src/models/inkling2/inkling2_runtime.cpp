@@ -225,6 +225,7 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            count("STRATA_INKLING2_PROMOTE_PREFILL", o.prefill_promotions, 4096) &&
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
+           number("STRATA_INKLING2_SNAPSHOT_GIB", o.snapshot_gib, 0.0, 64.0) &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts);
 }
@@ -288,6 +289,9 @@ struct Inkling2Runtime::State {
     std::vector<float> logits;
     std::uint32_t position{};
     bool failed{};
+    // False after a reset or a restore: the buffer's contents then belong to a
+    // position the sequence is no longer at, and logits() hides them.
+    bool logits_valid{};
 };
 
 Inkling2Runtime::Inkling2Runtime() = default;
@@ -365,6 +369,7 @@ ValidationResult Inkling2Runtime::reset() {
     }
     state_->position = 0;
     state_->failed = false;
+    state_->logits_valid = false;
     return {};
 }
 
@@ -405,14 +410,50 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         if (!s.update_residency(error)) return failure(std::move(error));
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         s.position += static_cast<std::uint32_t>(n);
+        s.logits_valid = !logits.empty();
         tokens = tokens.subspan(n);
     }
     s.failed = false;
     return {};
 }
 
+std::uint64_t Inkling2Runtime::sequence_state_bytes() const noexcept {
+    if (!state_ || state_->failed) return 0U;
+    return state_->device.sequence_state_bytes();
+}
+
+ValidationResult Inkling2Runtime::save_sequence(std::span<std::byte> out) const {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    std::string error;
+    // const_cast: the device copy only reads the sequence, but save_sequence has
+    // to synchronize the runtime's stream, which is not a const operation on it.
+    if (!const_cast<State&>(*state_).device.save_sequence(out, error)) {
+        return failure(std::move(error));
+    }
+    return {};
+}
+
+ValidationResult Inkling2Runtime::restore_sequence(std::span<const std::byte> in,
+                                                   std::uint32_t position) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (position > s.options.context) {
+        return failure("Inkling 2: snapshot position exceeds the context capacity");
+    }
+    s.failed = true;
+    std::string error;
+    if (!s.device.restore_sequence(in, error)) return failure(std::move(error));
+    s.position = position;
+    // The logits describe the position the sequence had before the restore, not
+    // this state.
+    s.logits_valid = false;
+    s.failed = false;
+    return {};
+}
+
 std::span<const float> Inkling2Runtime::logits() const noexcept {
-    if (!state_ || state_->failed || state_->position == 0) return {};
+    if (!state_ || state_->failed || state_->position == 0 || !state_->logits_valid) return {};
     return state_->logits;
 }
 
