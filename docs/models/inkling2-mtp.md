@@ -300,7 +300,9 @@ What is in place, on branch `inkling2/mtp`:
 | Position-addressed conv histories (rollback without a snapshot) | done | attention bit-identity, snapshot restore, batched decode, batched hybrid, grouped MoE suites |
 | Verify step (`Inkling2Runtime::verify`, per-row logits, row-exact attention partition) + `rewind` | done, **bit-exact** | `tests/test_inkling2_spec.cpp`: verify rows vs one-token logits differ by exactly 0 at 1200 tokens; the accepted prefix continues on the plain-decode trajectory |
 | Hybrid multi-token MoE (CPU workers for misses, grouped residents) | done | measured below |
-| Drafter device path (`MtpDevice`, Q8_0 projections, BF16 Markov tensors) | **broken** | `tests/test_inkling2_mtp_device.cpp` |
+| Drafter device path (`MtpDevice`, Q8_0 projections, BF16 Markov tensors) | block matches the reference's drafts; context ring fixed this round | `tests/test_inkling2_mtp_device.cpp` |
+| Drafter precision budget (Q8_0 weights, BF16 context) | measured: 0.97% / 0.95% of the hidden peak | `tests/test_inkling2_mtp_reference.cpp` |
+| Adaptive draft width (measured rates, plain fallback) | done | this document, "Verify and accept" |
 | Speculation driver + `--speculative` / `STRATA_INKLING2_SPEC` | written, gated on the drafter | `strata-inkling2-spec-bench spec` |
 
 Measured verify cost (RTX 2080 SUPER, desktop holding 2 GiB so the expert arena
@@ -318,64 +320,58 @@ speculation pays only if the drafter lands about 55% of three drafts or 43% of
 seven. Before the hybrid path the same 8-token step cost 305 ms (8.6x), because
 every non-resident expert record was read over PCIe.
 
-### What works, what does not (last measurement)
+### What works, what does not (this round)
 
-Against the FP32 reference on the real checkpoint with a synthetic 512-row Q8_0
-head (`tests/test_inkling2_mtp_device.cpp`):
+Against the FP32 reference on the real checkpoint with a synthetic Q8_0 head
+(`tests/test_inkling2_mtp_device.cpp`):
 
 - `compute_f_rnn` agrees to 4.8e-7 (taps, mix and the Markov dflash weight are
   right);
-- the block's seven drafts now match the reference exactly (7/7). The post-norm
-  hidden rows are within 0.088 relative, which is larger than Q8_0's 0.6% and is
-  the next thing to chase (the drafts agree anyway, so it does not block the
-  acceptance measurement);
-- the bug that made the block useless was the block attention's softmax
-  reducing its maximum with `warp_sum` instead of a max, so every score
-  exponentiated to +inf.
+- the block's seven drafts match the reference exactly (7/7).
 
-Still broken: at the shipping vocabulary (200058) `MtpDevice::initialize` aborts
-with `free(): invalid size` right after its last allocation, so no request has
-run with `--speculative` yet. The 512-row vocabulary does not reach it, and the
-only vocabulary-sized things in that function are device buffers, so the
-corruption is in host code called from it (the fold, the Q8_0 quantization or
-the head matvec's staging); an ASan build of the *test* binary with CUDA enabled
-(`build-asan` here was configured without it) is the fastest way in.
+The 0.088 hidden-row difference the previous round left open is **not**
+precision. Running the same reference twice on the same BF16 taps, once with all
+27 projections rounded to Q8_0 exactly as the device does it and once with the
+context K/V rounded to BF16 as the device's ring keeps it, moves the post-norm
+hidden rows by 0.97% and 0.95% of their peak (`tests/test_inkling2_mtp_reference.cpp`,
+case "Q8_0 projections explain the device's hidden error"). The device was 9x
+outside that budget, so it was a bug, and it was where the handoff note guessed:
 
-Once it initializes: `strata-inkling2-spec-bench spec <prompt.ids> <prefill>
-<tokens>` runs plain greedy and the drafter pass, diffs the token ids and prints
-both rates with accepted-per-block. Two bugs it already found and both are
-fixed: the driver emitted the block's accept-rule value instead of the token the
-step produces at the current position (so the first token of every sequence
-differed), and a block's plan did not stop at the context ceiling.
+> `ctx_store` applied `rope_rotate` to each context key and then stored it. The
+> rotation pairs coordinate `i` with `i + head_dim / 2`, so threads 64..127 store
+> a value threads 0..63 write: without a barrier between them the upper half of
+> every context key was stored un-rotated. A slightly wrong key set rarely moves
+> an argmax, which is why the drafts still agreed.
 
-Two rules the harness taught the hard way: the GPU lock is shared with four
-agents, so one filtered test per `modelrun` invocation (a retry wrapper is needed
-because `modelrun` refuses under 20 GiB of host RAM); and a speculative block
-must never straddle an 8192-position boundary of the full-attention split shape
-(the driver shrinks the block there).
+The barrier is in (`8469e9c`); the device test prints the error per row and also
+runs one block at position 0, where the key set is the block's own eight rows and
+nothing else, so a context bug and a block bug cannot be confused again.
 
-### Handoff notes (in addition to the above)
+Two other device-side corrections from this round:
 
-The 0.088 hidden-row error is not Q8_0 noise: the *drafts* agree 7/7 but the
-post-norm hidden rows differ per coordinate already in the anchor row (device
--0.574 vs reference -0.533, 0.836 vs 0.366, -0.5625 vs -0.415, -0.0176 vs
--0.184 on row 0's first four coordinates). Since `compute_f_rnn` (the tap mix)
-is exact, look next at, in this order: the context K/V path
-(`write_context` projection, `ctx_store`'s ring slot and its BF16 store, and
-whether the block's attention sees exactly the reference's key set), then the
-block rows' own K/V (norm_rope_heads) - a per-coordinate pattern like that is
-what a wrong key or value row looks like, not a scaling error. A tolerance of
-3e-2 on the hidden rows is what the test wants; the drafts already pass.
+- `block_attention` used to *return* once the key set passed 2048, which is every
+  full-layer attention past ~2040 positions: the block's output for those heads
+  came from stale scratch. It now takes the last `min(window, 4096)` context keys
+  (see "The block" above).
+- The device tests handed the drafter a pageable *host* head. That works on the
+  RTX 2080 SUPER and fails on Pascal inside the fold, so the tests now upload it
+  to device memory the way the runtime always has.
 
-The vocabulary-200058 heap corruption: `MtpDevice::initialize` completes and the
-next host allocation in `Inkling2Runtime::initialize` (configure_experts) trips
-glibc, so the corrupting write is inside the drafter's load-time code. The only
-vocabulary-sized host objects there are the fold staging (`hidden_out`, the Q8_0
-quantization buffers); everything else vocabulary-sized is device memory. A
-CUDA-enabled ASan build is the right tool and `build-asan` here was configured
-without CUDA (`STRATA_ENABLE_CUDA=OFF` and no CUDAToolkit language), so
-reconfigure it with the same flags as `build-sm75` plus
-`-DCMAKE_CXX_FLAGS=-fsanitize=address -fno-omit-frame-pointer` and
-`-DCMAKE_CUDA_FLAGS=-Xcompiler -fsanitize=address -Xcompiler -fno-omit-frame-pointer`
-(the test to run is "shipping vocabulary"; with CUDA off it skips, which is
-exactly what happened here).
+Still open:
+
+- **The shipping vocabulary (200058).** `MtpDevice::initialize` aborts with
+  `free(): invalid size` in the real runtime path. The corruption is not a
+  vocabulary-sized host write (there is none in that function, and the Q8_0
+  staging is size-independent), so it is a fixed-size overwrite whose detection
+  depends on the heap layout: an ASan build is the way in, and a CUDA-enabled ASan
+  tree is what `build-cu61-asan` on homura is for (`STRATA_ENABLE_SANITIZERS=ON`
+  plus the SM61 flags).
+- **The identity gate and acceptance numbers** need the real model. The bench's
+  `spec` mode decodes each prompt twice in one process (plain greedy, then through
+  the drafter) and diffs the ids; it also takes a `.txt` prompt now and encodes it
+  with the checkpoint's tokenizer, so prose, code and tool-style prompts are
+  input text rather than a second tokenizer tool.
+
+# Handoff notes
+
+(none: the notes above replace the previous round's.)
