@@ -174,12 +174,19 @@ could not overlap at all.
   Two slots are the realistic envelope on an 8 GiB card.
 - Admission. The server detaches a connection thread per request, and the executor
   enqueues it (64 requests, after which submission is refused rather than queued
-  forever). One prefill runs at a time, because it owns the stream for its chunks
-  anyway. Then every request that has a token to consume advances through one
-  `decode_batch` step, so each expert is read once per visit for the whole batch.
-  A batched step never uses the CPU expert workers (they serve one-token
-  forwards): its misses are read from mapped pinned RAM on the GPU, so the
-  expert-cache hit rate matters more for a batch than for a single request.
+  forever). Prefill runs one slice at a time (`STRATA_INKLING2_PREFILL_SLICE`,
+  default min(prefill page, 256) tokens per scheduler iteration, `0` for a whole
+  prompt): a long prompt therefore streams in while the requests that already
+  decode keep their token per iteration. Then every request that has a token to
+  consume advances through one `decode_batch` step, so each expert is read once per
+  visit for the whole batch.
+- Expert misses in a batched step go to the CPU expert workers, exactly as in a
+  one-token forward: the mailbox carries up to `rows x top-k` routes, one input row
+  per route, and every route keeps the bits it has when it is the only route
+  (tests/test_inkling2_batch.cpp compares a batched hybrid step against the GPU
+  projection path bit for bit). Without that, a batched step fell back to reading
+  every miss over PCIe from the GPU stream and was 4x slower per row than a
+  one-token step.
 - Streaming. The generation thread produces a request's text pieces and the
   request's own connection thread replays them, so a socket write never stalls
   the batch. A client that disconnects cancels only its own request.
