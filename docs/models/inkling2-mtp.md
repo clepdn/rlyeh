@@ -383,3 +383,35 @@ Still open:
 # Handoff notes
 
 (none: the notes above replace the previous round's.)
+
+### Running the drafter's device tests off megatron
+
+The drafter's tests are model-free (a synthetic Q8_0 head plus `mtp.safetensors`),
+so a box without the real model can run them. On homura (GTX 1080, SM61):
+
+```sh
+# a linked worktree refuses a push to the branch it has checked out: detach,
+# push, and check it out again
+git -C <worktree> checkout --detach
+git push homura:/home/callie/code/rlyeh inkling2/mtp:inkling2/mtp
+ssh homura 'cd <worktree> && git checkout inkling2/mtp'
+
+# SM61 build (the tensor-core prefill path compiles out under sm_61)
+ssh homura 'STRATA_EXTRA_CMAKE_FLAGS=-DSTRATA_CUDA_ALLOW_PRE_SM75=ON \
+  /home/callie/bin/quiet /home/callie/bin/cuda-build.sh <worktree> strata-tests'
+
+# the device cases (a GPU run, so modelrun, with the driver on the library path)
+ssh homura '/home/callie/bin/modelrun bash -c "
+  export LD_LIBRARY_PATH=/run/opengl-driver/lib
+  export STRATA_INKLING2_MTP=/home/callie/models/inkling2/mtp.safetensors
+  ./build-cu61/strata-tests \"the device block matches the FP32 reference\""'
+```
+
+A CUDA-enabled ASan tree (the way into a load-time host corruption) is the same
+configure line with `-DSTRATA_ENABLE_SANITIZERS=ON`,
+`-DCMAKE_BUILD_TYPE=RelWithDebInfo` and
+`-DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -Xcompiler -fsanitize=address
+-Xcompiler -fno-omit-frame-pointer"`, run with `ASAN_OPTIONS=detect_leaks=0`.
+
+Note that both device cases used to hand the drafter a pageable *host* head: that
+works on the RTX 2080 SUPER and faults on Pascal, so the tests now upload it.
