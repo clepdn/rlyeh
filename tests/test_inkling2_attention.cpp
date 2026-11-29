@@ -636,3 +636,85 @@ TEST_CASE("Inkling 2 CUDA attention: one-token decode is bit-identical to the re
     SKIP("Inkling 2 CUDA device target was not built");
 #endif
 }
+
+TEST_CASE("Inkling 2 CUDA attention: a host state snapshot restores an exact prefix") {
+#if STRATA_HAS_INKLING2_ATTENTION_CUDA
+    if (!Inkling2Attention::cuda_available()) SKIP("no CUDA device at SM75 or newer");
+    // The prompt-boundary snapshot the executor keeps: save the whole state at
+    // the end of a prefix, keep going, restore, and require the tokens after the
+    // prefix to produce bit-identical outputs to the uninterrupted run.
+    constexpr int total = 320;
+    constexpr int batch = 64;
+    const Stream stream;
+    RandomWeights weights(0x5a17f00dULL, false);
+    DeviceBytes input(static_cast<std::size_t>(batch * emb) * sizeof(float));
+    DeviceBytes output(static_cast<std::size_t>(batch * emb) * sizeof(float));
+    std::string error;
+    Inkling2Attention attn;
+    require_ok(attn.initialize(total, batch, stream.handle, error), error);
+    auto blocks = std::vector<AttentionWeights>{};
+    for (int visit = 0; visit < kAttentionVisits; ++visit) blocks.push_back(weights.block(visit % 6 == 5));
+
+    // One forward of every visit at `pos`, n tokens. The activations depend on
+    // (pos, channel) only, so a restored run sees exactly the same inputs.
+    const auto step = [&](int pos, int n, std::vector<float>* collected) {
+        std::vector<float> x(static_cast<std::size_t>(emb * n));
+        for (int j = 0; j < n; ++j) {
+            for (int c = 0; c < emb; ++c) {
+                const float t = static_cast<float>(pos + j);
+                const float d = static_cast<float>(c);
+                x[static_cast<std::size_t>(j * emb + c)] = std::sin(0.017F * t + 0.071F * d) +
+                    0.3F * std::cos(0.043F * t + 0.009F * d);
+            }
+        }
+        gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice,
+                            stream.handle));
+        for (int visit = 0; visit < kAttentionVisits; ++visit) {
+            require_ok(attn.forward(visit, pos, n, blocks[static_cast<std::size_t>(visit)],
+                                    {input.floats(), input.floats(), input.floats()}, output.floats(),
+                                    error), error);
+            if (collected != nullptr && n == 1) {
+                const auto part = download(output.floats(), emb, stream.handle);
+                collected->insert(collected->end(), part.begin(), part.end());
+            }
+        }
+    };
+
+    for (int pos = 0; pos < 128; pos += batch) step(pos, batch, nullptr);
+    const auto state_bytes = attn.state_bytes();
+    REQUIRE(state_bytes != 0U);
+    std::vector<std::byte> snapshot(state_bytes);
+    require_ok(attn.save_state(snapshot, error), error);
+    // A buffer of the wrong size is refused rather than partly used.
+    std::vector<std::byte> wrong(state_bytes + 4U);
+    REQUIRE(!attn.save_state(wrong, error));
+    REQUIRE(!attn.restore_state(wrong, error));
+
+    constexpr int after = 6;
+    std::vector<float> uninterrupted;
+    for (int i = 0; i < after; ++i) step(128 + i, 1, &uninterrupted);
+    require_ok(attn.restore_state(snapshot, error), error);
+    std::vector<float> restored;
+    for (int i = 0; i < after; ++i) step(128 + i, 1, &restored);
+
+    REQUIRE(restored.size() == uninterrupted.size());
+    REQUIRE(restored.size() == static_cast<std::size_t>(after * kAttentionVisits * emb));
+    for (std::size_t i = 0; i < restored.size(); ++i) {
+        if (restored[i] != uninterrupted[i]) {
+            throw std::runtime_error("restored attention output differs at " + std::to_string(i));
+        }
+    }
+    // The state after the restored run must also be the state the restored
+    // prefix leads to, not the state the uninterrupted run left behind.
+    std::vector<std::byte> again(state_bytes);
+    require_ok(attn.save_state(again, error), error);
+    require_ok(attn.restore_state(snapshot, error), error);
+    std::vector<float> replay;
+    for (int i = 0; i < after; ++i) step(128 + i, 1, &replay);
+    std::vector<std::byte> replayed(state_bytes);
+    require_ok(attn.save_state(replayed, error), error);
+    REQUIRE(replayed == again);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}

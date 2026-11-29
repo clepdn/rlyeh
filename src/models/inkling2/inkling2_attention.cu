@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <string>
@@ -87,6 +88,7 @@ struct Inkling2Attention::State {
     std::array<int, kAttentionVisits> next{};
     std::array<int, kAttentionVisits> slots{};
     std::array<std::size_t, kAttentionVisits> cache_offsets{};
+    std::size_t cache_elements{};   // total K/V slots over all visits, per array
     __half* keys{};
     __half* values{};
     float* history{};
@@ -154,6 +156,7 @@ bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std
     const auto scratch = static_cast<std::size_t>(scratch_per_token) * max_chunk +
                          static_cast<std::size_t>(std::max(max_chunk, kMaxSplits)) * kHeads * kSplitStride;
     constexpr auto history_bytes = sizeof(float) * kHistory * kAttentionVisits;
+    state->cache_elements = cache_elements;
     if (!ok(cudaMalloc(&state->keys, cache_elements * sizeof(__half)), "allocate keys", error) ||
         !ok(cudaMalloc(&state->values, cache_elements * sizeof(__half)), "allocate values", error) ||
         !ok(cudaMalloc(&state->history, history_bytes), "allocate history", error) ||
@@ -306,6 +309,94 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     if (trace) *trace = {q, k, v, rel, bias, mix,
                          reinterpret_cast<const std::uint16_t*>(keys),
                          reinterpret_cast<const std::uint16_t*>(values), slots, history};
+    error.clear();
+    return true;
+}
+
+// Prompt-boundary snapshots. The layout is [keys][values][history][device
+// positions][host next counters]: everything the object carries from one token
+// to the next, so a restore is a byte-for-byte reinstatement of the state a
+// given prefix produced. KV is copied whole rather than only the slots the
+// prefix used, which keeps the restore free of ring arithmetic: the sliding
+// rings keep slots for positions that are still readable, and a stale slot from
+// the previous generation must not survive.
+std::size_t Inkling2Attention::state_bytes() const noexcept {
+    if (!state_) return 0U;
+    return 2U * state_->cache_elements * sizeof(__half) +
+           sizeof(float) * kHistory * kAttentionVisits +
+           sizeof(int) * kAttentionVisits + sizeof(int) * kAttentionVisits;
+}
+
+bool Inkling2Attention::save_state(std::span<std::byte> out, std::string& error) const {
+    if (!state_ || !state_->usable) {
+        error = "Inkling 2 attention: initialize before saving state";
+        return false;
+    }
+    if (out.size() != state_bytes()) {
+        error = "Inkling 2 attention: state buffer has the wrong size";
+        return false;
+    }
+    const auto& s = *state_;
+    std::size_t offset = 0U;
+    const auto take = [&](std::size_t bytes) {
+        auto piece = out.subspan(offset, bytes);
+        offset += bytes;
+        return piece;
+    };
+    const auto keys = take(s.cache_elements * sizeof(__half));
+    const auto values = take(s.cache_elements * sizeof(__half));
+    const auto history = take(sizeof(float) * kHistory * kAttentionVisits);
+    const auto positions = take(sizeof(int) * kAttentionVisits);
+    if (!ok(cudaMemcpyAsync(keys.data(), s.keys, keys.size(), cudaMemcpyDeviceToHost, s.stream),
+            "copy keys to host", error) ||
+        !ok(cudaMemcpyAsync(values.data(), s.values, values.size(), cudaMemcpyDeviceToHost, s.stream),
+            "copy values to host", error) ||
+        !ok(cudaMemcpyAsync(history.data(), s.history, history.size(), cudaMemcpyDeviceToHost, s.stream),
+            "copy history to host", error) ||
+        !ok(cudaMemcpyAsync(positions.data(), s.positions, positions.size(), cudaMemcpyDeviceToHost,
+                            s.stream), "copy positions to host", error) ||
+        !ok(cudaStreamSynchronize(s.stream), "wait for the state copy", error)) {
+        return false;
+    }
+    std::memcpy(out.data() + offset, s.next.data(), sizeof(int) * kAttentionVisits);
+    offset += sizeof(int) * kAttentionVisits;
+    error.clear();
+    return true;
+}
+
+bool Inkling2Attention::restore_state(std::span<const std::byte> in, std::string& error) {
+    if (!state_) {
+        error = "Inkling 2 attention: initialize before restoring state";
+        return false;
+    }
+    if (in.size() != state_bytes()) {
+        error = "Inkling 2 attention: state buffer has the wrong size";
+        return false;
+    }
+    auto& s = *state_;
+    std::size_t offset = 0U;
+    const auto take = [&](std::size_t bytes) {
+        auto piece = in.subspan(offset, bytes);
+        offset += bytes;
+        return piece;
+    };
+    const auto keys = take(s.cache_elements * sizeof(__half));
+    const auto values = take(s.cache_elements * sizeof(__half));
+    const auto history = take(sizeof(float) * kHistory * kAttentionVisits);
+    const auto positions = take(sizeof(int) * kAttentionVisits);
+    s.usable = false;
+    if (!ok(cudaMemcpyAsync(s.keys, keys.data(), keys.size(), cudaMemcpyHostToDevice, s.stream),
+            "copy keys back", error) ||
+        !ok(cudaMemcpyAsync(s.values, values.data(), values.size(), cudaMemcpyHostToDevice, s.stream),
+            "copy values back", error) ||
+        !ok(cudaMemcpyAsync(s.history, history.data(), history.size(), cudaMemcpyHostToDevice, s.stream),
+            "copy history back", error) ||
+        !ok(cudaMemcpyAsync(s.positions, positions.data(), positions.size(), cudaMemcpyHostToDevice,
+                            s.stream), "copy positions back", error)) {
+        return false;
+    }
+    std::memcpy(s.next.data(), in.data() + offset, sizeof(int) * kAttentionVisits);
+    s.usable = true;
     error.clear();
     return true;
 }

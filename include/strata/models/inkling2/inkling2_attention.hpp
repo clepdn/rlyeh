@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace strata::inkling2 {
@@ -97,6 +98,16 @@ public:
     [[nodiscard]] bool forward(int visit, int position, int tokens,
                                const AttentionWeights& weights, AttentionInputs inputs,
                                float* output, std::string& error, AttentionTrace* trace = nullptr);
+
+    // Host copy of everything this object carries across tokens: the FP16 K/V
+    // rings of all 48 visits, the short-conv history of all 48 visits, and the
+    // position counters. Fixed size for a given initialize(), so a buffer of
+    // state_bytes() always fits. Used by the runtime's prompt-boundary
+    // snapshots, which let a later request restart from the end of an earlier
+    // prompt instead of prefilling it again.
+    [[nodiscard]] std::size_t state_bytes() const noexcept;
+    [[nodiscard]] bool save_state(std::span<std::byte> out, std::string& error) const;
+    [[nodiscard]] bool restore_state(std::span<const std::byte> in, std::string& error);
 
 private:
     struct State;

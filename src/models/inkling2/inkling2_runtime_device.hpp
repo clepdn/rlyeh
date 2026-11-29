@@ -107,6 +107,14 @@ public:
     // Whether (layer, expert) is currently read from VRAM.
     [[nodiscard]] bool vram_resident(int layer, int expert) const noexcept;
     [[nodiscard]] bool reset(std::string& error);
+    // Host copy of everything this sequence carries between tokens: the
+    // attention rings and short-conv histories and the FFN post-conv history.
+    // Reinstating it puts the sequence back exactly at the position it had when
+    // it was saved, which is what lets the executor restart from the end of an
+    // earlier request's prompt instead of prefilling it again.
+    [[nodiscard]] std::size_t sequence_state_bytes() const noexcept;
+    [[nodiscard]] bool save_sequence(std::span<std::byte> out, std::string& error);
+    [[nodiscard]] bool restore_sequence(std::span<const std::byte> in, std::string& error);
     [[nodiscard]] bool forward(const RuntimeWeights& w, int position,
                                std::span<const std::uint32_t> tokens, std::span<float> logits,
                                const ResidualTrace& trace, std::string& error);
