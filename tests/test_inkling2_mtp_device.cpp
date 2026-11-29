@@ -83,6 +83,36 @@ float bf16_round(float value) {
 
 }  // namespace
 
+// The shipping vocabulary allocates the Markov pieces at their real size (a
+// 200058-row fold, its bias, seven base-logit rows and the per-step logits).
+// The block itself is not checked here: this case exists to reach the sizes the
+// reference cannot afford, and to fail loudly if the load-time allocation is
+// wrong.
+TEST_CASE("Inkling 2 DSpark drafter: the shipping vocabulary initializes") {
+    if (MtpDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto path = mtp_path();
+    auto loaded = load_mtp_checkpoint(path.string());
+    REQUIRE(loaded.ok());
+    const auto& checkpoint = loaded.value;
+    constexpr int vocab = 200058;
+    // A Q8_0 head of the real width, generated in blocks: the device only reads
+    // it, so its values do not matter here.
+    std::vector<GgmlBlockQ8_0> head(static_cast<std::size_t>(vocab) * kHidden / kGgmlQ8_0BlockValues);
+    std::mt19937_64 random(0x51ee);
+    for (auto& block : head) {
+        std::memcpy(&block.d, "\x00\x18", 2);
+        for (auto& value : block.qs) value = static_cast<std::int8_t>(static_cast<int>(random() % 255U) - 128);
+    }
+    MtpDevice device;
+    std::string error;
+    if (!device.initialize(checkpoint, head.data(), vocab, 2048, nullptr, error)) {
+        throw std::runtime_error(error);
+    }
+    std::cout << "  drafter at the shipping vocabulary: " << (device.vram_bytes() >> 20) << " MiB of device memory\n";
+    REQUIRE(device.vram_bytes() > (600ULL << 20));
+    REQUIRE(device.reset(error));
+}
+
 TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference") {
     if (MtpDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     const auto path = mtp_path();

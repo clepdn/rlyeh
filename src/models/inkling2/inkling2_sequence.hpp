@@ -495,29 +495,30 @@ struct SpeculationPlan {
 
     const auto context_limit = static_cast<std::uint32_t>(runtime.options().context);
     while (step < options.maximum_new_tokens && !finished) {
-        if (runtime.position() >= context_limit) {
-            // The context is full: nothing more can be consumed.
-            break;
-        }
+        if (runtime.position() >= context_limit) break;
         const auto anchor_logits = runtime.logits();
         if (anchor_logits.size() != vocab) {
             result.errors.emplace_back("Inkling 2: no logits for the next token");
             break;
         }
+        // The token this step produces. After a block it is the row the rewind
+        // published, i.e. the target's own choice at the accepted prefix; the
+        // first step takes it from the prompt's last logits. It is consumed by
+        // whatever follows: the verify of the next block, or a plain append when
+        // there is no room for one.
         const auto best = argmax(anchor_logits);
+        if (!emit(best, step + 1 == options.maximum_new_tokens)) {
+            ++step;
+            break;
+        }
+        ++step;
+        if (runtime.position() >= context_limit) break;
         const auto start_position = runtime.position();
         const auto remaining = options.maximum_new_tokens - step;
-        // A block needs kAttentionDecodeRows positions: near the context ceiling
-        // the tail of the request decodes one token at a time.
-        const int drafts = remaining > 1 && start_position + kAttentionDecodeRows <= context_limit
-                               ? plan.drafts(static_cast<int>(start_position), remaining)
+        const int drafts = remaining >= 1 && start_position + kAttentionDecodeRows <= context_limit
+                               ? plan.drafts(static_cast<int>(start_position), remaining + 1)
                                : 0;
         if (drafts == 0) {
-            if (!emit(best, step + 1 == options.maximum_new_tokens)) {
-                ++step;
-                break;
-            }
-            ++step;
             checked = runtime.append(std::span<const std::uint32_t>(&best, 1));
             if (!checked.ok()) {
                 result.errors = std::move(checked.errors);
@@ -533,8 +534,6 @@ struct SpeculationPlan {
             result.errors = std::move(checked.errors);
             break;
         }
-        // The Markov context comes from the taps of the last committed position,
-        // which is the last row the previous forward wrote.
         if (!drafter->compute_f_rnn(runtime.taps() + last_row * hidden, last_stride, f_rnn.data(), error)) {
             result.errors.push_back(error);
             break;
@@ -546,7 +545,9 @@ struct SpeculationPlan {
             result.errors.push_back(error);
             break;
         }
-        for (int i = 0; i < drafts; ++i) candidates[static_cast<std::size_t>(i) + 1] = proposed[static_cast<std::size_t>(i)];
+        for (int i = 0; i < drafts; ++i) {
+            candidates[static_cast<std::size_t>(i) + 1] = proposed[static_cast<std::size_t>(i)];
+        }
         const auto width = static_cast<std::size_t>(drafts) + 1;
         checked = runtime.verify(std::span(candidates).first(width), std::span(rows).first(width * vocab));
         if (!checked.ok()) {
@@ -558,7 +559,6 @@ struct SpeculationPlan {
                argmax(std::span(rows).subspan(keep * vocab, vocab)) == candidates[keep + 1]) {
             ++keep;
         }
-        const auto bonus = argmax(std::span(rows).subspan(keep * vocab, vocab));
         checked = runtime.rewind(static_cast<std::uint32_t>(start_position + keep + 1),
                                  std::span(rows).subspan(keep * vocab, vocab));
         if (!checked.ok()) {
@@ -567,8 +567,6 @@ struct SpeculationPlan {
         }
         consumed.push_back(best);
         for (std::size_t i = 0; i < keep; ++i) consumed.push_back(candidates[i + 1]);
-        // The accepted rows' taps are the drafter's context rows; the last of
-        // them carries the next block's Markov context.
         if (!drafter->write_context(static_cast<int>(start_position), static_cast<int>(keep) + 1, runtime.taps(),
                                     runtime.tap_stride(), error)) {
             result.errors.push_back(error);
@@ -577,8 +575,8 @@ struct SpeculationPlan {
         last_row = keep;
         last_stride = runtime.tap_stride();
         blocks += 1;
-        landed_total += keep + 1;
-        plan.observe(drafts, static_cast<int>(keep) + 1);
+        landed_total += keep;
+        plan.observe(drafts, static_cast<int>(keep));
         bool keep_going = true;
         for (std::size_t i = 0; i < keep && keep_going; ++i) {
             keep_going = emit(candidates[i + 1], step + 1 == options.maximum_new_tokens);
@@ -588,20 +586,6 @@ struct SpeculationPlan {
             finished = true;
             break;
         }
-        if (!emit(bonus, step + 1 == options.maximum_new_tokens)) {
-            ++step;
-            break;
-        }
-        ++step;
-        if (runtime.position() >= context_limit) break;
-        checked = runtime.append(std::span<const std::uint32_t>(&bonus, 1));
-        if (!checked.ok()) {
-            result.errors = std::move(checked.errors);
-            break;
-        }
-        consumed.push_back(bonus);
-        last_row = 0;
-        last_stride = runtime.tap_stride();
     }
     output.finish(on_token);
     result.stopped = result.stopped || output.stopped() || output.cancelled();
