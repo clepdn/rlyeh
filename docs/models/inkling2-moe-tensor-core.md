@@ -82,6 +82,36 @@ its goldens pass inside their published caps. Two options here, in order:
 
 Start with (1) and only fall back to (2) if the golden caps move.
 
+## Open defect: a non-finite SiTU value on the synthetic skewed schedule
+
+State at the end of the first session with this kernel: **not root-caused**, the
+flag stays off. What is known, so the next session does not repeat it:
+
+- It appears only in tests/test_inkling2_moe_grouped.cpp's *skewed* fixture at
+  256 tokens (one non-finite SiTU value at route 14, col 32; the summary says
+  "produced a non-finite value"). The well-formed random fixture at 256 tokens
+  passes with rel-L2 4.0e-4 (SiTU) and 4.5e-4 (down) for NVFP4 in VRAM, i.e. the
+  mma lane map, the fragment layout and the dequantize-to-FP16 staging are
+  right.
+- Overflow was ruled out by arithmetic: the fixture's NVFP4 scale bytes are
+  `% 65` (scale <= 2*1.875, values <= 12), Q5_K `d`/`dmin` bias to 2^-10/2^-8,
+  Q8_0 `d` to 2^-8, and inputs are |x| <= 1.7, so every staged FP16 value is
+  small and every dot is O(100). `portable::situ` is finite for finite *and*
+  infinite inputs (it only propagates a NaN), so a NaN means a NaN operand
+  reached the kernel: the suspicion is a route index or an activation read,
+  not the arithmetic.
+- Compute-sanitizer is **not** in the CUDA 12.9 toolkit slice this box uses
+  (`.../cuda-toolkit/bin` has nvcc/nvlink/ptxas only, and no nixpkgs attribute
+  tried provides `compute-sanitizer`), so the next session should either get a
+  toolkit with it and run
+  `compute-sanitizer --tool memcheck --kernel-name regex:tc_ <strata-tests>`,
+  or bisect the fixture: run the skewed shape with one group, then 48, then
+  256 vs 1024 tokens, which separates the padding path (count not a multiple of
+  64) from the multi-route-tile path (count > 64, so grid.y > 1).
+- The diagnostic hook is in place: when a tensor-core comparison finds a
+  non-finite value it prints the route, token, rank, expert, the fixture bound
+  and the owning group's begin/count, and it names which side was non-finite.
+
 ## Gates
 
 1. `tests/test_inkling2_moe_grouped.cpp`: the existing bit-exact comparison

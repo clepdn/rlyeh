@@ -171,13 +171,16 @@ void fill_input(std::vector<float>& x, std::mt19937& rng) {
 // numbers it checks so a tightened cap is a measurement, not a guess.
 void compare_near(const float* reference, const float* got, std::size_t n, const std::string& label,
                   double rel_l2_cap) {
+    (void)reference;
     std::vector<float> a(n), b(n);
     cuda_ok(cudaMemcpy(a.data(), reference, n * sizeof(float), cudaMemcpyDeviceToHost));
     cuda_ok(cudaMemcpy(b.data(), got, n * sizeof(float), cudaMemcpyDeviceToHost));
     double sq = 0.0, ref_sq = 0.0, max_abs = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
-            throw std::runtime_error(label + " produced a non-finite value at " + std::to_string(i));
+            throw std::runtime_error(label + " produced a non-finite value at " + std::to_string(i) +
+                                     " (reference finite=" + (std::isfinite(a[i]) ? "yes" : "no") +
+                                     ", tensor-core finite=" + (std::isfinite(b[i]) ? "yes" : "no") + ")");
         }
         const double d = static_cast<double>(b[i]) - a[i];
         max_abs = std::max(max_abs, std::fabs(d));
@@ -291,6 +294,30 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
                               (mapped ? " mapped" : " VRAM") + (skewed ? " skewed " : " random ") +
                               (tensor_cores ? " tc " : " ");
     if (tensor_cores) {
+        {
+            // Diagnostic: name the group and the route behind the first
+            // non-finite tensor-core value.
+            std::vector<float> probe(std::size_t(routes) * kMoeIntermediate);
+            cuda_ok(cudaMemcpy(probe.data(), grouped.situ.device(), probe.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < probe.size(); ++i) {
+                if (std::isfinite(probe[i])) continue;
+                const auto route = static_cast<int>(i / kMoeIntermediate);
+                const auto col = static_cast<int>(i % kMoeIntermediate);
+                const int id = ids[static_cast<std::size_t>(route)];
+                std::cout << "NONFINITE route=" << route << " col=" << col << " token=" << route / kMoeTop
+                          << " rank=" << route % kMoeTop << " expert=" << id << " bound=" << bound
+                          << " tokens=" << tokens;
+                for (const auto& g : schedule.groups) {
+                    if (g.expert.gate_up == records[static_cast<std::size_t>(id)].gate_up &&
+                        g.begin <= route && route < g.begin + g.count) {
+                        std::cout << " group begin=" << g.begin << " count=" << g.count;
+                    }
+                }
+                std::cout << '\n';
+                break;
+            }
+        }
         compare_near(reference.situ.device(), grouped.situ.device(), std::size_t(routes) * kMoeIntermediate,
                      label + "SiTU", 1.0e-2);
         compare_near(reference.down.device(), grouped.down.device(), std::size_t(routes) * kMoeHidden,
