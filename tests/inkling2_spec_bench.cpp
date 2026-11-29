@@ -87,9 +87,9 @@ std::vector<std::uint32_t> read_prompt(const char* path) {
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const char* gguf = std::getenv("STRATA_INKLING2_GGUF");
     if (gguf == nullptr || *gguf == '\0') throw std::runtime_error("set STRATA_INKLING2_GGUF to tokenize a .txt prompt");
-    auto metadata = load_gguf_metadata(gguf);
+    auto metadata = strata::load_gguf_metadata(gguf);
     if (!metadata.ok()) throw std::runtime_error(metadata.errors.empty() ? "bad GGUF" : metadata.errors.front());
-    auto tokenizer = Inkling2Tokenizer::load_from_gguf(metadata.value);
+    auto tokenizer = strata::Inkling2Tokenizer::load_from_gguf(metadata.value);
     if (!tokenizer.ok()) throw std::runtime_error(tokenizer.errors.empty() ? "bad tokenizer" : tokenizer.errors.front());
     auto encoded = tokenizer.value.encode(text);
     if (!encoded.ok()) throw std::runtime_error(encoded.errors.empty() ? "cannot encode" : encoded.errors.front());
