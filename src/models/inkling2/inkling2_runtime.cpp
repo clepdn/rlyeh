@@ -2,6 +2,7 @@
 
 #include "inkling2_cpu_workers.hpp"
 #include "inkling2_runtime_device.hpp"
+#include "strata/models/inkling2/inkling2_prefill_span.hpp"
 #include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
 
@@ -226,7 +227,8 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
-           flag("STRATA_INKLING2_PRELOAD", o.preload_experts);
+           flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
+           count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
@@ -249,6 +251,7 @@ struct Inkling2Runtime::State {
     CpuExpertWorkers workers;
     RuntimeWeights weights{};
     RuntimeOptions options;
+    PrefillSpanPlan plan;
     ExpertFrequencyCache cache;
     std::vector<ExpertPromotion> promotions;
     std::uint64_t expert_uses{};
@@ -314,6 +317,12 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     state->options.chunk = std::min(options.chunk, options.context);
     std::string error;
     if (!apply_environment(state->options, error)) return failure(std::move(error));
+    // The visit-major page must be whole chunks; see
+    // docs/models/inkling2-prefill-span.md.
+    const auto span = plan_prefill_span({state->options.chunk, state->options.prefill_span,
+                                         state->options.context});
+    if (!span.ok()) return {span.errors};
+    state->plan = span.value;
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
@@ -390,12 +399,20 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         ~Resume() { if (w.running()) w.pause(); }
     };
     while (!tokens.empty()) {
-        const auto n = std::min(tokens.size(), static_cast<std::size_t>(s.options.chunk));
+        const auto page = static_cast<std::size_t>(s.plan.page());
+        const auto n = std::min(tokens.size(), page);
         const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
         std::string error;
+        const bool visit_major = !s.plan.visit_major() ? false : n > 1;
         if (n == 1 && s.workers.running()) {
             Resume resume(s.workers);
             if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+                return failure(std::move(error));
+            }
+        } else if (visit_major) {
+            // One page: every visit runs over all n tokens before the next.
+            if (!s.device.forward_span(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace,
+                                       error)) {
                 return failure(std::move(error));
             }
         } else if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {

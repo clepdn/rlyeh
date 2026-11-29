@@ -14,6 +14,14 @@ struct RuntimeOptions {
     int device{0};
     std::uint32_t context{2048};
     std::uint32_t chunk{1024};  // prefill tokens per forward (grouped experts amortize over the chunk)
+    // Visit-major prompt prefill page, in tokens: a whole number of chunks, or
+    // 0 to keep the chunked path. Every visit then runs over the whole page
+    // before the next visit starts, so one expert record read from host RAM
+    // serves `prefill_span` tokens instead of `chunk`. Only the residual
+    // streams cross a visit; attention and the loop scratch stay chunk-sized.
+    // The tile is the chunk, so both paths produce identical logits
+    // (docs/models/inkling2-prefill-span.md).
+    std::uint32_t prefill_span{0};
     bool profile{};
     // Keep the routed expert ids of the last forward chunk (last_routes()).
     bool record_routes{};
@@ -59,8 +67,10 @@ struct RuntimeProfile {
     double launch_ms{};                   // host time enqueueing forwards (before the final wait)
 };
 
-// Optional, synchronous host checkpoint of [chunk_tokens, hidden]. Visit is
-// -1 for embedding and final norm. Data is borrowed only during the callback.
+// Optional, synchronous host checkpoint of [tokens, hidden] for one tile of
+// the forward. Visit is -1 for embedding and final norm. `position` is the
+// absolute position of the tile's first row, so a visit-major page reports one
+// call per tile. Data is borrowed only during the callback.
 enum class ResidualStage { Embedding, Attention, Ffn, OutputNorm };
 using ResidualTrace = std::function<void(ResidualStage, int visit, int position,
                                          std::span<const float>)>;
