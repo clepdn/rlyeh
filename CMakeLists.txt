@@ -333,6 +333,10 @@ add_library(strata_inkling2_device STATIC
     ${STRATA_INKLING2_MOE_SOURCE}
     ${STRATA_INKLING2_MOE_GROUPED_SOURCE}
     ${STRATA_INKLING2_ATTENTION_SOURCE}
+    # The four-bit KV format and its host oracle: the kernels that produce
+    # those bytes live here, so the format header is owned here too. Plain
+    # host C++, built in CUDA and CPU-only configurations alike.
+    src/models/inkling2/inkling2_kv4.cpp
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)
@@ -354,6 +358,26 @@ if(STRATA_HAS_INKLING2_CUDA)
     target_compile_definitions(strata_inkling2_device INTERFACE STRATA_HAS_INKLING2_ATTENTION_CUDA=1)
 endif()
 target_link_libraries(strata_models PUBLIC strata_inkling2_device)
+
+if(STRATA_HAS_INKLING2_CUDA)
+    # Standalone check of the opt-in four-bit KV format. It uses no tensor
+    # cores, so it is also runnable in an SM61 fallback build; the attention
+    # kernels themselves still require SM75 at run time.
+    add_executable(strata-inkling2-kv4-device
+        tests/cuda/inkling2_kv4_device.cu
+        src/models/inkling2/inkling2_kv4.cpp
+    )
+    target_include_directories(strata-inkling2-kv4-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(strata-inkling2-kv4-device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata-inkling2-kv4-device PRIVATE
+        strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata-inkling2-kv4-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
+    add_test(NAME strata-inkling2-kv4-device COMMAND strata-inkling2-kv4-device)
+endif()
 
 add_library(strata_app STATIC
     src/app/runtime.cpp
@@ -590,6 +614,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_cpu_experts.cpp
         tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
+        tests/test_inkling2_kv4.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp

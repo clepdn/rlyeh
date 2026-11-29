@@ -250,7 +250,8 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            number("STRATA_INKLING2_SNAPSHOT_GIB", o.snapshot_gib, 0.0, 64.0) &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
-           count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535);
+           count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
+           flag("STRATA_INKLING2_KV4", o.kv4);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {

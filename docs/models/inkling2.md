@@ -142,6 +142,77 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
+| `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
+
+### Compressed full-attention KV (opt-in)
+
+`STRATA_INKLING2_KV4=1` (`RuntimeOptions::kv4`) replaces the KV ring of the
+eight full-attention visits with a four-bit cache; every sliding visit stays
+exact FP16. Each head's 128-coordinate K and V vector is rotated with a
+normalized Walsh-Hadamard transform, then quantized symmetrically to levels
+-7..7 with one scale per 32-coordinate group. The transform is orthonormal and
+its own inverse, so scores use a rotated query (`dot(qH, kH) == dot(q, k)`) and
+the value mix is rotated back once per head before the gate. One stored vector
+is 72 bytes (64 of nibbles, four binary16 scales) instead of 256 FP16 bytes,
+so a full visit's ring is 3.55x smaller. The flag applies to every sequence the
+object holds and to the row-batched decode step, and a prompt-boundary snapshot
+carries the compressed rows of the compressed visits (72 bytes per head vector
+instead of 256), so `STRATA_INKLING2_SNAPSHOT_GIB` buys about 3.5x more
+positions with it enabled.
+
+The format and the interfaces of the host reference live in
+`include/strata/models/inkling2/inkling2_kv4.hpp`, its quantize/dequantize and
+attention oracle in `src/models/inkling2/inkling2_kv4.cpp`, and the device
+storage and packed loads in
+`kernels/cuda/detail/inkling2_attn_kv4.inc.cuh`.
+`tests/test_inkling2_kv4.cpp` checks the transform, the round-trip bounds and
+attention from the compressed cache against FP16 attention on synthetic data;
+`tests/cuda/inkling2_kv4_device.cu` (`strata-inkling2-kv4-device`) checks the
+device store and the packed read path, and runs on any SM61+ card because it
+uses no tensor cores.
+
+Measured on the real checkpoint with the 3k-token long-context gate
+(`strata-inkling2-long-context gpu-3k`, RTX 2080 SUPER, 1024-token chunks,
+`STRATA_INKLING2_KV4=1` against `0`: logits at the final prompt positions and
+16 decode steps):
+
+| Observation | exact FP16 KV | `STRATA_INKLING2_KV4=1` |
+| --- | ---: | ---: |
+| prefill logit max abs / rel-L2 vs the llama.cpp golden | 0.745 / 0.0075 | 0.896 / 0.0092 |
+| decode logit max abs / rel-L2 vs the llama.cpp golden | 3.077 / 0.063 | 3.325 / 0.120 |
+| prefill logit max abs / rel-L2 vs the default CUDA path | 0.220 / 0.0020 | 0.693 / 0.0072 |
+| greedy top-1 agreement with the golden trajectory | 17/17 | 17/17 |
+
+What the smaller ring buys, measured on an RTX 2080 SUPER (8 GiB) with
+`strata-chat --model-type inkling2 --devices 0 --max-new 64 --temperature 0`,
+one turn per run, expert arena from free VRAM after the reserve:
+
+| Context / prompt | KV mode | attention + KV | expert arena | prefill tok/s | decode tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 34,816 / 32,816 tok | exact FP16 | 1.60 GiB (full visits 1.06) | 1.63 GiB, 376 slots | 181.25 | 26.65 |
+| 34,816 / 32,816 tok | `STRATA_INKLING2_KV4=1` | 858 MiB (full visits 306) | 2.32 GiB, 537 slots | 172.49 | 28.13 |
+| 131,072 / 105,156 tok | exact FP16 | refused at admission: the context does not fit | - | - | - |
+| 131,072 / 105,156 tok | `STRATA_INKLING2_KV4=1` | 1.66 GiB (full visits 1.13) | 1.60 GiB, 370 slots | 163.75 | 20.38 |
+
+At 32k the four-bit ring frees ~0.8 GiB of VRAM, the arena grows 42% and
+decode is 5.6% faster; prefill is 4.8% slower, because each stored row is now
+rotated and quantized. At 128k the exact path does not fit on an 8 GiB card at
+all (the eight full-attention rings alone are 4.29 GiB), while the compressed
+cache runs with 1.66 GiB of attention and KV. The 128k prompt is the 32k
+public-domain Alice text repeated to ~105k tokens.
+
+The long-context gates also pass with the compressed cache enabled
+(`STRATA_INKLING2_KV4=1`, `strata-inkling2-long-context`): at 10,273 tokens
+greedy top-1 is 17/17 with the 1,024-token replay (16/17 with the 127-token
+replay) and the worst prefill logit delta against the llama.cpp golden is
+1.00–1.17; at 32,801 tokens top-1 is 17/17 with a worst prefill delta of
+1.70–1.74. Both report zero failures.
+
+The gate's own caps still pass with the compressed cache, so its errors stay
+inside the envelope the runtime already ships. A multi-token full visit stages
+each dequantized row into the tensor-core tile's binary16, which is a further
+~5e-4 relative on top of the format's ~12% per-vector error; the decode and
+FP32 split paths read the dequantized value in F32.
 
 Measured on an RTX 2080 SUPER (8 GiB, SM75) and Ryzen 7 7800X3D;
 1,024-token chunks, one sequence, greedy decode, load time excluded. Each

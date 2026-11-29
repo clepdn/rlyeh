@@ -26,6 +26,14 @@ namespace {
     return value == nullptr ? std::string{} : std::string{value};
 }
 
+// A fixture variable that names a missing path is a skip, not a failure: a
+// sanitized suite (tools/quiet points the model paths at /nonexistent) must
+// report "no fixture" rather than an error.
+void require_fixture_exists(const char* name, const std::filesystem::path& path, bool directory) {
+    const bool present = directory ? std::filesystem::is_directory(path) : std::filesystem::is_regular_file(path);
+    if (!present) SKIP(std::string(name) + " does not exist: " + path.string());
+}
+
 [[nodiscard]] std::string read_fixture(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) throw std::runtime_error("cannot open fixture " + path.string());
@@ -79,6 +87,7 @@ void require_encode(const strata::Inkling2Tokenizer& tokenizer,
     if (override.empty() && (home.empty() || !std::filesystem::is_regular_file(path))) {
         SKIP("set STRATA_INKLING2_GGUF to the Inkling 2 Mini GGUF");
     }
+    require_fixture_exists("STRATA_INKLING2_GGUF", path, false);
     const auto metadata = strata::load_gguf_metadata(path.string());
     if (!metadata.ok()) throw std::runtime_error(metadata.errors.front());
     auto tokenizer = strata::Inkling2Tokenizer::load_from_gguf(metadata.value);
@@ -147,6 +156,7 @@ TEST_CASE("Inkling2 checkpoint tokenizer matches all S0 llama-tokenize fixtures"
     if (override.empty() && (home.empty() || !std::filesystem::is_regular_file(path))) {
         SKIP("set STRATA_INKLING2_TOKENIZER_FIXTURES to S0's tokenizer/fixtures.jsonl");
     }
+    require_fixture_exists("STRATA_INKLING2_TOKENIZER_FIXTURES", path, false);
     std::ifstream stream(path);
     REQUIRE(stream.is_open());
     const auto tokenizer = load_checkpoint();
@@ -178,6 +188,7 @@ TEST_CASE("Inkling2 renders all S0 chat fixtures and matches their token IDs") {
     if (override.empty() && (home.empty() || !std::filesystem::is_directory(root))) {
         SKIP("set STRATA_INKLING2_CHAT_FIXTURES to S0's chat fixture directory");
     }
+    require_fixture_exists("STRATA_INKLING2_CHAT_FIXTURES", root, true);
     const auto tokenizer = load_checkpoint();
     for (const auto* name : {"system-user", "multi-turn", "effort-minimal"}) {
         const auto folder = root / name;

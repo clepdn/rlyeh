@@ -1,5 +1,7 @@
 #include "strata/models/inkling2/inkling2_attention.hpp"
 
+#include "strata/models/inkling2/inkling2_kv4.hpp"
+
 #include "strata/kernels/ggml_q8_0.hpp"
 #include "strata/kernels/ggml_quant_device.hpp"
 
@@ -41,12 +43,14 @@ constexpr float kQkClip = 22.627416998F;
 constexpr bool is_full(int visit) { return (visit + 1) % 6 == 0; }
 
 #include "../../../kernels/cuda/detail/inkling2_attn_kv.inc.cuh"
+#include "../../../kernels/cuda/detail/inkling2_attn_kv4.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_prepare.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_projection.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_score.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_prefill_mma.inc.cuh"
 
 static_assert(kMaxSplits == kThreads);
+static_assert(kKv4VectorWidth == kDim && kThreads >= kKv4VectorWidth);
 
 constexpr int ceil_div(int value, int divisor) { return 1 + (value - 1) / divisor; }
 
@@ -57,8 +61,20 @@ bool ok(cudaError_t result, const char* operation, std::string& error) {
 }
 
 bool project_q8(const void* w, int rows, int columns, const float* x,
-                int tokens, float* y, cudaStream_t stream, std::string& error) {
-    if (tokens <= 8) return ggml_q8_0_matvec_device(w, rows, columns, x, tokens, y, stream, error);
+                int tokens, float* y, cudaStream_t stream, std::string& error, bool tensor_cores) {
+    if (tokens <= 8 || !tensor_cores) {
+        // The matvec takes at most eight rows, so a wide chunk without tensor
+        // cores goes through it eight rows at a time. Every row keeps the
+        // arithmetic (and bits) of a one-token projection.
+        for (int done = 0; done < tokens; done += 8) {
+            const int n = std::min(8, tokens - done);
+            if (!ggml_q8_0_matvec_device(w, rows, columns, x + static_cast<std::size_t>(done) * columns, n,
+                                         y + static_cast<std::size_t>(done) * rows, stream, error)) {
+                return false;
+            }
+        }
+        return true;
+    }
     // Every output width in the Mini is a multiple of 64.
     prefill_q8_mma<<<dim3(rows / kQ8MmaTile, ceil_div(tokens, kQ8MmaTile)), 128, 0, stream>>>(
         static_cast<const GgmlBlockQ8_0*>(w), rows, columns, x, tokens, y);
@@ -89,16 +105,26 @@ struct Inkling2Attention::State {
     int sequences{};
     cudaStream_t stream{};
     bool usable = false;
+    // Tensor-core prefill needs SM75; a validation build for older cards runs
+    // the FP32 split kernel instead.
+    bool tensor_cores = true;
     // [sequence][visit]: the position that sequence appends at next.
     std::vector<std::array<int, kAttentionVisits>> next;
     std::array<int, kAttentionVisits> slots{};
+    // Full visits store their ring as four-bit groups when kv4 is enabled; a
+    // visit uses exactly one of the two rings.
+    std::array<bool, kAttentionVisits> compressed{};
     // Where each visit's KV ring starts inside one sequence's block, and how
     // many elements/bytes one sequence occupies.
     std::array<std::size_t, kAttentionVisits> cache_offsets{};
+    std::array<std::size_t, kAttentionVisits> kv4_offsets{};
     std::size_t cache_stride{};     // K/V elements per sequence (all visits)
+    std::size_t kv4_stride{};       // four-bit bytes per sequence (all visits)
     std::size_t history_stride{};   // history floats per sequence (all visits)
     __half* keys{};
     __half* values{};
+    std::uint8_t* keys4{};
+    std::uint8_t* values4{};
     float* history{};
     float* scratch{};
     // [min(sequences, kAttentionDecodeRows)][heads][kMaxSplits][kSplitStride],
@@ -110,6 +136,8 @@ struct Inkling2Attention::State {
         if (positions) cudaFree(positions);
         if (scratch) cudaFree(scratch);
         if (history) cudaFree(history);
+        if (values4) cudaFree(values4);
+        if (keys4) cudaFree(keys4);
         if (values) cudaFree(values);
         if (keys) cudaFree(keys);
     }
@@ -131,11 +159,12 @@ bool Inkling2Attention::cuda_available() noexcept {
 #endif
 }
 
-bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std::string& error) {
-    return initialize(context, max_chunk, 1, stream, error);
+bool Inkling2Attention::initialize(int context, int max_chunk, void* stream, std::string& error, bool kv4) {
+    return initialize(context, max_chunk, 1, stream, error, kv4);
 }
 
-bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, void* stream, std::string& error) {
+bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, void* stream, std::string& error,
+                                   bool kv4) {
     if (state_ || context < 1 || context > (1 << 29) || max_chunk < 1 || max_chunk > context ||
         max_chunk > 65535 || sequences < 1 || sequences > kAttentionMaxSequences) {
         error = "Inkling 2 attention: invalid context/chunk/sequence capacity or already initialized";
@@ -158,21 +187,36 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
     state->max_chunk = max_chunk;
     state->sequences = sequences;
     state->stream = static_cast<cudaStream_t>(stream);
+    {
+        int device{};
+        cudaDeviceProp props{};
+        if (!ok(cudaGetDevice(&device), "read device", error) ||
+            !ok(cudaGetDeviceProperties(&props, device), "read device properties", error)) return false;
+        state->tensor_cores = props.major > 7 || (props.major == 7 && props.minor >= 5);
+    }
     // Value-initialized: every sequence starts at position 0 of every visit.
     state->next.resize(static_cast<std::size_t>(sequences));
-    std::size_t cache_elements = 0;
+    std::size_t cache_elements = 0, kv4_bytes = 0;
     for (int visit = 0; visit < kAttentionVisits; ++visit) {
         // The entire incoming chunk's K/V is appended before any attention
         // reads. Include up to chunk-1 extra slots so early query rows don't
         // lose their oldest visible key if the ring wraps on that append.
+        const bool compressed = kv4 && is_full(visit);
         const int slots = is_full(visit) ? context : std::min(context, kExtent + max_chunk - 1);
         state->slots[visit] = slots;
+        state->compressed[visit] = compressed;
         state->cache_offsets[visit] = cache_elements;
-        cache_elements += static_cast<std::size_t>(slots) * kKv;
+        state->kv4_offsets[visit] = kv4_bytes;
+        if (compressed) {
+            kv4_bytes += static_cast<std::size_t>(slots) * kKvHeads * kKv4VectorBytes;
+        } else {
+            cache_elements += static_cast<std::size_t>(slots) * kKv;
+        }
     }
     state->cache_stride = cache_elements;
+    state->kv4_stride = kv4_bytes;
     state->history_stride = static_cast<std::size_t>(kHistory) * kAttentionVisits;
-    constexpr int scratch_per_token = 4 * kEmb + 4 * kQ + 4 * kKv +
+    constexpr int scratch_per_token = 4 * kEmb + 5 * kQ + 4 * kKv +
                                       kHeads * (kRel + 1 + kTable) + 2 * kDyn;
     // A batched decode step needs one partials row per sequence; the row count
     // is capped by the decode batch limit, not by the sequence capacity.
@@ -183,8 +227,12 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
     const auto copies = static_cast<std::size_t>(sequences);
     const auto history_bytes = sizeof(float) * state->history_stride * copies;
     const auto position_bytes = sizeof(int) * kAttentionVisits * copies;
-    if (!ok(cudaMalloc(&state->keys, cache_elements * copies * sizeof(__half)), "allocate keys", error) ||
-        !ok(cudaMalloc(&state->values, cache_elements * copies * sizeof(__half)), "allocate values", error) ||
+    if ((cache_elements != 0 &&
+         (!ok(cudaMalloc(&state->keys, cache_elements * copies * sizeof(__half)), "allocate keys", error) ||
+          !ok(cudaMalloc(&state->values, cache_elements * copies * sizeof(__half)), "allocate values", error))) ||
+        (kv4_bytes != 0 &&
+         (!ok(cudaMalloc(&state->keys4, kv4_bytes * copies), "allocate compressed keys", error) ||
+          !ok(cudaMalloc(&state->values4, kv4_bytes * copies), "allocate compressed values", error))) ||
         !ok(cudaMalloc(&state->history, history_bytes), "allocate history", error) ||
         !ok(cudaMalloc(&state->scratch, scratch * sizeof(float)), "allocate scratch", error) ||
         !ok(cudaMalloc(&state->positions, position_bytes), "allocate positions", error) ||
@@ -253,6 +301,7 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         return false;
     }
     const bool full = is_full(visit);
+    const bool compressed = s.compressed[visit];
     const bool decode = tokens == 1 && decode_ == AttentionDecodePath::Optimized;
     if (!validate_weights(w, full) || !aligned(x.q, alignof(float)) || !aligned(x.k, alignof(float)) ||
         !aligned(x.v, alignof(float)) || !aligned(output, alignof(float)) ||
@@ -273,6 +322,7 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     auto* nk = share_k_q ? nq : take(kEmb);
     auto* nv = share_v_q ? nq : share_v_k ? nk : take(kEmb);
     auto* q = take(kQ);
+    auto* q_rotated = compressed ? take(kQ) : nullptr;
     auto* k0 = take(kKv);
     auto* v0 = take(kKv);
     auto* k = take(kKv);
@@ -289,8 +339,10 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     auto* partials = next;
     const auto base = static_cast<std::size_t>(sequence);
     auto* history = s.history + base * s.history_stride + static_cast<std::size_t>(visit) * kHistory;
-    auto* keys = s.keys + base * s.cache_stride + s.cache_offsets[visit];
-    auto* values = s.values + base * s.cache_stride + s.cache_offsets[visit];
+    auto* keys = compressed ? nullptr : s.keys + base * s.cache_stride + s.cache_offsets[visit];
+    auto* values = compressed ? nullptr : s.values + base * s.cache_stride + s.cache_offsets[visit];
+    auto* keys4 = compressed ? s.keys4 + base * s.kv4_stride + s.kv4_offsets[visit] : nullptr;
+    auto* values4 = compressed ? s.values4 + base * s.kv4_stride + s.kv4_offsets[visit] : nullptr;
     int* device_position = s.positions + base * kAttentionVisits + static_cast<std::size_t>(visit);
     const int slots = s.slots[visit];
     const auto stream = s.stream;
@@ -307,11 +359,11 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
         if (!ok(cudaGetLastError(), "decode input projections", error)) return false;
     } else {
-        if (!project_q8(w.q, kQ, kEmb, nq, tokens, q, stream, error) ||
-            !project_q8(w.k, kKv, kEmb, nk, tokens, k0, stream, error) ||
-            !project_q8(w.v, kKv, kEmb, nv, tokens, v0, stream, error) ||
-            !project_q8(w.rel, kHeads * kRel, kEmb, nq, tokens, rel, stream, error) ||
-            !project_q8(w.gate, kQ, kEmb, nq, tokens, gate, stream, error)) return false;
+        if (!project_q8(w.q, kQ, kEmb, nq, tokens, q, stream, error, s.tensor_cores) ||
+            !project_q8(w.k, kKv, kEmb, nk, tokens, k0, stream, error, s.tensor_cores) ||
+            !project_q8(w.v, kKv, kEmb, nv, tokens, v0, stream, error, s.tensor_cores) ||
+            !project_q8(w.rel, kHeads * kRel, kEmb, nq, tokens, rel, stream, error, s.tensor_cores) ||
+            !project_q8(w.gate, kQ, kEmb, nq, tokens, gate, stream, error, s.tensor_cores)) return false;
         bf16_project<<<dim3(full ? 8 : 6, tokens, full ? 3 : 1), kThreads, 0, stream>>>(
             {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
         if (!ok(cudaGetLastError(), "BF16 projection", error)) return false;
@@ -322,10 +374,16 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values,
             q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, device_position, slots, full);
         if (!ok(cudaGetLastError(), "decode prepare", error)) return false;
+        if (compressed) {
+            kv4_compress<<<dim3(kKvHeads, 1, 2), kThreads, 0, stream>>>(k, v, keys4, values4, position, slots);
+            kv4_rotate_q<<<dim3(kHeads, 1), kThreads, 0, stream>>>(q_rotated, q, 1);
+            if (!ok(cudaGetLastError(), "store compressed KV", error)) return false;
+        }
         decode_attention_splits<<<dim3(full ? kMaxSplits : kMaxSlidingSplits, 1, kKvHeads), kThreads, 0, stream>>>(
-            q, bias, keys, values, partials, device_position, slots, full);
+            compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, device_position, slots, full);
         if (!ok(cudaGetLastError(), "decode split attention", error)) return false;
-        decode_attention_merge<<<kHeads, kThreads, 0, stream>>>(partials, gate, mix, gated, device_position, full);
+        decode_attention_merge<<<kHeads, kThreads, 0, stream>>>(partials, gate, mix, gated, device_position, full,
+                                                               compressed);
         if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
         decode_output_project<<<kEmb / kDecodeRowsPerBlock, kThreads, 0, stream>>>(
             w.output, gated, history, w.post_conv, output, device_position);
@@ -338,22 +396,29 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         prepare_q_bias<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
             q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, position, full);
         if (!ok(cudaGetLastError(), "prepare Q/relative bias", error)) return false;
+        if (compressed) {
+            kv4_compress<<<dim3(kKvHeads, tokens, 2), kThreads, 0, stream>>>(k, v, keys4, values4, position, slots);
+            kv4_rotate_q<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(q_rotated, q, tokens);
+            if (!ok(cudaGetLastError(), "store compressed KV", error)) return false;
+        }
         const auto shape = split_shape(position, tokens, full);
         // Multi-token chunks use tensor cores (split-FP16, FP32 accumulate);
         // one-token forwards and short sliding chunks with several splits
         // use the FP32 CUDA-core kernel.
-        if (tokens >= kMinMmaTokens && (full || shape.splits == 1)) {
+        if (tokens >= kMinMmaTokens && s.tensor_cores && (full || shape.splits == 1)) {
             prefill_mma<<<dim3(full ? shape.splits : 1, ceil_div(tokens, kMmaTokens), kKvHeads), kMmaThreads, 0, stream>>>(
-                q, bias, keys, values, partials, position, tokens, slots, shape.splits, shape.keys_per_split, full);
+                compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, position, tokens, slots,
+                shape.splits, shape.keys_per_split, full);
         } else {
             attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
-                q, bias, keys, values, partials, position, slots, shape.splits, shape.keys_per_split, full);
+                compressed ? q_rotated : q, bias, keys, values, keys4, values4, partials, position, slots,
+                shape.splits, shape.keys_per_split, full);
         }
         if (!ok(cudaGetLastError(), "split attention", error)) return false;
         attention_merge<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
-            partials, gate, mix, gated, position, shape.splits, shape.keys_per_split, full);
+            partials, gate, mix, gated, position, shape.splits, shape.keys_per_split, full, compressed);
         if (!ok(cudaGetLastError(), "merge attention splits", error) ||
-            !project_q8(w.output, kEmb, kQ, gated, tokens, post0, stream, error)) return false;
+            !project_q8(w.output, kEmb, kQ, gated, tokens, post0, stream, error, s.tensor_cores)) return false;
         post_convolve<<<dim3(ceil_div(kEmb, kThreads), tokens), kThreads, 0, stream>>>(
             post0, history, w.post_conv, output);
         if (!ok(cudaGetLastError(), "output short convolution", error)) return false;
@@ -364,9 +429,24 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
 
     counters[visit] += tokens;
     s.usable = true;
-    if (trace) *trace = {q, k, v, rel, bias, mix,
-                         reinterpret_cast<const std::uint16_t*>(keys),
-                         reinterpret_cast<const std::uint16_t*>(values), slots, history};
+    if (trace) {
+        *trace = {};
+        trace->q = q;
+        trace->k = k;
+        trace->v = v;
+        trace->rel = rel;
+        trace->bias = bias;
+        trace->value_mix = mix;
+        if (compressed) {
+            trace->keys4 = keys4;
+            trace->values4 = values4;
+        } else {
+            trace->keys = reinterpret_cast<const std::uint16_t*>(keys);
+            trace->values = reinterpret_cast<const std::uint16_t*>(values);
+        }
+        trace->cache_slots = slots;
+        trace->history = history;
+    }
     error.clear();
     return true;
 }
@@ -406,6 +486,7 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
     DecodeRows row_map{};
     for (int i = 0; i < rows; ++i) row_map.ids[i] = sequences[i];
     const bool full = is_full(visit);
+    const bool compressed = s.compressed[visit];
     if (!validate_weights(w, full) || !aligned(x.q, alignof(float)) || !aligned(x.k, alignof(float)) ||
         !aligned(x.v, alignof(float)) || !aligned(output, alignof(float)) ||
         output == x.q || output == x.k || output == x.v) {
@@ -446,6 +527,7 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
     auto* nk = share_k_q ? nq : take(kEmb);
     auto* nv = share_v_q ? nq : share_v_k ? nk : take(kEmb);
     auto* q = take(kQ);
+    auto* q_rotated = compressed ? take(kQ) : nullptr;
     auto* k0 = take(kKv);
     auto* v0 = take(kKv);
     auto* k = take(kKv);
@@ -461,8 +543,10 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
     auto* post0 = take(kEmb);
     auto* partials = s.batch_partials;
     auto* history = s.history + static_cast<std::size_t>(visit) * kHistory;
-    auto* keys = s.keys + s.cache_offsets[visit];
-    auto* values = s.values + s.cache_offsets[visit];
+    auto* keys = compressed ? nullptr : s.keys + s.cache_offsets[visit];
+    auto* values = compressed ? nullptr : s.values + s.cache_offsets[visit];
+    auto* keys4 = compressed ? s.keys4 + s.kv4_offsets[visit] : nullptr;
+    auto* values4 = compressed ? s.values4 + s.kv4_offsets[visit] : nullptr;
     int* device_positions = s.positions + visit;
     const int slots = s.slots[visit];
     const auto stream = s.stream;
@@ -472,11 +556,11 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
         {x.q, w.q_norm, nq}, {x.k, w.k_norm, share_k_q ? nullptr : nk},
         {x.v, w.v_norm, (share_v_q || share_v_k) ? nullptr : nv});
     if (!ok(cudaGetLastError(), "input RMSNorm", error)) return false;
-    if (!project_q8(w.q, kQ, kEmb, nq, rows, q, stream, error) ||
-        !project_q8(w.k, kKv, kEmb, nk, rows, k0, stream, error) ||
-        !project_q8(w.v, kKv, kEmb, nv, rows, v0, stream, error) ||
-        !project_q8(w.rel, kHeads * kRel, kEmb, nq, rows, rel, stream, error) ||
-        !project_q8(w.gate, kQ, kEmb, nq, rows, gate, stream, error)) return false;
+    if (!project_q8(w.q, kQ, kEmb, nq, rows, q, stream, error, s.tensor_cores) ||
+        !project_q8(w.k, kKv, kEmb, nk, rows, k0, stream, error, s.tensor_cores) ||
+        !project_q8(w.v, kKv, kEmb, nv, rows, v0, stream, error, s.tensor_cores) ||
+        !project_q8(w.rel, kHeads * kRel, kEmb, nq, rows, rel, stream, error, s.tensor_cores) ||
+        !project_q8(w.gate, kQ, kEmb, nq, rows, gate, stream, error, s.tensor_cores)) return false;
     bf16_project<<<dim3(full ? 8 : 6, rows, full ? 3 : 1), kThreads, 0, stream>>>(
         {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
     if (!ok(cudaGetLastError(), "BF16 projection", error)) return false;
@@ -484,14 +568,21 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
         k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values, q, rel, sink, w.q_clip, w.rel_clip,
         w.rel_bias, bias, device_positions, row_map, s.cache_stride, s.history_stride, slots, full);
     if (!ok(cudaGetLastError(), "decode prepare", error)) return false;
+    if (compressed) {
+        kv4_compress_rows<<<dim3(kKvHeads, rows, 2), kThreads, 0, stream>>>(
+            k, v, keys4, values4, device_positions, row_map, s.kv4_stride, slots);
+        kv4_rotate_q<<<dim3(kHeads, rows), kThreads, 0, stream>>>(q_rotated, q, rows);
+        if (!ok(cudaGetLastError(), "store compressed KV", error)) return false;
+    }
     decode_attention_splits_rows<<<dim3(full ? kMaxSplits : kMaxSlidingSplits, rows, kKvHeads), kThreads, 0,
-                                 stream>>>(q, bias, keys, values, partials, device_positions, row_map,
-                                           s.cache_stride, slots, full);
+                                 stream>>>(compressed ? q_rotated : q, bias, keys, values, keys4, values4,
+                                           partials, device_positions, row_map, s.cache_stride, s.kv4_stride,
+                                           slots, full);
     if (!ok(cudaGetLastError(), "decode split attention", error)) return false;
     decode_attention_merge_rows<<<dim3(kHeads, rows), kThreads, 0, stream>>>(
-        partials, gate, mix, gated, device_positions, row_map, full);
+        partials, gate, mix, gated, device_positions, row_map, full, compressed);
     if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
-    if (!project_q8(w.output, kEmb, kQ, gated, rows, post0, stream, error)) return false;
+    if (!project_q8(w.output, kEmb, kQ, gated, rows, post0, stream, error, s.tensor_cores)) return false;
     decode_post_rows<<<dim3(ceil_div(kEmb, kThreads), rows), kThreads, 0, stream>>>(
         post0, history, w.post_conv, output, device_positions, row_map, s.history_stride);
     if (!ok(cudaGetLastError(), "decode output short convolution", error)) return false;
@@ -504,11 +595,22 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
             const auto row = static_cast<std::size_t>(i);
             const auto sequence = static_cast<std::size_t>(sequences[i]);
             const auto ring = sequence * s.cache_stride;
-            trace[i] = {q + row * kQ, k + row * kKv, v + row * kKv, rel + row * kHeads * kRel,
-                        bias + row * kHeads * kTable, mix + row * kQ,
-                        reinterpret_cast<const std::uint16_t*>(keys + ring),
-                        reinterpret_cast<const std::uint16_t*>(values + ring), slots,
-                        history + sequence * s.history_stride};
+            trace[i] = {};
+            trace[i].q = q + row * kQ;
+            trace[i].k = k + row * kKv;
+            trace[i].v = v + row * kKv;
+            trace[i].rel = rel + row * kHeads * kRel;
+            trace[i].bias = bias + row * kHeads * kTable;
+            trace[i].value_mix = mix + row * kQ;
+            if (compressed) {
+                trace[i].keys4 = keys4 + sequence * s.kv4_stride;
+                trace[i].values4 = values4 + sequence * s.kv4_stride;
+            } else {
+                trace[i].keys = reinterpret_cast<const std::uint16_t*>(keys + ring);
+                trace[i].values = reinterpret_cast<const std::uint16_t*>(values + ring);
+            }
+            trace[i].cache_slots = slots;
+            trace[i].history = history + sequence * s.history_stride;
         }
     }
     error.clear();
@@ -539,11 +641,13 @@ int live_rows(int position, int slots, bool full) noexcept {
 
 std::size_t Inkling2Attention::state_bytes(int sequence, int position) const noexcept {
     if (!state_ || position < 0 || sequence < 0 || sequence >= state_->sequences) return 0U;
-    std::size_t rows = 0U;
+    std::size_t rows = 0U, compressed_rows = 0U;
     for (int visit = 0; visit < kAttentionVisits; ++visit) {
-        rows += static_cast<std::size_t>(live_rows(position, state_->slots[visit], is_full(visit)));
+        const auto live = static_cast<std::size_t>(live_rows(position, state_->slots[visit], is_full(visit)));
+        (state_->compressed[visit] ? compressed_rows : rows) += live;
     }
     return 2U * rows * kKv * sizeof(__half) +
+           2U * compressed_rows * kKvHeads * kKv4VectorBytes +
            sizeof(float) * state_->history_stride +
            sizeof(int) * kAttentionVisits + sizeof(int) * kAttentionVisits;
 }
@@ -563,8 +667,23 @@ bool Inkling2Attention::save_state(std::span<std::byte> out, int sequence, int p
     const auto index = static_cast<std::size_t>(sequence);
     const auto kv_base = index * s.cache_stride;
     std::size_t offset = 0U;
+    const auto kv4_base = index * s.kv4_stride;
     for (int visit = 0; visit < kAttentionVisits; ++visit) {
         const int rows = live_rows(position, s.slots[visit], is_full(visit));
+        if (s.compressed[visit]) {
+            const auto bytes = static_cast<std::size_t>(rows) * kKvHeads * kKv4VectorBytes;
+            const auto keys = out.subspan(offset, bytes);
+            offset += bytes;
+            const auto values = out.subspan(offset, bytes);
+            offset += bytes;
+            if (!ok(cudaMemcpyAsync(keys.data(), s.keys4 + kv4_base + s.kv4_offsets[visit], bytes,
+                                    cudaMemcpyDeviceToHost, s.stream), "copy compressed keys to host", error) ||
+                !ok(cudaMemcpyAsync(values.data(), s.values4 + kv4_base + s.kv4_offsets[visit], bytes,
+                                    cudaMemcpyDeviceToHost, s.stream), "copy compressed values to host", error)) {
+                return false;
+            }
+            continue;
+        }
         const auto bytes = static_cast<std::size_t>(rows) * kKv * sizeof(__half);
         const auto keys = out.subspan(offset, bytes);
         offset += bytes;
@@ -607,10 +726,25 @@ bool Inkling2Attention::restore_state(std::span<const std::byte> in, int sequenc
     auto& s = *state_;
     const auto index = static_cast<std::size_t>(sequence);
     const auto kv_base = index * s.cache_stride;
+    const auto kv4_base = index * s.kv4_stride;
     s.usable = false;
     std::size_t offset = 0U;
     for (int visit = 0; visit < kAttentionVisits; ++visit) {
         const int rows = live_rows(position, s.slots[visit], is_full(visit));
+        if (s.compressed[visit]) {
+            const auto bytes = static_cast<std::size_t>(rows) * kKvHeads * kKv4VectorBytes;
+            const auto keys = in.subspan(offset, bytes);
+            offset += bytes;
+            const auto values = in.subspan(offset, bytes);
+            offset += bytes;
+            if (!ok(cudaMemcpyAsync(s.keys4 + kv4_base + s.kv4_offsets[visit], keys.data(), bytes,
+                                    cudaMemcpyHostToDevice, s.stream), "copy compressed keys back", error) ||
+                !ok(cudaMemcpyAsync(s.values4 + kv4_base + s.kv4_offsets[visit], values.data(), bytes,
+                                    cudaMemcpyHostToDevice, s.stream), "copy compressed values back", error)) {
+                return false;
+            }
+            continue;
+        }
         const auto bytes = static_cast<std::size_t>(rows) * kKv * sizeof(__half);
         const auto keys = in.subspan(offset, bytes);
         offset += bytes;

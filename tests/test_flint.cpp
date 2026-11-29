@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -948,6 +949,7 @@ TEST_CASE("flint: checkpoint index validates the real model when requested") {
     const char* directory = std::getenv("STRATA_FLINT_MODEL_DIR");
     if (directory == nullptr || *directory == '\0')
         SKIP("set STRATA_FLINT_MODEL_DIR to validate a Flint checkpoint");
+    if (!std::filesystem::is_directory(directory)) SKIP("STRATA_FLINT_MODEL_DIR does not exist: " + std::string(directory));
     const auto loaded = strata::flint::load_flint_checkpoint(directory);
     REQUIRE(loaded.ok());
     REQUIRE(loaded.value.moe_layers == 47);
@@ -973,6 +975,7 @@ TEST_CASE("flint: NVFP4 GGUF checkpoint matches the runtime contract") {
     const char* path = std::getenv("STRATA_FLINT_GGUF");
     if (path == nullptr || *path == '\0')
         SKIP("set STRATA_FLINT_GGUF to validate a Flint NVFP4 GGUF checkpoint");
+    if (!std::filesystem::exists(path)) SKIP("STRATA_FLINT_GGUF does not exist: " + std::string(path));
     const auto loaded = strata::flint::load_flint_checkpoint(path);
     REQUIRE(loaded.ok());
     const auto& checkpoint = loaded.value;
@@ -1109,6 +1112,7 @@ TEST_CASE("flint: chunked prefill matches the serial path on the NVFP4 model") {
     const char* path = std::getenv("STRATA_FLINT_GGUF");
     if (path == nullptr || *path == '\0')
         SKIP("set STRATA_FLINT_GGUF to compare the prefill paths");
+    if (!std::filesystem::exists(path)) SKIP("STRATA_FLINT_GGUF does not exist: " + std::string(path));
     if (!strata::flint::dev::available() || strata::flint::dev::device_count() <= 0)
         SKIP("Flint CUDA kernels or an SM75+ device are unavailable");
     std::string device_error;
@@ -1215,6 +1219,7 @@ TEST_CASE("flint: out-of-vocabulary ids are rejected without disturbing the sequ
     const char* directory = std::getenv("STRATA_FLINT_MODEL_DIR");
     if (directory == nullptr || *directory == '\0')
         SKIP("set STRATA_FLINT_MODEL_DIR to exercise the Flint runtime");
+    if (!std::filesystem::is_directory(directory)) SKIP("STRATA_FLINT_MODEL_DIR does not exist: " + std::string(directory));
     if (!strata::flint::dev::available() || strata::flint::dev::device_count() <= 0)
         SKIP("Flint CUDA kernels or an SM75+ device are unavailable");
     std::string device_error;

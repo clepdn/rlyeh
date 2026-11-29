@@ -99,8 +99,12 @@ __device__ __forceinline__ void prepare_kv_head(const float* k0, const float* v0
     const float scale = is_v ? rsqrtf(sum / kDim + kEps)
                              : fminf(1.0F, kQkClip / (sqrtf(sum) + 1.0e-6F));
     (is_v ? v : k)[static_cast<std::size_t>(t) * kKv + c] = a * scale;
-    const auto slot = static_cast<std::size_t>((start + t) % slots);
-    (is_v ? values : keys)[slot * kKv + c] = __float2half_rn(a * scale);
+    // A compressed visit keeps no FP16 ring; its four-bit row is written from
+    // this same FP32 value by kv4_compress after this kernel.
+    if (__half* ring = is_v ? values : keys) {
+        const auto slot = static_cast<std::size_t>((start + t) % slots);
+        ring[slot * kKv + c] = __float2half_rn(a * scale);
+    }
 }
 
 __global__ void prepare_kv(const float* k0, const float* v0, const float* history,
@@ -239,9 +243,13 @@ __global__ void decode_prepare_rows(const float* k0, const float* v0, float* his
     const bool is_v = blockIdx.x >= kKvHeads;
     const auto row_kv = row * kKv;
     auto* row_history = history + sequence * history_stride;
+    // A compressed visit has no FP16 ring at all, so its base is null here and
+    // must stay null (kv4_compress_rows fills that visit's four-bit rows).
+    auto* ring_keys = keys ? keys + sequence * cache_stride : nullptr;
+    auto* ring_values = values ? values + sequence * cache_stride : nullptr;
     prepare_kv_head(k0 + row_kv, v0 + row_kv, row_history, k_conv, v_conv,
                     k_dyn ? k_dyn + row * kDyn : nullptr, v_dyn ? v_dyn + row * kDyn : nullptr,
-                    k + row_kv, v + row_kv, keys + sequence * cache_stride, values + sequence * cache_stride,
+                    k + row_kv, v + row_kv, ring_keys, ring_values,
                     start, slots, head, 0, is_v);
     const int c = head * kDim + threadIdx.x;
     shift_history(row_history + (is_v ? 3 * kKv : 0) + 3 * c, (is_v ? v0 + row_kv : k0 + row_kv)[c]);
@@ -260,4 +268,52 @@ __global__ void decode_post_rows(const float* post0, float* history, const float
     float* state = history + sequence * history_stride + 6 * kKv;
     out[row * kEmb + c] = convolve(post0 + row * kEmb, state, taps, nullptr, kEmb, 0, c);
     shift_history(state + 3 * c, post0[row * kEmb + c]);
+}
+
+
+// Opt-in four-bit KV ring (see inkling2_attn_kv4.inc.cuh): rotate and
+// quantize this chunk's K/V, which prepare_kv has just written to the FP32
+// scratch, into the compressed ring. One block per (head, token, is_v) with
+// one thread per head coordinate.
+__global__ void kv4_compress(const float* k, const float* v, std::uint8_t* keys, std::uint8_t* values,
+                             int start, int slots) {
+    __shared__ float wht[kDim];
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const bool is_v = blockIdx.z != 0;
+    const int c = head * kDim + threadIdx.x;
+    // The exact ring holds binary16; quantizing that same rounding keeps the
+    // two caches comparable and the host oracle exact.
+    const float raw = (is_v ? v : k)[static_cast<std::size_t>(t) * kKv + c];
+    const float rounded = __half2float(__float2half_rn(raw));
+    kv4_store_vector(rounded, (is_v ? values : keys) + kv4_row((start + t) % slots, head), wht);
+}
+
+// Decode rows: as kv4_compress, but each row targets its own sequence's ring
+// at that sequence's next position (the counters have not advanced yet).
+__global__ void kv4_compress_rows(const float* k, const float* v, std::uint8_t* keys, std::uint8_t* values,
+                                  const int* positions, DecodeRows rows, std::size_t kv4_stride, int slots) {
+    __shared__ float wht[kDim];
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
+    const int start = positions[sequence * kAttentionVisits];
+    const int head = blockIdx.x;
+    const bool is_v = blockIdx.z != 0;
+    const auto row_kv = row * kKv;
+    const int c = head * kDim + threadIdx.x;
+    const float raw = (is_v ? v + row_kv : k + row_kv)[c];
+    const float rounded = __half2float(__float2half_rn(raw));
+    std::uint8_t* base = (is_v ? values : keys) + sequence * kv4_stride;
+    kv4_store_vector(rounded, base + kv4_row(start % slots, head), wht);
+}
+
+// Rotated copy of the prepared query: scores against a compressed ring use
+// dot(qH, kH), which equals dot(q, k) because the transform is orthonormal.
+// q and `rotated` are [tokens, kHeads, kDim].
+__global__ void kv4_rotate_q(float* rotated, const float* q, int tokens) {
+    __shared__ float wht[kDim];
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const auto row = (static_cast<std::size_t>(t) * kHeads + head) * kDim;
+    rotated[row + threadIdx.x] = kv4_wht(q[row + threadIdx.x], wht);
 }

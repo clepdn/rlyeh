@@ -51,6 +51,11 @@ struct RuntimeOptions {
     // than the budget is not kept, and the request then only reuses the live
     // sequence by exact extension.
     double snapshot_gib{2.0};
+    // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard
+    // rotated groups (inkling2_attention.hpp: initialize's kv4 flag) instead of
+    // exact FP16, in every sequence and in prompt-boundary snapshots too.
+    // Default off: exact FP16 KV.
+    bool kv4{false};
 };
 
 struct RuntimeProfile {
