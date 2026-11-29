@@ -392,18 +392,17 @@ bool tc_available() {
            (major > 7 || (major == 7 && minor >= 5));
 }
 
-// Tensor-core grouped projection: grid.y covers the largest group's routes and
-// CTAs past a group's own count exit immediately.
+// Tensor-core grouped projection. One CTA per (group, column tile): each walks
+// its own group's route tiles, so the grid no longer depends on the caller's
+// loose max_count (a 4k page sized from it launched 221k CTAs per visit, most
+// of them for tiles past the group's end).
 template <bool Nv>
-bool project_tc(const MoeGroup* groups, int group_count, int max_count, const int* routes, const float* x,
-                float beta, float linear_beta, const MoeWorkspace& w, cudaStream_t stream,
-                std::string& error) {
-    const int route_tiles = (max_count + kTcRouteTile - 1) / kTcRouteTile;
-    tc_gate_up<Nv><<<dim3(kMoeIntermediate / kTcOutTile, route_tiles, group_count), kTcThreads, 0, stream>>>(
+bool project_tc(const MoeGroup* groups, int group_count, const int* routes, const float* x, float beta,
+                float linear_beta, const MoeWorkspace& w, cudaStream_t stream, std::string& error) {
+    tc_gate_up<Nv><<<dim3(kMoeIntermediate / kTcOutTile, group_count), kTcThreads, 0, stream>>>(
         groups, routes, x, beta, linear_beta, w);
     if (!launch_status(error, "Inkling 2 tensor-core gate/up")) return false;
-    tc_down<Nv><<<dim3(kMoeHidden / kTcOutTile, route_tiles, group_count), kTcThreads, 0, stream>>>(
-        groups, routes, w);
+    tc_down<Nv><<<dim3(kMoeHidden / kTcOutTile, group_count), kTcThreads, 0, stream>>>(groups, routes, w);
     return launch_status(error, "Inkling 2 tensor-core down");
 }
 
@@ -433,10 +432,9 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
     // device without mma.sync never gets here.
     if (tensor_cores && tokens > 32 && tc_available()) {
         if (nv) {
-            return project_tc<true>(groups, group_count, max_count, route_list, x, beta, linear_beta, w, s,
-                                    error);
+            return project_tc<true>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
         }
-        return project_tc<false>(groups, group_count, max_count, route_list, x, beta, linear_beta, w, s, error);
+        return project_tc<false>(groups, group_count, route_list, x, beta, linear_beta, w, s, error);
     }
     constexpr int small = 2 * kRows * kWarp;
     constexpr int dense = kRows * kWarp;

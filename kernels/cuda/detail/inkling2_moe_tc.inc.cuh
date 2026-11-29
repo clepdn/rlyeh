@@ -171,8 +171,13 @@ __device__ __forceinline__ void tc_load_row(const void* base, int first, int row
     tc_decode32<Nv, Gate>(staged, k0, tile[row]);
 }
 
-// Gate and up for one expert group: situ[routes][I]. Grid: (I / 64, route
-// tiles, groups).
+// Gate and up for one expert group: situ[routes][I]. Grid: (I / 64, groups):
+// one CTA per (group, column tile) walks the group's route tiles itself, so a
+// launch costs one CTA per live group and column tile instead of
+// `group_count * ceil(max_count / 128)` of them. Deriving the grid from the
+// caller's loose max_count launched 221k CTAs per visit at a 4k page; this
+// walks 2-3 route tiles inside each of 128 * 18 CTAs, and a group with fewer
+// routes than one tile simply does one pass with only its live warps doing mma.
 template <bool Nv>
 __global__ __launch_bounds__(kTcThreads) void tc_gate_up(const MoeGroup* groups, const int* route_list,
                                                          const float* x, float beta, float linear_beta,
@@ -183,95 +188,94 @@ __global__ __launch_bounds__(kTcThreads) void tc_gate_up(const MoeGroup* groups,
     __shared__ __align__(16) __half a[kTcWarps][kTcRoutesPerWarp][kTcKPad];
     __shared__ __align__(16) unsigned char raw[2 * kTcOutTile][kTcRawBytes];
     __shared__ int routes[kTcWarps][kTcRoutesPerWarp];
-    const MoeGroup group = groups[blockIdx.z];
+    const MoeGroup group = groups[blockIdx.y];
     if (group.count == 0) return;
     const auto& expert = group.expert;
     // moe_project_grouped's contract: a group with either matrix missing is
     // skipped whole, exactly like the CUDA-core kernel, so situ and down never
     // disagree about which routes this call produced.
     if (!expert.gate_up || !expert.down) return;
-    const int route_first = blockIdx.y * kTcRouteTile;
-    // A whole tile past the group's routes: exit before any staging, so a
-    // caller's loose max_count costs one compare per CTA.
-    if (route_first >= group.count) return;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int group_id = lane / 4, quad = lane % 4;  // m16n8k8 lane map
-    // This warp's 16 routes; the tail pads with the group's first route, which
-    // the CUDA-core kernel does too and which only live slots store.
-    if (lane < kTcRoutesPerWarp) {
-        const int i = route_first + warp * kTcRoutesPerWarp + lane;
-        routes[warp][lane] = route_list[group.begin + (i < group.count ? i : 0)];
-    }
     const int first = blockIdx.x * kTcOutTile;
     constexpr std::size_t stride = row_bytes<Nv, true>();
     const auto* up_base = static_cast<const unsigned char*>(expert.gate_up) + kMoeIntermediate * stride;
-    float gate[8][4]{}, up[8][4]{};
     // This lane's share of the activation tile: route lane/2, values 16 * (lane%2).
     const int arow = lane >> 1, apart = lane & 1;
-    for (int k0 = 0; k0 < kMoeHidden; k0 += kTcKTile) {
-        __syncthreads();
-        // Half the CTA stages and decodes the gate rows, half the up rows.
-        if (threadIdx.x < kTcOutTile) {
-            tc_load_row<Nv, true>(expert.gate_up, first, threadIdx.x, k0, raw[threadIdx.x], wg);
-        } else if (threadIdx.x < 2 * kTcOutTile) {
-            const int row = threadIdx.x - kTcOutTile;
-            tc_load_row<Nv, true>(up_base, first, row, k0, raw[threadIdx.x], wu);
+    for (int route_first = 0; route_first < group.count; route_first += kTcRouteTile) {
+        float gate[8][4]{}, up[8][4]{};
+        // This warp's 16 routes; the tail pads with the group's first route, which
+        // the CUDA-core kernel does too and which only live slots store.
+        if (lane < kTcRoutesPerWarp) {
+            const int i = route_first + warp * kTcRoutesPerWarp + lane;
+            routes[warp][lane] = route_list[group.begin + (i < group.count ? i : 0)];
         }
-        {
-            const float* src =
-                x + static_cast<std::size_t>(routes[warp][arow] / kMoeTop) * kMoeHidden + k0 + apart * 16;
-            const float4 v0 = __ldg(reinterpret_cast<const float4*>(src));
-            const float4 v1 = __ldg(reinterpret_cast<const float4*>(src) + 1);
-            const float4 v2 = __ldg(reinterpret_cast<const float4*>(src) + 2);
-            const float4 v3 = __ldg(reinterpret_cast<const float4*>(src) + 3);
-            const __half2 h[8] = {__floats2half2_rn(v0.x, v0.y), __floats2half2_rn(v0.z, v0.w),
-                                  __floats2half2_rn(v1.x, v1.y), __floats2half2_rn(v1.z, v1.w),
-                                  __floats2half2_rn(v2.x, v2.y), __floats2half2_rn(v2.z, v2.w),
-                                  __floats2half2_rn(v3.x, v3.y), __floats2half2_rn(v3.z, v3.w)};
-            __half* dst = a[warp][arow] + apart * 16;
+        for (int k0 = 0; k0 < kMoeHidden; k0 += kTcKTile) {
+            __syncthreads();
+            // Half the CTA stages and decodes the gate rows, half the up rows.
+            if (threadIdx.x < kTcOutTile) {
+                tc_load_row<Nv, true>(expert.gate_up, first, threadIdx.x, k0, raw[threadIdx.x], wg);
+            } else if (threadIdx.x < 2 * kTcOutTile) {
+                const int row = threadIdx.x - kTcOutTile;
+                tc_load_row<Nv, true>(up_base, first, row, k0, raw[threadIdx.x], wu);
+            }
+            {
+                const float* src =
+                    x + static_cast<std::size_t>(routes[warp][arow] / kMoeTop) * kMoeHidden + k0 + apart * 16;
+                const float4 v0 = __ldg(reinterpret_cast<const float4*>(src));
+                const float4 v1 = __ldg(reinterpret_cast<const float4*>(src) + 1);
+                const float4 v2 = __ldg(reinterpret_cast<const float4*>(src) + 2);
+                const float4 v3 = __ldg(reinterpret_cast<const float4*>(src) + 3);
+                const __half2 h[8] = {__floats2half2_rn(v0.x, v0.y), __floats2half2_rn(v0.z, v0.w),
+                                      __floats2half2_rn(v1.x, v1.y), __floats2half2_rn(v1.z, v1.w),
+                                      __floats2half2_rn(v2.x, v2.y), __floats2half2_rn(v2.z, v2.w),
+                                      __floats2half2_rn(v3.x, v3.y), __floats2half2_rn(v3.z, v3.w)};
+                __half* dst = a[warp][arow] + apart * 16;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) *reinterpret_cast<__half2*>(dst + 2 * i) = h[i];
-        }
-        __syncthreads();
-        // A warp whose routes are all past the group's end skips its products.
-        // It still takes part in the staging above and the barriers below:
-        // an early return here would leave weight rows unstaged for the warps
-        // that stay, which is exactly how the first version of this kernel
-        // produced non-finite values on a group with fewer than 16 routes.
-        if (route_first + warp * kTcRoutesPerWarp < group.count) {
+                for (int i = 0; i < 8; ++i) *reinterpret_cast<__half2*>(dst + 2 * i) = h[i];
+            }
+            __syncthreads();
+            // A warp whose routes are all past the group's end skips its products.
+            // It still takes part in the staging above and the barriers below:
+            // an early return here would leave weight rows unstaged for the warps
+            // that stay, which is exactly how the first version of this kernel
+            // produced non-finite values on a group with fewer than 16 routes.
+            if (route_first + warp * kTcRoutesPerWarp < group.count) {
 #pragma unroll
-            for (int ks = 0; ks < kTcKTile / kTcKStep; ++ks) {
-                const int kk = ks * kTcKStep + 2 * quad;
-                const unsigned ar0 = *reinterpret_cast<const unsigned*>(&a[warp][group_id][kk]);
-                const unsigned ar1 = *reinterpret_cast<const unsigned*>(&a[warp][group_id + 8][kk]);
+                for (int ks = 0; ks < kTcKTile / kTcKStep; ++ks) {
+                    const int kk = ks * kTcKStep + 2 * quad;
+                    const unsigned ar0 = *reinterpret_cast<const unsigned*>(&a[warp][group_id][kk]);
+                    const unsigned ar1 = *reinterpret_cast<const unsigned*>(&a[warp][group_id + 8][kk]);
 #pragma unroll
-                for (int nt = 0; nt < 8; ++nt) {
-                    const int col = nt * kTcNStep + group_id;
-                    tc_mma_16808(gate[nt], ar0, ar1, *reinterpret_cast<const unsigned*>(&wg[col][kk]));
-                    tc_mma_16808(up[nt], ar0, ar1, *reinterpret_cast<const unsigned*>(&wu[col][kk]));
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const int col = nt * kTcNStep + group_id;
+                        tc_mma_16808(gate[nt], ar0, ar1, *reinterpret_cast<const unsigned*>(&wg[col][kk]));
+                        tc_mma_16808(up[nt], ar0, ar1, *reinterpret_cast<const unsigned*>(&wu[col][kk]));
+                    }
                 }
             }
         }
-    }
-    const float scale = Nv ? expert.gate_up_scale : 1.0F;
+        const float scale = Nv ? expert.gate_up_scale : 1.0F;
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+        for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int r = warp * kTcRoutesPerWarp + group_id + (j / 2) * 8;
-            if (route_first + r >= group.count) continue;
-            const int col = first + nt * kTcNStep + 2 * quad + (j % 2);
-            const int out = routes[warp][group_id + (j / 2) * 8];
-            ws.situ[static_cast<std::size_t>(out) * kMoeIntermediate + col] =
-                portable::situ(__fmul_rn(gate[nt][j], scale), __fmul_rn(up[nt][j], scale), beta, linear_beta);
+            for (int j = 0; j < 4; ++j) {
+                const int r = warp * kTcRoutesPerWarp + group_id + (j / 2) * 8;
+                if (route_first + r >= group.count) continue;
+                const int col = first + nt * kTcNStep + 2 * quad + (j % 2);
+                const int out = routes[warp][group_id + (j / 2) * 8];
+                ws.situ[static_cast<std::size_t>(out) * kMoeIntermediate + col] =
+                    portable::situ(__fmul_rn(gate[nt][j], scale), __fmul_rn(up[nt][j], scale), beta, linear_beta);
+            }
         }
-    }
+    }  // route tile
 #else
     __trap();
 #endif
 }
 
-// Down projection: down[routes][H], K = I. Grid: (H / 64, route tiles, groups).
+// Down projection: down[routes][H], K = I. Grid: (H / 64, groups), the same
+// one-CTA-per-(group, column tile) walk as tc_gate_up.
 template <bool Nv>
 __global__ __launch_bounds__(kTcThreads) void tc_down(const MoeGroup* groups, const int* route_list,
                                                       MoeWorkspace ws) {
@@ -280,66 +284,66 @@ __global__ __launch_bounds__(kTcThreads) void tc_down(const MoeGroup* groups, co
     __shared__ __align__(16) __half a[kTcWarps][kTcRoutesPerWarp][kTcKPad];
     __shared__ __align__(16) unsigned char raw[kTcOutTile][kTcRawBytes];
     __shared__ int routes[kTcWarps][kTcRoutesPerWarp];
-    const MoeGroup group = groups[blockIdx.z];
+    const MoeGroup group = groups[blockIdx.y];
     if (group.count == 0) return;
     const auto& expert = group.expert;
     if (!expert.gate_up || !expert.down) return;
-    const int route_first = blockIdx.y * kTcRouteTile;
-    if (route_first >= group.count) return;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int group_id = lane / 4, quad = lane % 4;
-    if (lane < kTcRoutesPerWarp) {
-        const int i = route_first + warp * kTcRoutesPerWarp + lane;
-        routes[warp][lane] = route_list[group.begin + (i < group.count ? i : 0)];
-    }
     const int first = blockIdx.x * kTcOutTile;
-    float acc[8][4]{};
     const int arow = lane >> 1, apart = lane & 1;
-    for (int k0 = 0; k0 < kMoeIntermediate; k0 += kTcKTile) {
-        __syncthreads();
-        if (threadIdx.x < kTcOutTile) tc_load_row<Nv, false>(expert.down, first, threadIdx.x, k0, raw[threadIdx.x], wd);
-        {
-            const float* src = ws.situ + static_cast<std::size_t>(routes[warp][arow]) * kMoeIntermediate + k0 +
-                               apart * 16;
-            const float4 v0 = __ldg(reinterpret_cast<const float4*>(src));
-            const float4 v1 = __ldg(reinterpret_cast<const float4*>(src) + 1);
-            const float4 v2 = __ldg(reinterpret_cast<const float4*>(src) + 2);
-            const float4 v3 = __ldg(reinterpret_cast<const float4*>(src) + 3);
-            const __half2 h[8] = {__floats2half2_rn(v0.x, v0.y), __floats2half2_rn(v0.z, v0.w),
-                                  __floats2half2_rn(v1.x, v1.y), __floats2half2_rn(v1.z, v1.w),
-                                  __floats2half2_rn(v2.x, v2.y), __floats2half2_rn(v2.z, v2.w),
-                                  __floats2half2_rn(v3.x, v3.y), __floats2half2_rn(v3.z, v3.w)};
-            __half* dst = a[warp][arow] + apart * 16;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) *reinterpret_cast<__half2*>(dst + 2 * i) = h[i];
+    for (int route_first = 0; route_first < group.count; route_first += kTcRouteTile) {
+        float acc[8][4]{};
+        if (lane < kTcRoutesPerWarp) {
+            const int i = route_first + warp * kTcRoutesPerWarp + lane;
+            routes[warp][lane] = route_list[group.begin + (i < group.count ? i : 0)];
         }
-        __syncthreads();
-        if (route_first + warp * kTcRoutesPerWarp < group.count) {
+        for (int k0 = 0; k0 < kMoeIntermediate; k0 += kTcKTile) {
+            __syncthreads();
+            if (threadIdx.x < kTcOutTile) tc_load_row<Nv, false>(expert.down, first, threadIdx.x, k0, raw[threadIdx.x], wd);
+            {
+                const float* src = ws.situ + static_cast<std::size_t>(routes[warp][arow]) * kMoeIntermediate + k0 +
+                                   apart * 16;
+                const float4 v0 = __ldg(reinterpret_cast<const float4*>(src));
+                const float4 v1 = __ldg(reinterpret_cast<const float4*>(src) + 1);
+                const float4 v2 = __ldg(reinterpret_cast<const float4*>(src) + 2);
+                const float4 v3 = __ldg(reinterpret_cast<const float4*>(src) + 3);
+                const __half2 h[8] = {__floats2half2_rn(v0.x, v0.y), __floats2half2_rn(v0.z, v0.w),
+                                      __floats2half2_rn(v1.x, v1.y), __floats2half2_rn(v1.z, v1.w),
+                                      __floats2half2_rn(v2.x, v2.y), __floats2half2_rn(v2.z, v2.w),
+                                      __floats2half2_rn(v3.x, v3.y), __floats2half2_rn(v3.z, v3.w)};
+                __half* dst = a[warp][arow] + apart * 16;
 #pragma unroll
-            for (int ks = 0; ks < kTcKTile / kTcKStep; ++ks) {
-                const int kk = ks * kTcKStep + 2 * quad;
-                const unsigned ar0 = *reinterpret_cast<const unsigned*>(&a[warp][group_id][kk]);
-                const unsigned ar1 = *reinterpret_cast<const unsigned*>(&a[warp][group_id + 8][kk]);
+                for (int i = 0; i < 8; ++i) *reinterpret_cast<__half2*>(dst + 2 * i) = h[i];
+            }
+            __syncthreads();
+            if (route_first + warp * kTcRoutesPerWarp < group.count) {
 #pragma unroll
-                for (int nt = 0; nt < 8; ++nt) {
-                    const int col = nt * kTcNStep + group_id;
-                    tc_mma_16808(acc[nt], ar0, ar1, *reinterpret_cast<const unsigned*>(&wd[col][kk]));
+                for (int ks = 0; ks < kTcKTile / kTcKStep; ++ks) {
+                    const int kk = ks * kTcKStep + 2 * quad;
+                    const unsigned ar0 = *reinterpret_cast<const unsigned*>(&a[warp][group_id][kk]);
+                    const unsigned ar1 = *reinterpret_cast<const unsigned*>(&a[warp][group_id + 8][kk]);
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const int col = nt * kTcNStep + group_id;
+                        tc_mma_16808(acc[nt], ar0, ar1, *reinterpret_cast<const unsigned*>(&wd[col][kk]));
+                    }
                 }
             }
         }
-    }
-    const float scale = Nv ? expert.down_scale : 1.0F;
+        const float scale = Nv ? expert.down_scale : 1.0F;
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+        for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int r = warp * kTcRoutesPerWarp + group_id + (j / 2) * 8;
-            if (route_first + r >= group.count) continue;
-            const int col = first + nt * kTcNStep + 2 * quad + (j % 2);
-            ws.down[static_cast<std::size_t>(routes[warp][group_id + (j / 2) * 8]) * kMoeHidden + col] =
-                __fmul_rn(acc[nt][j], scale);
+            for (int j = 0; j < 4; ++j) {
+                const int r = warp * kTcRoutesPerWarp + group_id + (j / 2) * 8;
+                if (route_first + r >= group.count) continue;
+                const int col = first + nt * kTcNStep + 2 * quad + (j % 2);
+                ws.down[static_cast<std::size_t>(routes[warp][group_id + (j / 2) * 8]) * kMoeHidden + col] =
+                    __fmul_rn(acc[nt][j], scale);
+            }
         }
-    }
+    }  // route tile
 #else
     __trap();
 #endif
