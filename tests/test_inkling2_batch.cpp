@@ -672,3 +672,64 @@ TEST_CASE("Inkling 2 device: batched step cost with the CPU expert workers") {
         for (const float value : logits) REQUIRE(std::isfinite(value));
     }
 }
+
+// The workspace is VRAM the expert arena cannot use, so it is pinned here: the
+// footprint of a (span 0, N slots) configuration has to be the sum of the buffers
+// that configuration actually uses. The FFN post-conv history is the one that got
+// this wrong once (a stride that already counted the visits reserved 48x it), and
+// that quarter of a GiB came straight out of the arena.
+TEST_CASE("Inkling 2 device: the workspace reserves what the configuration uses") {
+    if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    constexpr std::uint32_t kFootprintChunk = 512;
+    constexpr std::uint32_t kFootprintContext = 2048;
+    constexpr std::uint32_t kFootprintSequences = 4;
+    RuntimeOptions options{};
+    options.device = 0;
+    options.context = kFootprintContext;
+    options.chunk = kFootprintChunk;
+    options.sequences = kFootprintSequences;
+    options.expert_cache_gib = 0.0;
+    options.cpu_threads = 0;
+    options.preload_experts = false;
+    RuntimeDevice device;
+    std::string error;
+    // No weights: admission is decided before any tensor is uploaded.
+    REQUIRE(device.initialize(options, 0, error));
+    const auto profile = device.profile();
+    REQUIRE(profile.prefill_chunk_tokens == kFootprintChunk);
+    const std::uint64_t page = profile.prefill_chunk_tokens;
+    const std::uint64_t rows = page;                    // span 0: rows == page
+    const std::uint64_t elements = rows * kEmb;
+    const std::uint64_t visits = kAttentionVisits;
+    const std::uint64_t sequences = kFootprintSequences;
+    const std::uint64_t routes = rows * kMoeTop;
+    const std::uint64_t expected =
+        rows * 4U +                                     // ids
+        elements * 4U * 4U +                            // current, other, bank_first, bank_last
+        elements * 3U * 4U +                            // blocks[3]
+        page * kEmb * 3U * 4U +                         // attn_inputs (chunk-sized)
+        page * 3U * 64U * 4U +                          // rank
+        static_cast<std::uint64_t>(kAttentionDecodeRows) * 200058U * 4U +  // logits staging
+        visits * sequences * (kTaps - 1) * kEmb * 4U +  // FFN post-conv history, one stride per visit
+        rows * kExperts * 4U +                          // router logits
+        visits * routes * 4U +                          // route log
+        routes * 4U +                                   // moe weights
+        routes * kIntermediate * 4U +                   // moe situ
+        routes * kEmb * 4U +                            // moe down
+        static_cast<std::uint64_t>(kAttentionDecodeRows) * 4U +  // row -> sequence map
+        static_cast<std::uint64_t>(kPhysical) * kExperts * 24U + // expert table (2 ptr + 2 float)
+        routes * 24U +                                  // selected experts
+        static_cast<std::uint64_t>(kPhysical) * kExperts +       // residency bytes
+        4U +                                            // mailbox sequence
+        kExperts * 24U +                                // MoE groups
+        (1U + kMoeMaxRoutes) * 4U +                     // CPU route staging
+        4U;                                             // CPU status word
+    const auto actual = profile.workspace_bytes;
+    std::cout << "workspace footprint at " << sequences << " slots, span 0: accounted "
+              << actual << " B, expected " << expected << " B\n";
+    // Exact, up to the rounding of the accounting itself: this is a sum of
+    // allocation sizes, not a measurement.
+    REQUIRE(actual == expected);
+    // And the history really is per visit, not per visit squared.
+    REQUIRE(actual < expected + visits * sequences * (kTaps - 1) * kEmb * 4U);
+}

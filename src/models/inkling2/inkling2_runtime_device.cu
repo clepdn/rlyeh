@@ -143,7 +143,8 @@ struct RuntimeDevice::State {
           stride(o.chunk * kHidden), route_pitch(rows * kMoeTop),
           sequences(static_cast<int>(o.sequences)),
           max_rows(static_cast<int>(std::min<std::uint32_t>(o.sequences, kAttentionDecodeRows))),
-          ffn_stride(kAttentionVisits * static_cast<int>(o.sequences) * (kMoeConvTaps - 1) * kHidden) {}    ~State() {
+          ffn_stride(static_cast<int>(o.sequences) * (kMoeConvTaps - 1) * kHidden) {}
+    ~State() {
         (void)cudaSetDevice(device);
         if (stream) (void)cudaStreamSynchronize(stream);
         if (copy_stream) (void)cudaStreamSynchronize(copy_stream);
@@ -181,7 +182,10 @@ struct RuntimeDevice::State {
     // Floats of FFN post-conv history per logical visit: every sequence's
     // [hidden][taps - 1] taps, sequence-major, so a one-sequence device keeps
     // today's layout and a batched combine finds a sequence's taps at
-    // history + sequence * hidden * (taps - 1).
+    // history + sequence * hidden * (taps - 1). One visit per stride, so the
+    // whole history is kAttentionVisits * ffn_stride floats -- not the other way
+    // round: a stride that already counted the visits would reserve 48x the
+    // memory this model has (a quarter of a GiB of arena at four slots).
     const int ffn_stride;    cudaStream_t stream{};
     std::unique_ptr<Inkling2Attention> attention;
     std::vector<void*> vram;
