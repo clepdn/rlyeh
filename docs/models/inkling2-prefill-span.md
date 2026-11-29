@@ -120,8 +120,10 @@ The tile is the chunk, and a span is a whole number of chunks, so the tile
 partition of a prompt is exactly the chunked partition (`plan_prefill_span`
 rejects anything else). Every tile is therefore issued with the same arguments
 as the chunked path, and the per-token state crosses visits in the same order.
-Three places need care, and the toy schedule test in
-`tests/test_inkling2_prefill_span.cpp` covers all three:
+Three places need care. The toy schedule test in
+`tests/test_inkling2_prefill_span.cpp` compares both schedules over a toy model
+of that state (which is what pins the order); the counter rule below is a
+property of the device code, so the CUDA runtime test is what exercises it:
 
 - **Per-visit bookkeeping, not per-tile.** The residual bank shift at a
   block-start visit and its `saved` counter advance once per visit, after the
