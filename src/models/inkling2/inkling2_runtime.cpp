@@ -279,8 +279,8 @@ struct Inkling2Runtime::State {
     double residency_ms{};
     // Count the chunk's routed uses, then plan the next promotions if the
     // previous batch has landed. Residency only changes between forwards.
-    // `promotions` is how many expert records this step may plan to promote.
-    bool update_residency(std::uint32_t promotions, std::string& error) {
+    // `budget` is how many expert records this step may plan to promote.
+    bool update_residency(std::uint32_t budget, std::string& error) {
         auto& s = *this;
         int tokens = 0;
         const auto routes = s.device.last_routes(tokens);
@@ -304,7 +304,7 @@ struct Inkling2Runtime::State {
         if (!s.device.promotions_idle(idle, error)) return false;
         if (!idle) return true;
         s.promotions.clear();
-        s.cache.plan(promotions, s.promotions);
+        s.cache.plan(budget, s.promotions);
         return s.device.promote(s.weights, s.promotions, error);
     }
 
