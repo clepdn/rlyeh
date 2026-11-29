@@ -541,6 +541,22 @@ TEST_CASE("Inkling2 MTP reference reads exactly the written context rows") {
 
 namespace {
 
+// The runtime captures its taps and the anchor embedding in BF16, so both the
+// device and this comparison see BF16 inputs.
+float bf16_round(float value) {
+    std::uint32_t bits{};
+    std::memcpy(&bits, &value, sizeof(bits));
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+    bits <<= 16;
+    float rounded{};
+    std::memcpy(&rounded, &bits, sizeof(rounded));
+    return rounded;
+}
+
+void bf16_round_all(std::vector<float>& values) {
+    for (float& value : values) value = bf16_round(value);
+}
+
 std::vector<std::byte> to_bf16_bytes(const std::vector<float>& values) {
     std::vector<std::byte> bytes(values.size() * 2U);
     for (std::size_t i = 0; i < values.size(); ++i) {
@@ -630,10 +646,12 @@ TEST_CASE("Inkling 2 DSpark drafter: Q8_0 projections explain the device's hidde
 
     // 33 rows: the local layers see the whole window, the full layer the lot.
     constexpr int kRows = 33;
-    const std::vector<float> taps = random_taps(rng, g, kRows);
+    std::vector<float> taps = random_taps(rng, g, kRows);
+    bf16_round_all(taps);
     exact.write_context(taps, kRows, 0);
     approx.write_context(taps, kRows, 0);
-    const std::vector<float> anchor_embedding = random_vector(rng, static_cast<std::size_t>(g.hidden));
+    std::vector<float> anchor_embedding = random_vector(rng, static_cast<std::size_t>(g.hidden));
+    bf16_round_all(anchor_embedding);
     const std::vector<float> f_rnn = exact.compute_f_rnn(tap_row(taps, g, kRows - 1));
     const auto position = static_cast<std::uint32_t>(kRows);
     const auto anchor = static_cast<std::uint32_t>(g.vocab / 2);
