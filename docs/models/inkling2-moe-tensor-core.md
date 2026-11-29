@@ -2,9 +2,10 @@
 
 Status: **implemented behind `STRATA_INKLING2_TC_EXPERTS` (default off) and
 `STRATA_INKLING2_STAGING_GIB` (default 0, off).** Together they take prefill from
-181/189/... tok/s to 367/461/... tok/s at 1k/10k/... tokens on an 8 GiB RTX 2080
-SUPER (2.0-2.4x), with the same logits semantics: staging is bit-identical to no
-staging, and the tensor-core products stay inside the published golden caps.
+181 / 189 / 181 tok/s to 367 / 461 / 440 tok/s at 1,024 / 10,273 / 32,801 tokens
+on an 8 GiB RTX 2080 SUPER (2.0x, 2.4x, 2.4x), with the same logits semantics:
+staging is bit-identical to no staging, and the tensor-core products stay inside
+the published golden caps.
 
 Neither flag pays alone on the real checkpoint, and that is the whole finding:
 the tensor-core kernel is 5-6x the CUDA-core kernel when an expert's records are
