@@ -209,7 +209,7 @@ void run(int slots, int position) {
     check(cudaMalloc(&d_lists, rows * kKvHeads * kMaxSplits * sizeof(int)), "alloc lists");
     check(cudaMalloc(&d_debug, static_cast<std::size_t>(kKvHeads) * (pages + 4) * sizeof(unsigned)),
           "alloc debug keys");
-    check(cudaMalloc(&d_splits, static_cast<std::size_t>(kMaxSplits) * 4 * sizeof(int)), "alloc debug splits");
+    check(cudaMalloc(&d_splits, static_cast<std::size_t>(2) * kMaxSplits * 4 * sizeof(int)), "alloc debug splits");
     check(cudaMalloc(&d_partials, rows * kHeads * kMaxSplits * kSplitStride * sizeof(float)), "alloc partials");
     check(cudaMalloc(&d_mix, rows * kQ * sizeof(float)), "alloc mix");
     check(cudaMalloc(&d_gated, rows * kQ * sizeof(float)), "alloc gated");
@@ -371,12 +371,15 @@ void run(int slots, int position) {
         d_q, d_bias, d_keys, d_values, nullptr, nullptr, d_partials, d_lists, d_positions, row_map,
         0 /* cache_stride */, 0, slots, kAttentionVisits, d_splits);
     check(cudaDeviceSynchronize(), "page splits");
-    std::vector<int> splits(static_cast<std::size_t>(kMaxSplits) * 4);
+    std::vector<int> splits(static_cast<std::size_t>(2) * kMaxSplits * 4);
     check(cudaMemcpy(splits.data(), d_splits, splits.size() * sizeof(int), cudaMemcpyDeviceToHost), "read splits");
-    std::printf("split blocks: start %d count %d | block 0: page %d len %d | block 60: page %d len %d | block 61: page %d"
-                " len %d | block 124: page %d len %d\n",
-                splits[0], splits[1], splits[2], splits[3], splits[60 * 4 + 2], splits[60 * 4 + 3],
-                splits[61 * 4 + 2], splits[61 * 4 + 3], splits[124 * 4 + 2], splits[124 * 4 + 3]);
+    for (int row = 0; row < rows; ++row) {
+        const int* base = splits.data() + static_cast<std::size_t>(row) * kMaxSplits * 4;
+        std::printf("row %d splits: start %d count %d | block 0 page %d len %d | block 60 page %d len %d | "
+                    "block 61 page %d len %d | block 124 page %d len %d\n",
+                    row, base[0], base[1], base[2], base[3], base[60 * 4 + 2], base[60 * 4 + 3],
+                    base[61 * 4 + 2], base[61 * 4 + 3], base[124 * 4 + 2], base[124 * 4 + 3]);
+    }
     std::vector<float> parts(static_cast<std::size_t>(rows) * kHeads * kMaxSplits * kSplitStride);
     check(cudaMemcpy(parts.data(), d_partials, parts.size() * sizeof(float), cudaMemcpyDeviceToHost),
           "read partials");

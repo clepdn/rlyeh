@@ -309,7 +309,7 @@ __global__ void decode_attention_splits_pages(const float* q, const float* bias,
     const int page = lists[(row * kKvHeads + blockIdx.z) * kMaxSplits + blockIdx.x];
     if (debug_splits != nullptr && threadIdx.x == 0) {
         // [split][4]: start, count, page, length of the visible part of the page
-        int* at = debug_splits + (static_cast<std::size_t>(blockIdx.x) * 4);
+        int* at = debug_splits + ((static_cast<std::size_t>(blockIdx.y) * kMaxSplits + blockIdx.x) * 4);
         at[0] = start;
         at[1] = count;
         at[2] = page;
@@ -321,7 +321,7 @@ __global__ void decode_attention_splits_pages(const float* q, const float* bias,
                          values ? values + ring : nullptr, keys4 ? keys4 + ring4 : nullptr,
                          values4 ? values4 + ring4 : nullptr,
                          partials + row * (kHeads * kMaxSplits * kSplitStride), start, slots, count,
-                         kSparsePageTokens, true, page, 0, blockIdx.z);
+                         kSparsePageTokens, true, page, 0, blockIdx.z, blockIdx.x);
 }
 
 // attention_merge_head's body with the split count given by the caller (the
