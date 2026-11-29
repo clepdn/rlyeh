@@ -307,12 +307,16 @@ struct Inkling2Runtime::State {
         return s.device.promote(s.weights, s.promotions, error);
     }
 
+    // Per slot (RuntimeOptions::sequences): [slots][vocab] logits, the position
+    // each slot has consumed, and whether a slot's logits row belongs to it. A
+    // reset or a restore makes that slot's logits stale and logits(slot) hides
+    // them. batch_logits stages one decode_batch step's rows before they are
+    // scattered into `logits`.
     std::vector<float> logits;
-    std::uint32_t position{};
+    std::vector<float> batch_logits;
+    std::vector<std::uint32_t> slot_position;
+    std::vector<char> slot_logits_valid;
     bool failed{};
-    // False after a reset or a restore: the buffer's contents then belong to a
-    // position the sequence is no longer at, and logits() hides them.
-    bool logits_valid{};
 };
 
 Inkling2Runtime::Inkling2Runtime() = default;
@@ -326,6 +330,10 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     }
     if (options.context == 0 || options.chunk == 0 || options.chunk > kMoeMaxBatch) {
         return failure("Inkling 2: invalid context or prefill chunk capacity");
+    }
+    if (options.sequences == 0 || options.sequences > static_cast<std::uint32_t>(kAttentionMaxSequences)) {
+        return failure("Inkling 2: sequences must be between 1 and " +
+                       std::to_string(kAttentionMaxSequences));
     }
     const auto checkpoint = open_inkling2_checkpoint(gguf);
     if (!checkpoint.ok()) return {checkpoint.errors};
@@ -376,7 +384,12 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
                                   state->weights.linear_beta, error)) return failure(std::move(error));
         state->device.set_hybrid(true);
     }
-    state->logits.resize(c.vocab_size_unpadded);
+    state->options.sequences = std::max<std::uint32_t>(1U, state->options.sequences);
+    const auto slots_count = static_cast<std::size_t>(state->options.sequences);
+    state->logits.assign(slots_count * c.vocab_size_unpadded, 0.0F);
+    state->batch_logits.assign(static_cast<std::size_t>(kAttentionDecodeRows) * c.vocab_size_unpadded, 0.0F);
+    state->slot_position.assign(slots_count, 0U);
+    state->slot_logits_valid.assign(slots_count, 0);
     state_ = std::move(state);
     return {};
 }
@@ -388,18 +401,43 @@ ValidationResult Inkling2Runtime::reset() {
         state_->failed = true;
         return failure(std::move(error));
     }
-    state_->position = 0;
     state_->failed = false;
-    state_->logits_valid = false;
+    std::fill(state_->slot_position.begin(), state_->slot_position.end(), 0U);
+    std::fill(state_->slot_logits_valid.begin(), state_->slot_logits_valid.end(), 0);
+    return {};
+}
+
+int Inkling2Runtime::slots() const noexcept {
+    return state_ ? static_cast<int>(state_->options.sequences) : 0;
+}
+
+ValidationResult Inkling2Runtime::reset(int slot) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    std::string error;
+    if (!s.device.reset(slot, error)) {
+        s.failed = true;
+        return failure(std::move(error));
+    }
+    s.slot_position[static_cast<std::size_t>(slot)] = 0U;
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 0;
     return {};
 }
 
 ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
                                          const ResidualTrace& trace) {
+    return append(0, tokens, trace);
+}
+
+ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t> tokens,
+                                         const ResidualTrace& trace) {
     if (!state_) return failure("Inkling 2 runtime is not initialized");
     auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
     if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
-    if (tokens.empty() || tokens.size() > s.options.context - s.position) {
+    auto& position = s.slot_position[static_cast<std::size_t>(slot)];
+    if (tokens.empty() || tokens.size() > s.options.context - position) {
         return failure("Inkling 2: append is empty or exceeds context capacity");
     }
     for (const auto id : tokens) {
@@ -415,41 +453,100 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         explicit Resume(CpuExpertWorkers& workers) : w(workers) { if (w.running()) w.resume(); }
         ~Resume() { if (w.running()) w.pause(); }
     };
+    const auto vocab = static_cast<std::size_t>(s.weights.vocab);
+    auto slot_logits = [&] {
+        return std::span<float>(s.logits.data() + static_cast<std::size_t>(slot) * vocab, vocab);
+    };
     while (!tokens.empty()) {
         const auto n = std::min(tokens.size(), static_cast<std::size_t>(s.options.chunk));
-        const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
+        const auto logits = n == tokens.size() ? slot_logits() : std::span<float>{};
         std::string error;
         if (n == 1 && s.workers.running()) {
             Resume resume(s.workers);
-            if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+            if (!s.device.forward_sequence(s.weights, slot, static_cast<int>(position), tokens.first(n), logits,
+                                           trace, error)) {
                 return failure(std::move(error));
             }
-        } else if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {
+        } else if (!s.device.forward_sequence(s.weights, slot, static_cast<int>(position), tokens.first(n),
+                                              logits, trace, error)) {
             return failure(std::move(error));
         }
         const auto residency_start = std::chrono::steady_clock::now();
         if (!s.update_residency(error)) return failure(std::move(error));
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
-        s.position += static_cast<std::uint32_t>(n);
-        s.logits_valid = !logits.empty();
+        position += static_cast<std::uint32_t>(n);
+        s.slot_logits_valid[static_cast<std::size_t>(slot)] = !logits.empty();
         tokens = tokens.subspan(n);
     }
     s.failed = false;
     return {};
 }
 
+ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, std::span<const std::uint32_t> tokens) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    if (slot_rows.empty() || slot_rows.size() != tokens.size()) {
+        return failure("Inkling 2: a batched decode step needs one token per slot");
+    }
+    if (slot_rows.size() > static_cast<std::size_t>(kAttentionDecodeRows)) {
+        return failure("Inkling 2: a batched decode step takes at most " +
+                       std::to_string(kAttentionDecodeRows) + " slots");
+    }
+    std::vector<int> positions(slot_rows.size());
+    for (std::size_t i = 0; i < slot_rows.size(); ++i) {
+        if (slot_rows[i] < 0 || slot_rows[i] >= slots()) {
+            return failure("Inkling 2: slot index out of range");
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (slot_rows[j] == slot_rows[i]) return failure("Inkling 2: a batched decode step names a slot twice");
+        }
+        if (tokens[i] >= static_cast<std::uint32_t>(s.weights.vocab)) {
+            return failure("Inkling 2: invalid token ID " + std::to_string(tokens[i]));
+        }
+        positions[i] = static_cast<int>(s.slot_position[static_cast<std::size_t>(slot_rows[i])]);
+    }
+    const auto vocab = static_cast<std::size_t>(s.weights.vocab);
+    const auto rows = std::span<float>(s.batch_logits).first(slot_rows.size() * vocab);
+    std::string error;
+    s.failed = true;
+    if (!s.device.forward_batch(s.weights, positions, slot_rows, tokens, rows, error)) {
+        return failure(std::move(error));
+    }
+    const auto residency_start = std::chrono::steady_clock::now();
+    if (!s.update_residency(error)) return failure(std::move(error));
+    s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
+    for (std::size_t i = 0; i < slot_rows.size(); ++i) {
+        const auto slot = static_cast<std::size_t>(slot_rows[i]);
+        std::copy_n(rows.data() + i * vocab, vocab, s.logits.data() + slot * vocab);
+        s.slot_position[slot] += 1U;
+        s.slot_logits_valid[slot] = 1;
+    }
+    s.failed = false;
+    return {};
+}
+
 std::uint64_t Inkling2Runtime::sequence_state_bytes() const noexcept {
-    if (!state_ || state_->failed) return 0U;
-    return state_->device.sequence_state_bytes();
+    return sequence_state_bytes(0);
+}
+
+std::uint64_t Inkling2Runtime::sequence_state_bytes(int slot) const noexcept {
+    if (!state_ || state_->failed || slot < 0 || slot >= slots()) return 0U;
+    return state_->device.sequence_state_bytes(slot, static_cast<int>(state_->slot_position[static_cast<std::size_t>(slot)]));
 }
 
 ValidationResult Inkling2Runtime::save_sequence(std::span<std::byte> out) const {
+    return save_sequence(0, out);
+}
+
+ValidationResult Inkling2Runtime::save_sequence(int slot, std::span<std::byte> out) const {
     if (!state_) return failure("Inkling 2 runtime is not initialized");
     if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
     std::string error;
     // const_cast: the device copy only reads the sequence, but save_sequence has
     // to synchronize the runtime's stream, which is not a const operation on it.
-    if (!const_cast<State&>(*state_).device.save_sequence(out, error)) {
+    if (!const_cast<State&>(*state_).device.save_sequence(out, slot, error)) {
         return failure(std::move(error));
     }
     return {};
@@ -457,30 +554,46 @@ ValidationResult Inkling2Runtime::save_sequence(std::span<std::byte> out) const 
 
 ValidationResult Inkling2Runtime::restore_sequence(std::span<const std::byte> in,
                                                    std::uint32_t position) {
+    return restore_sequence(0, in, position);
+}
+
+ValidationResult Inkling2Runtime::restore_sequence(int slot, std::span<const std::byte> in,
+                                                   std::uint32_t position) {
     if (!state_) return failure("Inkling 2 runtime is not initialized");
     auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
     if (position > s.options.context) {
         return failure("Inkling 2: snapshot position exceeds the context capacity");
     }
     s.failed = true;
     std::string error;
-    if (!s.device.restore_sequence(in, static_cast<int>(position), error)) {
+    if (!s.device.restore_sequence(in, static_cast<int>(position), slot, error)) {
         return failure(std::move(error));
     }
-    s.position = position;
+    s.slot_position[static_cast<std::size_t>(slot)] = position;
     // The logits describe the position the sequence had before the restore, not
     // this state.
-    s.logits_valid = false;
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 0;
     s.failed = false;
     return {};
 }
 
-std::span<const float> Inkling2Runtime::logits() const noexcept {
-    if (!state_ || state_->failed || state_->position == 0 || !state_->logits_valid) return {};
-    return state_->logits;
+std::span<const float> Inkling2Runtime::logits() const noexcept { return logits(0); }
+
+std::span<const float> Inkling2Runtime::logits(int slot) const noexcept {
+    if (!state_ || state_->failed || slot < 0 || slot >= slots()) return {};
+    const auto index = static_cast<std::size_t>(slot);
+    if (state_->slot_position[index] == 0 || state_->slot_logits_valid[index] == 0) return {};
+    const auto vocab = static_cast<std::size_t>(state_->weights.vocab);
+    return std::span<const float>(state_->logits.data() + index * vocab, vocab);
 }
 
-std::uint32_t Inkling2Runtime::position() const noexcept { return state_ ? state_->position : 0; }
+std::uint32_t Inkling2Runtime::position() const noexcept { return position(0); }
+
+std::uint32_t Inkling2Runtime::position(int slot) const noexcept {
+    if (!state_ || slot < 0 || slot >= slots()) return 0;
+    return state_->slot_position[static_cast<std::size_t>(slot)];
+}
 RuntimeProfile Inkling2Runtime::profile() const noexcept {
     if (!state_) return {};
     auto p = state_->device.profile();
