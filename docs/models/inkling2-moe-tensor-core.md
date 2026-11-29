@@ -132,6 +132,16 @@ projection time; the flag's answer was `!!!!`. The 3k long-context gate
 rel-L2 0.134 against a 0.15 cap, top-1 17/17, 0 failures; chunk invariance
 (chunk 127 vs 1024) stays at 0.070.
 
+End to end, a 9,015-token prefill (`strata-chat`, page 1024, 48 visits, 423 VRAM
+slots of 6144 and 13.8 GiB of pinned host experts) runs at **209.4 tok/s with the
+flag off and 46.1 tok/s with it on**. That is the same speed as the first,
+broken kernel (47.6 tok/s) - the fix restored the arithmetic without changing how
+the weights are moved. Dividing the expert bytes by the visit time, the CUDA-core
+kernel sustains ~12.9 GB/s from pinned RAM (close to this box's PCIe 3.0 x16
+limit) and this one ~2.9 GB/s: it stages 80-byte row segments once per K tile,
+where the CUDA-core kernel copies whole 1584-byte rows coalesced into shared and
+reuses them across every route of the group.
+
 The real checkpoint is the mapped case: 128 experts x 48 layers x ~10 MB of
 records is far more than the card holds, and the runtime's cache covers ~800 of
 6144 slots. So the grouped expert step is bandwidth-bound, and the tensor-core
