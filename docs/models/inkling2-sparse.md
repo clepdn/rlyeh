@@ -1,0 +1,178 @@
+# Sparse paging of the full-attention KV (opt-in)
+
+`STRATA_INKLING2_SPARSE=1` (`RuntimeOptions::sparse`) makes a *decode* token
+read only the most relevant pages of the eight full-attention visits' KV
+instead of the whole context. The 40 sliding-window visits keep exact
+attention on their 1024-token ring, and prompt prefill keeps exact attention
+everywhere, so prefill logits and the KV the prompt writes are unchanged.
+Default off; with the flag off nothing below runs and every existing golden,
+long gate and bit-identity test is unchanged.
+
+## Why the full visits, and why only at decode
+
+A full visit keeps a context-sized ring and attends to every key before it, so
+its cost grows linearly with context while a sliding visit's 1024-key window
+does not. At a 128k context the eight full visits read 8 x 131072 x 8 heads x
+128 coordinates x 2 (K and V) x 2 bytes = 4.29 GiB per token in FP16 (1.13 GiB
+with `STRATA_INKLING2_KV4=1`), which is the ~15 ms/token the attention phase
+reports there; the MoE phase is the other ~35 ms.
+
+The full visits are also the only ones that can be paged safely: they carry no
+RoPE, so a key's contribution depends only on its content and its distance
+(the relative bias table is indexed by `min(query - key, 1024)`), and a page of
+keys is equally meaningful wherever it sits in the context. A sliding visit
+already sees only one window.
+
+Prefill is left exact for a different reason: the tensor-core prefill path
+assigns whole chunks to one GEMM, sparse selection is per query row, and the
+prefill is what produces the KV a decode then reads. Keeping it exact keeps
+prompt-boundary snapshots, prefix reuse and the long gates bit-identical with
+the flag on, so the only thing it changes is what a generated token attends to.
+
+## Pages
+
+A page is `kSparsePageTokens = 64` consecutive positions of one full visit's
+ring: page `p` holds positions `[p*64, p*64+64)`. 64 is one CUDA attention
+tile (`kTileKeys`), so a selected page is exactly one tile of the existing
+split attention, and 64 divides every prefill chunk the runtime admits
+(1024 by default, halved as needed), so page boundaries never cross a chunk.
+The last page of a context that is not a multiple of 64 is simply never
+"complete"; it is always attended exactly (see the recent window below).
+
+## Sketch
+
+Each complete page of each full visit keeps one sketch per KV head. The sketch
+is the page's keys summarized in blocks of `kSparseSubTokens = 16` tokens
+(4 sub-blocks per page):
+
+```
+struct SparseSubSketch {           // 36 bytes, natural alignment
+    std::uint32_t code[8];         // 128 coordinates, 2 bits each
+    float scale;                   // binary32 group scale
+};
+```
+
+* The sub-block *mean* key `m = (1/16) * sum of its 16 key rows` (FP32, in the
+  KV ring's own domain) is rotated by the same normalized Walsh-Hadamard
+  transform the four-bit cache uses (`kv4_rotate` on the host,
+  `kv4_wht` on the device). The transform is orthonormal and symmetric, so
+  `dot(rotate(q), rotate(k)) == dot(q, k)`.
+* `scale = max|rotated| / 3`, so the four symmetric levels are
+  `{-3, -1, +1, +3} * scale` and the largest coordinate maps exactly.
+* Coordinate `d` lives in `code[d >> 4]` at bits `2 * (d & 15)`; the two-bit
+  field holds `c = (m + 3) / 2` for the chosen level multiplier
+  `m in {-3, -1, +1, +3}`, i.e. `level = (2*c - 3) * scale`. Encoding picks the
+  nearest level of `rotated[d] / scale`; a zero vector stores scale 0, which
+  decodes to all-zero levels.
+* A page's score for one query head is
+  `max over the 4 sub-blocks of dot(q_rotated, decoded sub-block)`; the page's
+  score for a KV head is the max over that head's three Q heads
+  (`kGroup = 3`), so a page that any of the three finds relevant is kept.
+
+A zero-mean sub-block scores 0, so the sketch never invents a large score.
+`scale` is FP32 and codes are exact, so host (`inkling2_sparse.cpp`) and
+device produce the same 36 bytes for the same input, which is what makes the
+host oracle a usable reference.
+
+The sketch is built when a page becomes complete, never incrementally: a page
+costs 16 x 128 reads per sub-block and head, 32 KiB of ring traffic per visit
+per page, i.e. 1/16 of the KV the page itself wrote. At decode that is one
+launch of `sparse_sketch_pages` on the token that fills the page's last slot.
+
+## Selection (per decode row, per full visit, per KV head)
+
+With `pos` the query's position (it attends keys `0..pos`):
+
+* `own = pos / 64` is the query's own page; `complete = pos / 64` complete
+  pages exist, `0..own-1`.
+* Always-on: page 0 (the attention sink) and the recent window, pages
+  `max(0, own - (kSparseRecentPages - 1)) .. own` -- the query's own page is
+  always included, so an incomplete or unsketched page is attended exactly.
+* Candidates: complete pages in `[1, max(1, own - (kSparseRecentPages - 1)))`.
+* The candidates are ranked by the sketch score and the best
+  `kSparseTopPages - |always-on|` are kept, ties broken by the lower page
+  index. `kSparseTopPages = 125` with 1 sink page and 2 recent pages, which is
+  `<= kMaxSplits = 128` splits per head, the partials space the split
+  attention already has.
+* The selected pages are written to a per-(row, KV head) list in ascending
+  page order. The order fixes the order the merge sums the splits in, so
+  selection is deterministic for a given position, ring and query, on the host
+  and on the device alike.
+
+The count of selected pages is `min(kSparseTopPages, own + 1)`, the same for
+every KV head of a row, which is what the merge needs. Nothing is selected
+when `own == 0` (a one-page context), and a context of at most
+`kSparseTopPages` pages selects every page, i.e. the flag only changes the
+split partition, not the keys.
+
+Ranking uses a two-level histogram select on the device (the top-8 bits of the
+monotone integer image of the score, then a prefix sum over the equal bucket),
+so selection costs two passes over the page scores and no sort.
+
+## Attention over the selected pages
+
+`attention_split_page` is `attention_split_fast` restricted to one page: one
+tile of at most 64 keys, the same per-key dot product, the same
+`0.0883883 * dot + bias` logit, the same exp/max and the same running
+rescaling, split s = the s-th selected page. `attention_merge_pages` is
+`attention_merge_head` with an explicit split count; the virtual zero-logit
+sink is still counted once. Because the two bodies are the exact-arithmetic
+twins of the dense path, a selection that keeps every page differs from the
+dense path only in the FP32 split-merge order.
+
+The batched row form (`forward_decode`, up to `kAttentionDecodeRows` rows of
+distinct sequences) selects per row: blockIdx.y is the row as in the existing
+row kernels, and each row reads its own position and its own sequence's
+sketch. `AttentionDecodePath::Reference` ignores the flag entirely, so its
+bit-identity guarantee against the optimized path stays true.
+
+The compressed cache (`STRATA_INKLING2_KV4=1`) works unchanged on top of
+paging: its stored rows are already in the rotated domain, so the sketch of a
+page is the 2-bit quantization of the mean of the *stored* rows, with no extra
+transform, and the query rotation the compressed path already computes is the
+one the score needs.
+
+## Memory and cost
+
+Sketch bytes per sequence and full visit =
+`ceil(context / 64) * 8 * 4 * 36` bytes: 2.36 MiB at 128k, 4.72 MiB at 256k,
+so 18.9 / 37.8 MiB for the eight visits. Paging is refused (with an error, not
+silently ignored) above `kSparseMaxPages = 4096` pages, i.e. above a 262144-token
+context, because the selection kernel keeps its per-row score and rank arrays
+in shared memory.
+
+At 128k a decode token now reads 128 pages x 64 keys x 8 heads x 128 x 4 bytes
+x 8 visits = 134 MiB of KV instead of 4.29 GiB (16x less; the ratio is
+`64 * kSparseTopPages / context`). The page scan adds 8 visits x 2048 pages x 8
+KV heads x 4 sub-blocks x 3 Q heads x 128 MAC = 0.40 GFLOP per token, ~1% of
+the MoE phase's work, plus 18.9 MiB of sketch reads.
+
+## Options
+
+| Variable | Default | Effect |
+| --- | ---: | --- |
+| `STRATA_INKLING2_SPARSE` | `0` | `1` pages the eight full visits at decode. |
+| `STRATA_INKLING2_SPARSE_PAGES` | `64` | Page tokens (fixed at 64: it is one attention tile). |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per row and KV head, including the always-on ones. |
+
+## Validation
+
+* `tests/test_inkling2_sparse.cpp` (host, no GPU): the WHT round trip, the
+  sketch's quantization error bound, the selection rule against a brute-force
+  sort, and a host oracle of paged attention against dense attention over a
+  synthetic ring (all pages selected: equal up to FP32 merge order; restricted:
+  the reported error).
+* `tests/cuda/inkling2_sparse_device.cu` (SM61+): the device sketch against the
+  host sketch bit-for-bit, the device page list against the host selection for
+  random rings and positions, and paged device attention against the host
+  oracle.
+* `strata-inkling2-long-context gpu-10k | gpu-32k` with the flag on: top-1
+  agreement and logit deltas against the llama.cpp goldens, reported, not
+  gated tighter than the existing envelope.
+* `strata-inkling2-long-context needle-*` and `bench-*`: needle recall at 32k
+  and 100k from public-domain text (exact against sparse), and decode tok/s
+  with attention milliseconds at 32k/64k/128k with the four-bit cache.
+
+## Measurements
+
+(filled in after the runs below; nothing here is measured yet)
