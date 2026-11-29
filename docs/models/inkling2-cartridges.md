@@ -16,7 +16,10 @@ turn 7: [system][user: and Y?][tool: src/b.cpp][tool: src/a.cpp (4120 tok)][user
 ```
 
 The feature is opt-in, default off: `STRATA_INKLING2_CARTRIDGES=<directory>` on
-`strata-server` / `strata-chat`, `--dir <directory>` on the cartridge tool.
+`strata-server` / `strata-chat` (a directory that is named also *grows*: the
+server cuts the spans it had to prefill into cartridges, bounded by
+`STRATA_INKLING2_CARTRIDGE_CACHE_GIB`), `--dir <directory>` on the cartridge
+tool.
 Mounted state is an approximation of a full prefill, not a substitute for one;
 "Exactness and the seam" below says exactly where it stops being exact.
 
@@ -226,7 +229,20 @@ format, the index and the planner, with no CUDA in them so
    scheduler's per-slot ledger and per-slot snapshots would need per-slot
    cartridge reads inside the generation thread. A batch slot falls back to
    plain prefill, and the request reports no cartridge tokens.
-6. **Reporting.** `GenerationMetrics::cartridge_tokens` is the mounted count and
+6. **Harvesting.** A request that prefills a span a cartridge should have
+   covered builds one itself, because the state is already on the device: when
+   the plan leaves a user or tool body of at least
+   `STRATA_INKLING2_CARTRIDGE_HARVEST_MIN_TOKENS` (1024) tokens to be prefilled,
+   the plain run is split at the body's end, `save_cartridge` copies that span
+   out, and the file joins the live index — a later request that repeats the
+   body mounts it, with no restart. One device-to-host copy (32 KiB/token, plus
+   the 163.8 MiB fixed part when `STRATA_INKLING2_CARTRIDGE_RINGS=1`) is the
+   whole cost; nothing is recomputed. The directory is bounded by
+   `STRATA_INKLING2_CARTRIDGE_CACHE_GIB` (4 by default whenever the directory is
+   named; `0` keeps it read-only) and evicts the least recently *mounted* file,
+   by mtime, so the order survives a restart. A harvest that cannot be written
+   is never an error for the request that produced it.
+7. **Reporting.** `GenerationMetrics::cartridge_tokens` is the mounted count and
    `prefill_tokens` excludes it, so the HTTP `usage.cache_n` keeps its meaning
    (exact reuse) while a request that mounted a span reports less prefill. The
    executor logs `[inkling2] cartridges: N prompt tokens mounted, M prefilled`

@@ -700,3 +700,164 @@ TEST_CASE("a reused prefix still lets a cartridge cover the new suffix") {
     REQUIRE(*result.metrics.reused_prompt_tokens == first.size() + 1U);
     std::filesystem::remove_all(directory);
 }
+
+namespace {
+
+// A runtime that can hand out a cartridge for the span it just consumed, the
+// way Inkling2Runtime::save_cartridge does: the state is a deterministic
+// function of (prefix, tokens) so a mount can be checked.
+class HarvestRuntime {
+public:
+    [[nodiscard]] ValidationResult reset() {
+        consumed.clear();
+        return {};
+    }
+    [[nodiscard]] ValidationResult append(std::span<const std::uint32_t> tokens) {
+        ValidationResult result;
+        if (tokens.empty()) {
+            result.errors.emplace_back("empty append");
+            return result;
+        }
+        consumed.insert(consumed.end(), tokens.begin(), tokens.end());
+        chunks.push_back(static_cast<std::uint32_t>(tokens.size()));
+        return result;
+    }
+    [[nodiscard]] ValidationResult mount_cartridge(int, std::span<const std::byte>, std::uint32_t tokens,
+                                                   std::uint32_t at) {
+        if (at != position()) {
+            ValidationResult result;
+            result.errors.emplace_back("mount at the wrong position");
+            return result;
+        }
+        consumed.insert(consumed.end(), tokens, 0U);
+        ++mounts;
+        return {};
+    }
+    [[nodiscard]] std::uint64_t cartridge_bytes(std::uint32_t tokens, bool rings) const noexcept {
+        // The real layout, so the file the library writes parses back.
+        return cartridge_state_bytes(tokens, CartridgeGeometry{false, rings});
+    }
+    [[nodiscard]] ValidationResult save_cartridge(std::span<std::byte> out, std::uint32_t prefix,
+                                                  std::uint32_t tokens, bool rings) {
+        if (prefix + tokens != position() || out.size() != cartridge_bytes(tokens, rings)) {
+            ValidationResult failed;
+            failed.errors.emplace_back("save_cartridge at the wrong position or size");
+            return failed;
+        }
+        saved_spans.push_back({prefix, tokens});
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<std::byte>((i * 7U + prefix) & 0xFFU);
+        return {};
+    }
+    [[nodiscard]] std::uint32_t position() const noexcept { return static_cast<std::uint32_t>(consumed.size()); }
+    [[nodiscard]] std::span<const float> logits() const noexcept { return {}; }
+
+    std::vector<std::uint32_t> consumed;
+    std::vector<std::uint32_t> chunks;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> saved_spans;
+    std::size_t mounts{};
+};
+
+}  // namespace
+
+TEST_CASE("a prefilled span is harvested into the live directory and mounts next time") {
+    const std::string directory = temporary_directory("harvest");
+    CartridgeLibrary library;
+    std::string error;
+    std::vector<std::string> warnings;
+    REQUIRE(CartridgeLibrary::open(directory, false, kContext, 64U * 1024U * 1024U, false, library, error, &warnings));
+    REQUIRE(library.writable());
+    CartridgePrefiller prefiller(library, 512U);
+
+    const auto body = sequence(2500U, 1300U);
+    std::vector<std::uint32_t> prompt = sequence(1U, 300U);
+    prompt.insert(prompt.end(), body.begin(), body.end());
+    prompt.insert(prompt.end(), {4U, 5U, 6U});
+    const CartridgeSpan span{300U, 300U + body.size()};
+
+    HarvestRuntime runtime;
+    std::uint64_t mounted = 0U;
+    auto result = prefiller.prefill(runtime, prompt, 0U, &mounted, nullptr, std::span(&span, 1));
+    REQUIRE(result.ok());
+    REQUIRE(mounted == 0U);
+    REQUIRE(runtime.mounts == 0U);
+    // The plain run is split at the span boundary: prefix, body, tail.
+    REQUIRE(runtime.chunks.size() == 3U);
+    REQUIRE(runtime.chunks[0] == 300U);
+    REQUIRE(runtime.chunks[1] == body.size());
+    REQUIRE(runtime.chunks[2] == 3U);
+    REQUIRE(runtime.saved_spans.size() == 1U);
+    REQUIRE(runtime.saved_spans[0].first == 300U);
+    REQUIRE(runtime.saved_spans[0].second == body.size());
+    REQUIRE(prefiller.library().harvested() == 1U);
+    REQUIRE(prefiller.index().size() == 1U);
+    REQUIRE(prefiller.index().record(0).tokens == body);
+    REQUIRE(std::filesystem::exists(prefiller.index().record(0).path));
+
+    // A later request that repeats the body, with a window of text after it,
+    // mounts it instead of prefilling it.
+    std::vector<std::uint32_t> later = sequence(9U, 200U);
+    later.insert(later.end(), body.begin(), body.end());
+    later.insert(later.end(), 1100U, 7U);
+    HarvestRuntime second;
+    std::uint64_t second_mounted = 0U;
+    result = prefiller.prefill(second, later, 0U, &second_mounted);
+    REQUIRE(result.ok());
+    REQUIRE(second_mounted == body.size());
+    REQUIRE(second.mounts == 1U);
+    std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("the cartridge directory evicts the least recently used file") {
+    const std::string directory = temporary_directory("lru");
+    CartridgeLibrary library;
+    std::string error;
+    std::vector<std::string> warnings;
+    // Room for exactly one of the two spans.
+    const auto first = sequence(3100U, 600U);
+    const auto second = sequence(3200U, 600U);
+    const auto size_of_one = cartridge_state_bytes(600U, CartridgeGeometry{false, false});
+    REQUIRE(CartridgeLibrary::open(directory, false, kContext, size_of_one + size_of_one / 2U, false, library,
+                                   error, &warnings));
+    CartridgePrefiller prefiller(library, 512U);
+
+    const auto run = [&](const std::vector<std::uint32_t>& body) {
+        std::vector<std::uint32_t> prompt(body);
+        prompt.insert(prompt.end(), {1U, 2U});
+        const CartridgeSpan span{0U, body.size()};
+        HarvestRuntime runtime;
+        REQUIRE(prefiller.prefill(runtime, prompt, 0U, nullptr, nullptr, std::span(&span, 1)).ok());
+    };
+    run(first);
+    REQUIRE(prefiller.index().size() == 1U);
+    REQUIRE(prefiller.library().evicted() == 0U);
+    run(second);
+    REQUIRE(prefiller.index().size() == 1U);
+    REQUIRE(prefiller.library().evicted() == 1U);
+    REQUIRE(prefiller.index().record(0).tokens == second);
+    // Exactly one file is left on disk.
+    std::size_t files = 0U;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (entry.is_regular_file()) ++files;
+    }
+    REQUIRE(files == 1U);
+    std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("a read-only library never harvests") {
+    const std::string directory = temporary_directory("readonly");
+    CartridgeLibrary library;
+    std::string error;
+    std::vector<std::string> warnings;
+    REQUIRE(CartridgeLibrary::open(directory, false, kContext, 0U, false, library, error, &warnings));
+    REQUIRE(!library.writable());
+    CartridgePrefiller prefiller(library, 512U);
+    const auto body = sequence(4000U, 800U);
+    std::vector<std::uint32_t> prompt = sequence(1U, 50U);
+    prompt.insert(prompt.end(), body.begin(), body.end());
+    const CartridgeSpan span{50U, 50U + body.size()};
+    HarvestRuntime runtime;
+    REQUIRE(prefiller.prefill(runtime, prompt, 0U, nullptr, nullptr, std::span(&span, 1)).ok());
+    REQUIRE(runtime.saved_spans.empty());
+    REQUIRE(prefiller.library().harvested() == 0U);
+    std::filesystem::remove_all(directory);
+}

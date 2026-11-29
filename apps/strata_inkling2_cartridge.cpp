@@ -130,6 +130,7 @@ struct Arguments {
             "           [--kv4] [--rings] [--chunk N] [--seam S] [--sink-prefix none]\n"
             "  pack-repo --model M --repo P --out D [--reads N] [--context C] [--rings]\n"
             "  selfcheck --model M [--prompt-file F] [--dir D] [--repo P] [--expect W]\n"
+            "            [--pack-file F --pack-out D --seam S --rings] [--condition]\n"
             "            [--context C] [--decode N]   (all checks in one model load)\n"
             "  verify   --model M [--tokens N] [--rows-only] [--split K]\n"
             "  compare  --model M --prompt-file F --dir D [--decode N] [--condition]\n"
@@ -746,10 +747,17 @@ int command_selfcheck(const Arguments& args) {
         step.values["tokens"] = args.get("tokens", "900");
         command_verify(step, &model);
     }
+    if (!args.get("pack-file").empty()) {
+        const auto out = args.get("pack-out", args.get("dir"));
+        std::printf("== packing %s into %s (seam %s, %s)\n", args.get("pack-file").c_str(), out.c_str(),
+                    args.get("seam", "0").c_str(), args.has("rings") ? "rings" : "rows only");
+        (void)pack_one(model, args, args.get("pack-file"), out, args.has("rings"), true);
+    }
     if (!args.get("prompt-file").empty()) {
         Arguments step = args;
-        step.values["condition"] = "1";
-        std::printf("== blind stitch: full prefill vs a mount (compare --condition)\n");
+        if (args.has("condition")) step.values["condition"] = "1";
+        std::printf("== blind stitch: full prefill vs a mount%s\n",
+                    args.has("condition") ? " (with the conditioned row)" : "");
         command_compare(step, &model);
         if (!args.get("expect").empty()) {
             std::printf("== factual recall over the pasted file (qa)\n");

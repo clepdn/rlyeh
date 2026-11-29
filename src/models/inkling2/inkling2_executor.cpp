@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -26,6 +27,8 @@ constexpr char kThinking[] = "<|content_thinking|>";
 constexpr char kEndMessage[] = "<|end_message|>";
 constexpr char kModelMessage[] = "<|message_model|>";
 constexpr char kText[] = "<|content_text|>";
+constexpr char kUserMessage[] = "<|message_user|>";
+constexpr char kToolMessage[] = "<|message_tool|>";
 
 ParseResult<Inkling2Tokenizer> load_tokenizer(const std::string& path) {
     auto metadata = load_gguf_metadata(path);
@@ -121,27 +124,46 @@ public:
         // thread.
         if (const char* directory = std::getenv("STRATA_INKLING2_CARTRIDGES"); directory && *directory) {
             std::size_t minimum = 512U;
-            if (const char* tokens = std::getenv("STRATA_INKLING2_CARTRIDGE_MIN_TOKENS"); tokens && *tokens) {
+            std::size_t harvest_minimum = 1024U;
+            std::uint64_t budget_bytes = 4ULL * 1024 * 1024 * 1024;
+            bool harvest_rings = false;
+            const auto number = [](const char* name, unsigned long fallback) {
+                const char* text = std::getenv(name);
+                if (text == nullptr || *text == '\0') return fallback;
                 char* end{};
-                const unsigned long value = std::strtoul(tokens, &end, 10);
-                if (end != tokens && *end == '\0') minimum = static_cast<std::size_t>(value);
+                const unsigned long value = std::strtoul(text, &end, 10);
+                return end != text && *end == '\0' ? value : fallback;
+            };
+            minimum = number("STRATA_INKLING2_CARTRIDGE_MIN_TOKENS", 512UL);
+            harvest_minimum = number("STRATA_INKLING2_CARTRIDGE_HARVEST_MIN_TOKENS", 1024UL);
+            // 4 GiB by default: a directory named on the command line is meant
+            // to grow from the requests it serves. 0 keeps it read-only.
+            budget_bytes = static_cast<std::uint64_t>(number("STRATA_INKLING2_CARTRIDGE_CACHE_GIB", 4UL)) *
+                           1024ULL * 1024ULL * 1024ULL;
+            if (const char* rings = std::getenv("STRATA_INKLING2_CARTRIDGE_RINGS"); rings != nullptr && *rings != '\0' &&
+                                                                                         std::strcmp(rings, "0") != 0) {
+                harvest_rings = true;
             }
-            inkling2::CartridgeIndex index;
+            inkling2::CartridgeLibrary library;
             std::string error;
             std::vector<std::string> warnings;
             const bool kv4 = runtime_.options().kv4;
-            if (!inkling2::CartridgeIndex::load(directory, kv4, context_, index, error, &warnings)) {
+            if (!inkling2::CartridgeLibrary::open(directory, kv4, context_, budget_bytes, harvest_rings, library,
+                                                  error, &warnings)) {
                 std::cerr << "[inkling2] cartridges: " << error << '\n';
             } else {
                 for (const auto& warning : warnings) std::cerr << "[inkling2] cartridges: " << warning << '\n';
                 if (scheduler_) {
                     std::cerr << "[inkling2] cartridges: ignored while continuous batching holds the device\n";
-                } else if (!index.empty()) {
-                    cartridges_ = std::make_unique<inkling2::CartridgePrefiller>(std::move(index), minimum);
+                } else {
+                    cartridges_ = std::make_unique<inkling2::CartridgePrefiller>(std::move(library), minimum);
+                    harvest_minimum_ = harvest_minimum;
                     if (cfg.verbose || cfg.load_progress) {
-                        std::cerr << "[inkling2] cartridges: " << cartridges_->index().size()
-                                  << " spans from " << directory << " (minimum "
-                                  << cartridges_->minimum_tokens() << " tokens)\n";
+                        std::cerr << "[inkling2] cartridges: " << cartridges_->index().size() << " spans from "
+                                  << directory << " (minimum " << cartridges_->minimum_tokens()
+                                  << " tokens, harvest from " << harvest_minimum_
+                                  << ", cache "
+                                  << format_bytes(static_cast<std::uint64_t>(budget_bytes)) << ")\n";
                     }
                 }
             }
@@ -198,8 +220,29 @@ public:
             // just this one.
             return scheduler_->pump(ticket, on_token);
         }
+        // Bodies of user and tool messages are the spans worth cutting into a
+        // cartridge after this request prefills them.
+        harvest_.clear();
+        if (cartridges_ && cartridges_->library().writable()) {
+            const auto user_tag = tokenizer_.token_id(kUserMessage);
+            const auto tool_tag = tokenizer_.token_id(kToolMessage);
+            const auto text_tag = tokenizer_.token_id(kText);
+            const auto end_tag = tokenizer_.token_id(kEndMessage);
+            const auto& tokens = encoded.value;
+            for (std::size_t i = 0; i + 2U < tokens.size(); ++i) {
+                const auto id = static_cast<std::int32_t>(tokens[i]);
+                if (id != user_tag && id != tool_tag) continue;
+                if (static_cast<std::int32_t>(tokens[i + 1U]) != text_tag) continue;
+                const auto begin = i + 2U;
+                std::size_t end = begin;
+                while (end < tokens.size() && static_cast<std::int32_t>(tokens[end]) != end_tag) ++end;
+                if (end - begin >= harvest_minimum_) harvest_.push_back({begin, end});
+                i = end;
+            }
+        }
         result = inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
-                                             presentation, continuation_, on_token, cartridges_.get());
+                                             presentation, continuation_, on_token, cartridges_.get(),
+                                             harvest_);
         if (cartridges_ && result.metrics.cartridge_tokens != 0U) {
             std::cerr << "[inkling2] cartridges: " << result.metrics.cartridge_tokens
                       << " prompt tokens mounted, " << result.metrics.prefill_tokens << " prefilled\n";
@@ -240,6 +283,10 @@ private:
     // Precomputed spans for the parts of a prompt a cartridge covers; null when
     // the directory is unset or empty. Not shared between executors.
     std::unique_ptr<inkling2::CartridgePrefiller> cartridges_;
+    // Spans of this request worth cutting into cartridges, and the shortest one
+    // worth it (STRATA_INKLING2_CARTRIDGE_HARVEST_MIN_TOKENS, 1024).
+    std::vector<inkling2::CartridgeSpan> harvest_;
+    std::size_t harvest_minimum_{1024U};
     bool continuation_{true};
     std::uint32_t context_{};
 };

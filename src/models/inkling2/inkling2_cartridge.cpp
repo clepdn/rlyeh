@@ -374,24 +374,40 @@ bool CartridgeIndex::load(const std::string& directory, bool kv4, std::uint32_t 
         }
         index.records_.push_back(std::move(record));
     }
-    // Bucket by the first four token ids so the planner is a hash lookup per
-    // position rather than a scan over the directory.
-    for (std::size_t i = 0; i < index.records_.size(); ++i) {
-        const auto& tokens = index.records_[i].tokens;
-        if (tokens.size() < 4U) continue;
-        const auto key = fnv1a(tokens.data(), 4U * sizeof(std::uint32_t));
-        auto it = std::lower_bound(index.buckets_.begin(), index.buckets_.end(), key,
-                                   [](const auto& lhs, std::uint64_t rhs) { return lhs.first < rhs; });
-        if (it == index.buckets_.end() || it->first != key) {
-            it = index.buckets_.insert(it, {key, {}});
-        }
-        it->second.push_back(i);
-    }
+    index.rebuild_buckets();
     if (index.records_.empty() && warnings) {
         warnings->push_back("cartridge: no usable cartridge in " + directory);
     }
     error.clear();
     return true;
+}
+
+void CartridgeIndex::rebuild_buckets() {
+    // Bucket by the first four token ids so the planner is a hash lookup per
+    // position rather than a scan over the directory.
+    buckets_.clear();
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        const auto& tokens = records_[i].tokens;
+        if (tokens.size() < 4U) continue;
+        const auto key = fnv1a(tokens.data(), 4U * sizeof(std::uint32_t));
+        auto it = std::lower_bound(buckets_.begin(), buckets_.end(), key,
+                                   [](const auto& lhs, std::uint64_t rhs) { return lhs.first < rhs; });
+        if (it == buckets_.end() || it->first != key) {
+            it = buckets_.insert(it, {key, {}});
+        }
+        it->second.push_back(i);
+    }
+}
+
+void CartridgeIndex::add(CartridgeRecord record) {
+    records_.push_back(std::move(record));
+    rebuild_buckets();
+}
+
+void CartridgeIndex::remove(std::size_t cartridge) {
+    if (cartridge >= records_.size()) return;
+    records_.erase(records_.begin() + static_cast<std::ptrdiff_t>(cartridge));
+    rebuild_buckets();
 }
 
 void CartridgeIndex::match_candidates(std::span<const std::uint32_t> prompt, std::size_t i,
@@ -471,7 +487,72 @@ std::vector<CartridgeSegment> CartridgeIndex::plan(std::span<const std::uint32_t
     return segments;
 }
 
+CartridgeLibrary CartridgeLibrary::read_only(CartridgeIndex index) noexcept {
+    CartridgeLibrary library;
+    library.index_ = std::move(index);
+    return library;
+}
+
+bool CartridgeLibrary::open(std::string directory, bool kv4, std::uint32_t context,
+                            std::uint64_t budget_bytes, bool rings, CartridgeLibrary& library,
+                            std::string& error, std::vector<std::string>* warnings) {
+    library = CartridgeLibrary{};
+    library.directory_ = std::move(directory);
+    library.budget_bytes_ = budget_bytes;
+    library.rings_ = rings;
+    if (library.directory_.empty()) {
+        error.clear();
+        return true;
+    }
+    std::error_code ec;
+    if (budget_bytes != 0U) {
+        std::filesystem::create_directories(library.directory_, ec);
+    }
+    return CartridgeIndex::load(library.directory_, kv4, context, library.index_, error, warnings);
+}
+
+std::uint64_t CartridgeLibrary::bytes() const noexcept {
+    std::uint64_t total = 0U;
+    for (const auto& record : index_.records()) total += record.header.state_bytes;
+    return total;
+}
+
+void CartridgeLibrary::touch(std::size_t cartridge) const noexcept {
+    if (cartridge >= index_.records().size()) return;
+    std::error_code ec;
+    std::filesystem::last_write_time(index_.record(cartridge).path,
+                                     std::filesystem::file_time_type::clock::now(), ec);
+}
+
+bool CartridgeLibrary::evict_for(std::uint64_t incoming, std::size_t keep, std::string& error) {
+    (void)incoming;
+    while (bytes() > budget_bytes_) {
+        std::size_t victim = std::string::npos;
+        std::filesystem::file_time_type oldest{};
+        for (std::size_t i = 0; i < index_.records().size(); ++i) {
+            if (i == keep) continue;
+            std::error_code ec;
+            const auto stamp = std::filesystem::last_write_time(index_.record(i).path, ec);
+            if (victim == std::string::npos || (!ec && stamp < oldest)) {
+                victim = i;
+                oldest = stamp;
+            }
+        }
+        if (victim == std::string::npos) break;
+        std::error_code ec;
+        std::filesystem::remove(index_.record(victim).path, ec);
+        index_.remove(victim);
+        if (victim < keep) --keep;
+        ++evicted_;
+    }
+    error.clear();
+    return true;
+}
+
 CartridgePrefiller::CartridgePrefiller(CartridgeIndex index, std::size_t minimum_tokens)
-    : index_(std::move(index)), minimum_tokens_(minimum_tokens) {}
+    : library_(CartridgeLibrary::read_only(std::move(index))), minimum_tokens_(minimum_tokens) {}
+
+CartridgePrefiller::CartridgePrefiller(CartridgeLibrary library, std::size_t minimum_tokens)
+    : library_(std::move(library)), minimum_tokens_(minimum_tokens) {}
 
 }  // namespace strata::inkling2

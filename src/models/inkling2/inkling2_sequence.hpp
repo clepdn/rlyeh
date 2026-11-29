@@ -238,9 +238,10 @@ template <class Runtime>
 [[nodiscard]] ValidationResult prefill_with_cartridges(
     Runtime& runtime, CartridgePrefiller* cartridges, std::span<const std::uint32_t> prompt,
     std::size_t from, std::uint64_t& mounted_tokens,
-    std::vector<CartridgeSegment>* applied = nullptr) {
+    std::vector<CartridgeSegment>* applied = nullptr,
+    std::span<const CartridgeSpan> harvest = {}) {
     if (cartridges != nullptr) {
-        return cartridges->prefill(runtime, prompt, from, &mounted_tokens, applied);
+        return cartridges->prefill(runtime, prompt, from, &mounted_tokens, applied, harvest);
     }
     return runtime.append(prompt.subspan(from));
 }
@@ -250,7 +251,8 @@ template <class Runtime>
     Runtime& runtime, SequenceLedger& ledger, PromptSnapshot& snapshot,
     std::span<const std::uint32_t> prompt, const GenerationOptions& options,
     const SequencePresentation& presentation, bool continuation_enabled,
-    const TokenStreamCallback& on_token, CartridgePrefiller* cartridges = nullptr) {
+    const TokenStreamCallback& on_token, CartridgePrefiller* cartridges = nullptr,
+    std::span<const CartridgeSpan> harvest = {}) {
     using Clock = std::chrono::steady_clock;
     GenerationResult result;
     result.prompt_token_ids.assign(prompt.begin(), prompt.end());
@@ -266,7 +268,7 @@ template <class Runtime>
     ValidationResult checked;
     if (reused >= prompt.size()) reused = 0U;  // nothing left to consume: prefill in full
     if (reused != 0U) {
-        checked = prefill_with_cartridges(runtime, cartridges, prompt, reused, mounted);
+        checked = prefill_with_cartridges(runtime, cartridges, prompt, reused, mounted, nullptr, harvest);
     } else {
         // Second chance: restart from the end of the previous request's prompt,
         // which is the boundary the client cannot rewrite, and prefill the
@@ -274,12 +276,12 @@ template <class Runtime>
         if (continuation_enabled) reused = snapshot.reusable(prompt);
         if (reused >= prompt.size()) reused = 0U;
         if (reused != 0U && snapshot.restore(runtime)) {
-            checked = prefill_with_cartridges(runtime, cartridges, prompt, reused, mounted);
+            checked = prefill_with_cartridges(runtime, cartridges, prompt, reused, mounted, nullptr, harvest);
         } else {
             reused = 0U;
             snapshot.clear();
             checked = runtime.reset();
-            if (checked.ok()) checked = prefill_with_cartridges(runtime, cartridges, prompt, 0, mounted);
+            if (checked.ok()) checked = prefill_with_cartridges(runtime, cartridges, prompt, 0, mounted, nullptr, harvest);
         }
     }
     if (!checked.ok()) {

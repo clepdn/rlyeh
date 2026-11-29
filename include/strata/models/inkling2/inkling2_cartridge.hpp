@@ -45,10 +45,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <cstddef>
 
 namespace strata::inkling2 {
 
@@ -191,6 +194,16 @@ struct CartridgeRecord {
 
 // One piece of a prefill plan: either a plain run of prompt tokens, or a
 // cartridge mounted at `begin` covering [begin, end).
+// A span of prompt tokens worth cutting into a cartridge after it was prefilled
+// anyway (a tool or user body).
+struct CartridgeSpan {
+    std::size_t begin{};
+    std::size_t end{};
+
+    [[nodiscard]] std::size_t tokens() const noexcept { return end - begin; }
+    friend bool operator==(const CartridgeSpan&, const CartridgeSpan&) = default;
+};
+
 struct CartridgeSegment {
     bool mount{};
     std::size_t begin{};
@@ -217,6 +230,10 @@ public:
     [[nodiscard]] bool empty() const noexcept { return records_.empty(); }
     [[nodiscard]] std::size_t size() const noexcept { return records_.size(); }
     [[nodiscard]] const std::vector<CartridgeRecord>& records() const noexcept { return records_; }
+    // Make a cartridge visible to the planner now (the library calls these when
+    // it writes or evicts a file).
+    void add(CartridgeRecord record);
+    void remove(std::size_t cartridge);
     [[nodiscard]] const CartridgeRecord& record(std::size_t i) const { return records_[i]; }
     [[nodiscard]] bool kv4() const noexcept { return kv4_; }
     [[nodiscard]] std::uint32_t context() const noexcept { return context_; }
@@ -237,6 +254,7 @@ private:
     // Every cartridge that starts at prompt[i], longest first, appended to
     // `out` (which is cleared). The planner walks these in order so a longest
     // match that cannot be used does not hide a shorter usable one.
+    void rebuild_buckets();
     void match_candidates(std::span<const std::uint32_t> prompt, std::size_t i,
                           std::vector<std::size_t>& out) const;
 
@@ -247,6 +265,104 @@ private:
     bool kv4_{};
     std::uint32_t context_{};
 };
+
+// A cartridge directory that grows from the requests it serves: a span that was
+// prefilled anyway (a tool result, a long user message) is cut into a cartridge
+// with one device-to-host copy, added to the live index, and mounted by a later
+// request that repeats it. Bounded by bytes; the least recently mounted file is
+// evicted first (by mtime, so the order survives a restart).
+class CartridgeLibrary {
+public:
+    CartridgeLibrary() = default;
+    // A library over an already-loaded index that never writes (the tests and
+    // the tool's read-only paths).
+    [[nodiscard]] static CartridgeLibrary read_only(CartridgeIndex index) noexcept;
+    // `budget_bytes` 0 makes the library read-only: it loads `directory` (if
+    // any) and never writes. `rings` decides whether a harvested span carries
+    // its sliding window and conv histories (163.8 MiB fixed) or only its rows.
+    [[nodiscard]] static bool open(std::string directory, bool kv4, std::uint32_t context,
+                                   std::uint64_t budget_bytes, bool rings, CartridgeLibrary& library,
+                                   std::string& error, std::vector<std::string>* warnings = nullptr);
+
+    [[nodiscard]] const CartridgeIndex& index() const noexcept { return index_; }
+    [[nodiscard]] bool writable() const noexcept { return !directory_.empty() && budget_bytes_ != 0U; }
+    [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    [[nodiscard]] std::uint64_t bytes() const noexcept;
+    [[nodiscard]] std::size_t harvested() const noexcept { return harvested_; }
+    [[nodiscard]] std::size_t evicted() const noexcept { return evicted_; }
+    [[nodiscard]] bool rings() const noexcept { return rings_; }
+
+    // Cut prompt[begin, end) out of `runtime`'s state, which must be at `end`,
+    // and make it mountable from now on. Fails silently to the caller's
+    // continuation: a cartridge that cannot be written is not an error for the
+    // request that produced it.
+    template <class Runtime>
+    bool harvest(Runtime& runtime, std::span<const std::uint32_t> prompt, CartridgeSpan span,
+                 std::string& error);
+    // Mark a cartridge as used (mtime), which is the eviction order.
+    void touch(std::size_t cartridge) const noexcept;
+
+private:
+    [[nodiscard]] bool evict_for(std::uint64_t incoming, std::size_t keep, std::string& error);
+
+    std::string directory_;
+    CartridgeIndex index_;
+    std::uint64_t budget_bytes_{};
+    bool rings_{};
+    std::size_t harvested_{};
+    std::size_t evicted_{};
+};
+
+namespace detail {
+// The runtime's save_cartridge returns a ValidationResult; a test double is
+// allowed to return bool.
+template <class T>
+[[nodiscard]] bool succeeded(const T& value) {
+    if constexpr (requires { value.ok(); }) {
+        return value.ok();
+    } else {
+        return static_cast<bool>(value);
+    }
+}
+}  // namespace detail
+
+template <class Runtime>
+bool CartridgeLibrary::harvest(Runtime& runtime, std::span<const std::uint32_t> prompt, CartridgeSpan span,
+                               std::string& error) {
+    if (!writable() || span.tokens() == 0U || span.end > prompt.size()) {
+        error = "cartridge: nothing to harvest";
+        return false;
+    }
+    const auto tokens = static_cast<std::uint32_t>(span.tokens());
+    const auto bytes = runtime.cartridge_bytes(tokens, rings_);
+    if (bytes == 0U) {
+        error = "cartridge: the runtime cannot save state";
+        return false;
+    }
+    std::vector<std::byte> state(static_cast<std::size_t>(bytes));
+    if (!detail::succeeded(runtime.save_cartridge(state, static_cast<std::uint32_t>(span.begin), tokens, rings_))) {
+        error = "cartridge: saving the span failed";
+        return false;
+    }
+    const auto body = prompt.subspan(span.begin, span.tokens());
+    CartridgeHeader header;
+    header.flags = (index_.kv4() ? kCartridgeKv4 : 0U) | (rings_ ? kCartridgeRings : 0U);
+    header.tokens = tokens;
+    header.token_hash = cartridge_token_hash(body);
+    header.state_bytes = bytes;
+    const auto name = "harvested:" + std::to_string(span.begin) + "-" + std::to_string(span.end);
+    std::copy(name.begin(), name.begin() + std::min(name.size(), header.source.size() - 1U),
+              header.source.begin());
+    const auto path = (std::filesystem::path(directory_) / (cartridge_id(body) + ".cart")).string();
+    if (!write_cartridge(path, header, body, state, error)) return false;
+    CartridgeRecord record;
+    record.path = path;
+    record.header = header;
+    record.tokens.assign(body.begin(), body.end());
+    index_.add(std::move(record));
+    ++harvested_;
+    return evict_for(bytes, index_.records().size() - 1U, error);
+}
 
 // Applies a plan to a runtime: plain runs through append(), mounts through
 // mount_cartridge(). Duck-typed on the runtime so the sequence loop and the
@@ -259,16 +375,21 @@ private:
 class CartridgePrefiller {
 public:
     explicit CartridgePrefiller(CartridgeIndex index, std::size_t minimum_tokens = 512U);
+    CartridgePrefiller(CartridgeLibrary library, std::size_t minimum_tokens = 512U);
 
     // Prefill `prompt[from..]`, mounting the cartridges the plan names. A mount
     // that fails to read falls back to prefilling that span, so a cartridge
     // directory that vanishes mid-request costs time, never correctness.
+    // `harvest` spans are cut into cartridges as the plain runs that cover them
+    // are prefilled (they must not overlap a mount; the caller derives them from
+    // the prompt's message bodies). A harvest failure never fails the request.
     template <class Runtime>
     ValidationResult prefill(Runtime& runtime, std::span<const std::uint32_t> prompt, std::size_t from,
                              std::uint64_t* mounted_tokens = nullptr,
-                             std::vector<CartridgeSegment>* applied = nullptr) {
+                             std::vector<CartridgeSegment>* applied = nullptr,
+                             std::span<const CartridgeSpan> harvest = {}) {
         ValidationResult result;
-        const auto segments = index_.plan(prompt, from, minimum_tokens_);
+        const auto segments = library_.index().plan(prompt, from, minimum_tokens_);
         // A runtime that cannot mount (a test double, or a build without CUDA)
         // prefills every span instead: the plan is an optimization, the token
         // stream is not.
@@ -276,9 +397,42 @@ public:
                                             std::uint32_t tokens, std::uint32_t at) {
             r.mount_cartridge(0, bytes, tokens, at);
         };
+        // The harvest needs the other half of the same API.
+        constexpr bool can_harvest = requires(Runtime& r, std::span<std::byte> bytes,
+                                              std::uint32_t prefix, std::uint32_t tokens, bool rings) {
+            r.save_cartridge(bytes, prefix, tokens, rings);
+            r.cartridge_bytes(tokens, rings);
+        };
         for (const auto& segment : segments) {
+            // A plain run is split at the ends of the spans it covers, so the
+            // state at each span boundary exists for exactly one append and the
+            // harvest is a copy, not a second forward.
             auto append = [&] {
-                auto appended = runtime.append(prompt.subspan(segment.begin, segment.tokens()));
+                std::size_t cursor = segment.begin;
+                if constexpr (can_harvest) {
+                if (library_.writable()) {
+                    for (const auto& span : harvest) {
+                        if (span.begin < cursor || span.end > segment.end || span.end <= span.begin) continue;
+                        if (span.begin > cursor) {
+                            auto head = runtime.append(prompt.subspan(cursor, span.begin - cursor));
+                            if (!head.ok()) {
+                                result.errors.insert(result.errors.end(), head.errors.begin(), head.errors.end());
+                                return false;
+                            }
+                        }
+                        auto body = runtime.append(prompt.subspan(span.begin, span.tokens()));
+                        if (!body.ok()) {
+                            result.errors.insert(result.errors.end(), body.errors.begin(), body.errors.end());
+                            return false;
+                        }
+                        std::string harvest_error;
+                        (void)library_.harvest(runtime, prompt, span, harvest_error);
+                        cursor = span.end;
+                    }
+                }
+                }
+                if (cursor >= segment.end) return true;
+                auto appended = runtime.append(prompt.subspan(cursor, segment.end - cursor));
                 if (!appended.ok()) {
                     result.errors.insert(result.errors.end(), appended.errors.begin(), appended.errors.end());
                 }
@@ -289,7 +443,7 @@ public:
                 continue;
             }
             if constexpr (can_mount) {
-                const auto& record = index_.record(segment.cartridge);
+                const auto& record = library_.index().record(segment.cartridge);
                 state_.resize(static_cast<std::size_t>(
                     cartridge_state_bytes(record.header.tokens, record.header.geometry())));
                 std::string error;
@@ -306,6 +460,7 @@ public:
                     return result;
                 }
                 if (mounted_tokens) *mounted_tokens += record.header.tokens;
+                library_.touch(segment.cartridge);
                 if (applied) applied->push_back(segment);
             } else {
                 if (!append()) return result;
@@ -314,11 +469,12 @@ public:
         return result;
     }
 
-    [[nodiscard]] const CartridgeIndex& index() const noexcept { return index_; }
+    [[nodiscard]] const CartridgeIndex& index() const noexcept { return library_.index(); }
+    [[nodiscard]] const CartridgeLibrary& library() const noexcept { return library_; }
     [[nodiscard]] std::size_t minimum_tokens() const noexcept { return minimum_tokens_; }
 
 private:
-    CartridgeIndex index_;
+    CartridgeLibrary library_;
     std::size_t minimum_tokens_{512U};
     std::vector<std::byte> state_;
 };
