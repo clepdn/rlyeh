@@ -317,13 +317,21 @@ applies exactly as designed — 5033 of 8948 prompt tokens came from disk
 position kept its argmax.
 
 The 32k pair is the same experiment at the size the feature is worth most, and
-it says the thing the size table hides: the approximation scales with the
-**span**, not with the prompt. 17,866 rows were packed behind a 21-token frame,
-so 0.129 of KL at the prompt position is the price of the missing prefix over
-that many rows (against 0.037 for 2,433 rows), while the mount's own share stays
-where it was — 5e-8 at the prompt position when the cartridge is cut from the
-prompt's own prefix. Time to first token scales with the prompt instead, which
-is why the same run is 2.3x.
+it says what the cost table hides: the approximation grows with the **span**,
+not with the prompt. All 17,866 rows were packed behind a 21-token frame, so
+every one of them, and with them the last 1024 rows the question actually
+reads, was computed against a prefix the prompt does not have. Measured at the
+prompt position that is KL 0.129 against 0.037 for a 2,433-token span, with
+top-1 15/17 instead of 16/17 — while the mount's own share of the error stays
+where it was on the small spans (KL 5e-8 at the prompt position when the same
+rows are cut from the prompt's own prefix, 17/17). Time to first token scales
+with the prompt instead, which is why this run is 2.3x.
+
+That is the one measurement here that argues for a knob rather than a smaller
+expectation: a very large span is exactly the case where `--seam 1024` should
+pay, because the 1024 rows the question reads would then be computed live
+(measured next; the option exists and is not yet measured on the real
+checkpoint).
 
 `qa` is the check that is not a logit metric: both paths answer the question —
 `72 bytes, 4 groups` — while their greedy continuations agree for only 6 of 48
