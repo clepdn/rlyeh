@@ -64,8 +64,33 @@ and reuses the expert weights across routed tokens; misses read mapped RAM.
 Both paths preserve selection, FP32 expert arithmetic and combine order.
 There is no expert substitution or reduced-precision activation mode.
 
-Each request starts a fresh sequence; the expert cache survives between
-requests. Context capacity and prefill scratch are fixed at load. The generic
+### Cross-request prefix reuse
+
+The one sequence a runtime owns survives between requests. A request whose
+prompt is an **exact token extension** of what that sequence already consumed
+prefills only its suffix; anything else resets first. Since a turn that is
+appended to a conversation renders the previous prompt unchanged, a coding
+agent's second and later turns are the case this covers, and `usage.cache_n`
+in the HTTP response reports how many prompt tokens were reused.
+
+Only extension, never a rewind, is sound here. One sequence holds 4 KiB of FP16
+K/V per token per visit over 48 visits, so 192 KiB per token of context (1.5 GiB
+at 8k tokens): snapshotting whole sequence states the way GLM-5.3's prefix ring
+does is not affordable next to the expert arena, and the sliding-window visits --
+two of every three -- keep a 1024-slot ring that cannot be rewound into even if
+the memory were free. An identical repeat of the same prompt is also recomputed,
+because the runtime only ever holds logits for the position it just consumed.
+
+A reused request therefore runs its suffix through whatever chunking that suffix
+implies rather than through the chunking of a full prefill, so its logits can
+differ from a fresh prefill's in the last bits, exactly as changing
+`--prefill-page-tokens` does. Selection, arithmetic and combine order are
+untouched. `strata-server --full-reprefill` (or
+`RuntimeConfig::enable_incremental_kv_continuation = false`) restores a fresh
+sequence per request; `strata-chat` spells the same switch `--full-reprefill`.
+
+The expert cache survives between requests either way. Context capacity and
+prefill scratch are fixed at load. The generic
 placement planner does not model these allocations; verbose load output reports
 reserved device memory and pinned expert weights.
 
