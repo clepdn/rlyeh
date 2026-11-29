@@ -3,6 +3,7 @@
 #include "strata/platform/safetensors.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -130,6 +131,58 @@ bool geometry_from_shapes(MtpGeometry& g, std::string& error) {
 }  // namespace
 
 std::span<const MtpTensorSpec> mtp_tensor_census() noexcept { return kCensus; }
+
+MtpFloatWeights mtp_float_weights(const MtpCheckpoint& checkpoint, const float* head, int vocab) {
+    MtpFloatWeights weights;
+    weights.geometry = checkpoint.geometry;
+    weights.geometry.vocab = vocab;
+    const auto widen = [&](const char* name, std::vector<float>& out) {
+        const auto* tensor = checkpoint.find(name);
+        if (tensor == nullptr) return false;
+        out.resize(tensor->bytes.size() / 2U, 0.0F);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            std::uint16_t word{};
+            std::memcpy(&word, tensor->bytes.data() + i * 2U, sizeof(word));
+            const std::uint32_t bits = static_cast<std::uint32_t>(word) << 16;
+            std::memcpy(&out[i], &bits, sizeof(float));
+        }
+        return true;
+    };
+    if (head != nullptr && vocab > 0) {
+        weights.head.assign(head, head + static_cast<std::size_t>(vocab) * static_cast<std::size_t>(checkpoint.geometry.hidden));
+    }
+    widen("fuse_weight", weights.fuse_weight);
+    widen("mask_embed", weights.mask_embed);
+    widen("norm.weight", weights.norm);
+    weights.layer.resize(static_cast<std::size_t>(checkpoint.geometry.layers));
+    for (std::size_t layer = 0; layer < weights.layer.size(); ++layer) {
+        auto& w = weights.layer[layer];
+        const std::string base = "layers." + std::to_string(layer) + ".";
+        const std::string prefix = base + "self_attn.";
+        widen((base + "input_layernorm.weight").c_str(), w.input_norm);
+        widen((base + "post_attention_layernorm.weight").c_str(), w.post_norm);
+        widen((base + "dflare_norm.weight").c_str(), w.dflare_norm);
+        widen((prefix + "q_norm.weight").c_str(), w.q_norm);
+        widen((prefix + "k_norm.weight").c_str(), w.k_norm);
+        widen((prefix + "k_norm_ctx.weight").c_str(), w.k_norm_ctx);
+        widen((prefix + "q_proj.weight").c_str(), w.q);
+        widen((prefix + "k_proj.weight").c_str(), w.k);
+        widen((prefix + "v_proj.weight").c_str(), w.v);
+        widen((prefix + "o_proj.weight").c_str(), w.o);
+        widen((prefix + "k_proj_ctx.weight").c_str(), w.k_ctx);
+        widen((prefix + "v_proj_ctx.weight").c_str(), w.v_ctx);
+        widen((base + "mlp.gate_proj.weight").c_str(), w.gate);
+        widen((base + "mlp.up_proj.weight").c_str(), w.up);
+        widen((base + "mlp.down_proj.weight").c_str(), w.down);
+    }
+    widen("markov_head.dflare_norm.weight", weights.markov.dflare_norm);
+    widen("markov_head.markov_w1.weight", weights.markov.w1);
+    widen("markov_head.rnn_proj.weight", weights.markov.rnn_proj);
+    widen("markov_head.rnn_proj.bias", weights.markov.rnn_bias);
+    widen("markov_head.hidden_out.weight", weights.markov.hidden_out);
+    widen("markov_head.hidden_out.bias", weights.markov.hidden_out_bias);
+    return weights;
+}
 
 const MtpTensorData* MtpCheckpoint::find(std::string_view name) const noexcept {
     for (const auto& tensor : tensors) {

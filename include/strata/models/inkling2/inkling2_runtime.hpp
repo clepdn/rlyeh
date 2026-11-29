@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/models/inkling2/inkling2_mtp.hpp"
 #include "strata/platform/result.hpp"
 
 #include <cstdint>
@@ -60,6 +61,8 @@ struct RuntimeOptions {
     // one multi-token forward (docs/models/inkling2-mtp.md). Requires greedy
     // sampling and one sequence. Reserves the verify step's logits rows.
     bool speculation{};
+    // The drafter file (STRATA_INKLING2_MTP); required when speculation is on.
+    std::string mtp_path;
     // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard
     // rotated groups (inkling2_attention.hpp: initialize's kv4 flag) instead of
     // exact FP16, in every sequence and in prompt-boundary snapshots too.
@@ -186,6 +189,20 @@ public:
     [[nodiscard]] ValidationResult save_sequence(int slot, std::span<std::byte> out) const;
     [[nodiscard]] ValidationResult restore_sequence(int slot, std::span<const std::byte> in,
                                                     std::uint32_t position);
+
+    // --- Speculation, see docs/models/inkling2-mtp.md ----------------------
+    // The DSpark drafter this runtime loaded (null unless speculation is on).
+    [[nodiscard]] MtpDevice* drafter() noexcept;
+    // Device BF16 [5][rows][hidden] taps of the last forward, slot-major; the
+    // taps of a chunk's rows are valid until the next forward.
+    [[nodiscard]] const std::uint16_t* taps() const noexcept;
+    [[nodiscard]] std::size_t tap_rows() const noexcept;
+    // The distance between two tap slots of the last forward's rows
+    // (rows * hidden): what the drafter needs to read a row's taps.
+    [[nodiscard]] std::size_t tap_stride() const noexcept;
+    // The embedding stage of one token, BF16 [hidden]: the anchor of a draft
+    // block, which no forward has consumed yet.
+    [[nodiscard]] ValidationResult embed_anchor(std::uint32_t token, std::uint16_t* out);
 
     // The options this runtime actually runs with, after the environment
     // overrides (STRATA_INKLING2_*) and after page admission shrank the chunk.

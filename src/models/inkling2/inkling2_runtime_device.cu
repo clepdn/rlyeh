@@ -28,6 +28,24 @@ bool ok(cudaError_t status, const char* action, std::string& error) {
 constexpr int kLayers = 24;
 constexpr int kTableEntries = kLayers * kMoeExperts;
 
+// Copy a token-major FP32 activation span into one BF16 tap slot.
+__global__ void capture_taps(const float* source, std::uint16_t* destination, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned bits = __float_as_uint(source[i]);
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+    destination[i] = static_cast<std::uint16_t>(bits);
+}
+
+// One BF16 emission of the embedding stage for `embed_token`.
+__global__ void bf16_row(const float* source, std::uint16_t* destination, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned bits = __float_as_uint(source[i]);
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+    destination[i] = static_cast<std::uint16_t>(bits);
+}
+
 // A hybrid multi-token forward groups the routes it can serve from VRAM and
 // hands the rest to the CPU workers, so the grouped projection needs a table in
 // which a non-resident expert reads as absent: moe_project_grouped skips a group
@@ -157,7 +175,7 @@ struct RuntimeDevice::State {
           stride(o.chunk * kHidden), route_pitch(rows * kMoeTop),
           sequences(static_cast<int>(o.sequences)),
           max_rows(static_cast<int>(std::min<std::uint32_t>(o.sequences, kAttentionDecodeRows))),
-          logit_rows(o.speculation ? kAttentionDecodeRows : max_rows),
+          logit_rows(o.speculation ? kAttentionDecodeRows : max_rows), speculation(o.speculation),
           ffn_stride(static_cast<int>(o.sequences) * kMoeConvHistory * kHidden) {}
     ~State() {
         (void)cudaSetDevice(device);
@@ -197,6 +215,8 @@ struct RuntimeDevice::State {
     // Rows of logits the forward can report. The speculative verify needs one
     // row per candidate (up to kAttentionDecodeRows) for one sequence.
     const int logit_rows;
+    // Whether this device writes the speculation taps every forward.
+    const bool speculation;
     // Floats of FFN post-conv history per logical visit: every sequence's
     // [hidden][taps - 1] taps, sequence-major, so a one-sequence device keeps
     // today's layout and a batched combine finds a sequence's taps at
@@ -271,6 +291,9 @@ struct RuntimeDevice::State {
     std::vector<std::int32_t> routes;
     int route_tokens{};
     float* logits{};
+    // BF16 [5][rows][hidden]: see RuntimeDevice::taps(). Allocated only when
+    // RuntimeOptions::speculation asked for it.
+    std::uint16_t* taps{};
     std::vector<float> trace_buffer;
     // Positions of every sequence: the tokens each one has consumed, i.e. where
     // its next forward starts. forward()/forward_span()/forward_batch() are the
@@ -297,6 +320,7 @@ struct RuntimeDevice::State {
             !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
             !reserve(attn_inputs, 3 * tile) || !reserve(rank, 3 * page * kRank) ||
             !reserve(logits, static_cast<std::size_t>(logit_rows) * 200058) ||
+            (!speculation || !reserve(taps, static_cast<std::size_t>(rows) * kHidden * 5U / 2U)) ||
             !reserve(ffn_history, static_cast<std::size_t>(ffn_stride) * kAttentionVisits) ||
             !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
             !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
@@ -865,6 +889,11 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
     float* branch = s.other;
     embed_rows<<<tokens, kReduction, 0, s.stream>>>(static_cast<const GgmlBlockQ8_0*>(w.embedding), s.ids, cur);
     rms_rows<<<tokens, kReduction, 0, s.stream>>>(cur, w.embedding_norm, cur, w.eps);
+    if (s.taps != nullptr) {
+        capture_taps<<<(static_cast<std::size_t>(size) + 255) / 256, 256, 0, s.stream>>>(
+            cur, s.taps + static_cast<std::size_t>(4) * s.rows * kHidden, size);
+        if (!ok(cudaGetLastError(), "capture embedding taps", error)) return false;
+    }
     if (!s.trace(trace, ResidualStage::Embedding, -1, position, cur, size, error)) return false;
 
     int saved = 0;
@@ -1031,6 +1060,14 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
             return false;
         }
         add_residual<<<(size + 255) / 256, 256, 0, s.stream>>>(cur, branch, size);
+        if (s.taps != nullptr && (v == 4 || v == 22 || v == 40)) {
+            // The stream entering visit 5, 23 or 41: the target taps the start
+            // of a visit, which is where the previous visit left the residual.
+            const int slot = v == 4 ? 0 : v == 22 ? 1 : 2;
+            capture_taps<<<(static_cast<std::size_t>(size) + 255) / 256, 256, 0, s.stream>>>(
+                cur, s.taps + static_cast<std::size_t>(slot) * s.rows * kHidden, size);
+            if (!ok(cudaGetLastError(), "capture visit taps", error)) return false;
+        }
         if (!s.trace(trace, ResidualStage::Ffn, v, position, cur, size, error)) return false;
     }
     if constexpr (Batch) {
@@ -1046,15 +1083,23 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
                                     s.stream), "read logits", error)) return false;
         }
     } else {
-        if (trace) {
+        const bool normed_rows = trace || s.taps != nullptr;
+        if (normed_rows) {
             mix_current(w.output_query, 1, s.attn_inputs, tokens);
             rms_rows<<<tokens, kReduction, 0, s.stream>>>(s.attn_inputs, w.output_norm, s.attn_inputs, w.eps);
-            if (!s.trace(trace, ResidualStage::OutputNorm, -1, position, s.attn_inputs, size, error)) return false;
+            if (trace &&
+                !s.trace(trace, ResidualStage::OutputNorm, -1, position, s.attn_inputs, size, error)) return false;
+        }
+        if (s.taps != nullptr) {
+            // The fourth tap: the final normalized hidden of every row.
+            capture_taps<<<(static_cast<std::size_t>(size) + 255) / 256, 256, 0, s.stream>>>(
+                s.attn_inputs, s.taps + static_cast<std::size_t>(3) * s.rows * kHidden, size);
+            if (!ok(cudaGetLastError(), "capture output taps", error)) return false;
         }
         if (!logits.empty() && all_rows) {
             // The verify step answers at every candidate position, one matvec
             // call for the whole chunk so the head is read once.
-            if (!trace) mix_current(w.output_query, 1, s.attn_inputs, tokens, w.output_norm);
+            if (!normed_rows) mix_current(w.output_query, 1, s.attn_inputs, tokens, w.output_norm);
             const int width = tokens * w.vocab;
             if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, s.attn_inputs, tokens, s.logits, s.stream,
                                         error)) return false;
@@ -1063,8 +1108,8 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
                                     static_cast<std::size_t>(width) * sizeof(float), cudaMemcpyDeviceToHost,
                                     s.stream), "read logits", error)) return false;
         } else if (!logits.empty()) {
-            if (!trace) mix_current(w.output_query, 1, s.attn_inputs, 1, w.output_norm);
-            const float* last = s.attn_inputs + (trace ? (tokens - 1) * kHidden : 0);
+            if (!normed_rows) mix_current(w.output_query, 1, s.attn_inputs, 1, w.output_norm);
+            const float* last = s.attn_inputs + (normed_rows ? (tokens - 1) * kHidden : 0);
             if (!ggml_q8_0_matvec_device(w.output, w.vocab, kHidden, last, 1, s.logits, s.stream, error)) return false;
             softcap_logits<<<(w.vocab + 255) / 256, 256, 0, s.stream>>>(s.logits, w.vocab, w.softcap);
             if (!ok(cudaMemcpyAsync(s.logits_host, s.logits, logits.size_bytes(), cudaMemcpyDeviceToHost,
@@ -1342,6 +1387,35 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
 }
 
 RuntimeProfile RuntimeDevice::profile() const noexcept { return state_->totals; }
+void* RuntimeDevice::stream() const noexcept { return state_ ? state_->stream : nullptr; }
+
+const std::uint16_t* RuntimeDevice::taps() const noexcept { return state_ ? state_->taps : nullptr; }
+
+bool RuntimeDevice::embed_token(const RuntimeWeights& w, std::uint32_t token, std::uint16_t* out,
+                                std::string& error) {
+    if (!state_) {
+        error = "Inkling 2 device is not initialized";
+        return false;
+    }
+    auto& s = *state_;
+    if (out == nullptr || token >= static_cast<std::uint32_t>(w.vocab)) {
+        error = "Inkling 2: invalid embedding request";
+        return false;
+    }
+    // The anchor of a draft block is a token no forward has consumed yet, so its
+    // embedding stage is computed here: the same embed_rows + rms_rows pair the
+    // forward runs, into scratch, then rounded the way the taps are.
+    if (!ok(cudaMemcpyAsync(s.ids, &token, sizeof(token), cudaMemcpyHostToDevice, s.stream),
+            "upload anchor token", error)) {
+        return false;
+    }
+    embed_rows<<<1, kReduction, 0, s.stream>>>(static_cast<const GgmlBlockQ8_0*>(w.embedding), s.ids, s.current);
+    rms_rows<<<1, kReduction, 0, s.stream>>>(s.current, w.embedding_norm, s.current, w.eps);
+    bf16_row<<<(kHidden + 255) / 256, 256, 0, s.stream>>>(s.current, out, kHidden);
+    return ok(cudaGetLastError(), "embed anchor", error) &&
+           ok(cudaStreamSynchronize(s.stream), "wait for anchor embedding", error);
+}
+
 std::span<const std::int32_t> RuntimeDevice::last_routes(int& tokens) const noexcept {
     tokens = state_->route_tokens;
     return state_->routes;

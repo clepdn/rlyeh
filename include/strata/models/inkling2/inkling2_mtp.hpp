@@ -13,12 +13,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace strata::inkling2 {
+
+// The drafter's hidden width, which is the target's: the tap rows and the
+// block's rows are all this wide.
+inline constexpr int kMtpHidden = 2304;
 
 // One checkpoint tensor: name, dtype and the shape every reference agrees on.
 struct MtpTensorSpec {
@@ -120,6 +125,13 @@ struct MtpFloatWeights {
     std::vector<float> head;
 };
 
+// Host FP32 copy of a loaded checkpoint's weights: the FP32 reference's input.
+// `head` is the target's output head, [vocab][hidden] FP32 rows. Every BF16
+// payload is widened as it stands (no requantization), and `vocab` also fixes
+// the drafter's vocabulary.
+[[nodiscard]] MtpFloatWeights mtp_float_weights(const MtpCheckpoint& checkpoint, const float* head,
+                                                int vocab);
+
 // FP32 reference of one drafter. Every rounding the reference checkpoint does in
 // BF16 is reproduced per element (see docs/models/inkling2-mtp.md); the
 // projections themselves are FP32 here, so a device comparison has to allow for
@@ -172,6 +184,64 @@ private:
     std::vector<Context> context_;
     std::vector<float> hidden_;   // [block][hidden]
     std::uint32_t position_{};    // the last cached context length
+};
+
+
+// --- Device path ------------------------------------------------------------
+//
+// One drafter on one CUDA device and stream: its BF16 weights, its context K/V
+// (one row per consumed position, a 1024-slot ring on the two local layers and
+// the whole context on the full one), and the scratch the block needs. The
+// device path follows docs/models/inkling2-mtp.md with FP32 activations and
+// BF16 weights; the FP32 reference above is its oracle.
+class MtpDevice {
+public:
+    MtpDevice();
+    ~MtpDevice();
+    MtpDevice(const MtpDevice&) = delete;
+    MtpDevice& operator=(const MtpDevice&) = delete;
+
+    [[nodiscard]] static int count() noexcept;
+    // `checkpoint` supplies the drafter's weights (BF16 payloads), `head_q8` the
+    // target's Q8_0 output head the Markov bias folds and the base logits go
+    // through, `vocab` its unpadded row count. `context` bounds the positions
+    // the context K/V can hold. The stream is a cudaStream_t the caller owns.
+    [[nodiscard]] bool initialize(const MtpCheckpoint& checkpoint, const void* head_q8, int vocab,
+                                 int context, void* stream, std::string& error);
+    // Drops every context row (a new sequence).
+    [[nodiscard]] bool reset(std::string& error);
+    // Appends `rows` context rows at consecutive positions from `position`:
+    // `taps` is BF16 device memory holding the four tapped target nodes
+    // slot-major, tap t of row r at taps[t * rows * hidden + r * hidden] (the
+    // layout the runtime's tap capture writes). Async on the object's stream.
+    // `tap_stride` is the distance between two taps of the same row; row r of
+    // tap t is at taps[t * tap_stride + r * hidden]. The runtime's capture
+    // stores [5][rows][hidden], so it passes rows * hidden.
+    [[nodiscard]] bool write_context(int position, int rows, const std::uint16_t* taps,
+                                     std::size_t tap_stride, std::string& error);
+    // One block. `anchor_embedding` is the target's embedding stage for the
+    // anchor (BF16 [hidden]), `f_rnn` the Markov head's context (FP32 [hidden]),
+    // `position` the anchor's position. `drafts` receives drafts() host token
+    // ids; `logits`, when not null, receives [drafts()][vocab] FP32 rows of the
+    // step logits. Synchronizes the stream before touching `drafts`.
+    [[nodiscard]] bool draft_block(int position, std::uint32_t anchor,
+                                   const std::uint16_t* anchor_embedding, const float* f_rnn,
+                                   std::uint32_t* drafts, float* logits, std::string& error);
+    // The Markov head's context for one position's taps, BF16 with tap t at
+    // taps[t * hidden].
+    [[nodiscard]] bool compute_f_rnn(const std::uint16_t* taps, std::size_t tap_stride, float* f_rnn,
+                                     std::string& error);
+    // The block's post-norm hidden rows of the last call, BF16 [block][hidden],
+    // for the device/reference comparison.
+    [[nodiscard]] bool read_hidden(std::uint16_t* out, std::size_t elements, std::string& error);
+    // The folded Markov projection as this object derived it, BF16 [rank][vocab]
+    // (rows of the vocabulary the target's head has).
+    [[nodiscard]] bool read_fold(std::uint16_t* out, std::size_t elements, std::string& error);
+    [[nodiscard]] std::size_t vram_bytes() const noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
 };
 
 }  // namespace strata::inkling2

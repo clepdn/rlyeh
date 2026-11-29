@@ -325,16 +325,19 @@ if(STRATA_HAS_INKLING2_CUDA)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
     set(STRATA_INKLING2_MOE_GROUPED_SOURCE src/models/inkling2/inkling2_moe_grouped.cu)
     set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention.cu)
+    set(STRATA_INKLING2_MTP_SOURCE src/models/inkling2/inkling2_mtp.cu)
 else()
     set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device_stub.cpp)
     set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe_stub.cpp)
     set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention_stub.cpp)
+    set(STRATA_INKLING2_MTP_SOURCE src/models/inkling2/inkling2_mtp_stub.cpp)
 endif()
 add_library(strata_inkling2_device STATIC
     ${STRATA_INKLING2_RUNTIME_SOURCE}
     ${STRATA_INKLING2_MOE_SOURCE}
     ${STRATA_INKLING2_MOE_GROUPED_SOURCE}
     ${STRATA_INKLING2_ATTENTION_SOURCE}
+    ${STRATA_INKLING2_MTP_SOURCE}
     # The four-bit KV format and its host oracle: the kernels that produce
     # those bytes live here, so the format header is owned here too. Plain
     # host C++, built in CUDA and CPU-only configurations alike.
@@ -640,6 +643,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_spec.cpp
         tests/test_inkling2_mtp_reference.cpp
         tests/test_inkling2_mtp.cpp
+        tests/test_inkling2_mtp_device.cpp
         tests/test_qwen4exp.cpp
         tests/test_flint_device.cpp
         tests/test_flint.cpp

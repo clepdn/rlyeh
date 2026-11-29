@@ -29,6 +29,9 @@
 // runtime instead of a GPU.
 
 #include "strata/engine/chat_protocol.hpp"
+#include "strata/models/inkling2/inkling2_attention.hpp"
+#include "strata/models/inkling2/inkling2_mtp.hpp"
+#include "strata/models/inkling2/inkling2_runtime.hpp"
 #include "strata/engine/model_executor.hpp"
 #include "strata/engine/runtime_support.hpp"
 #include "strata/engine/sampling.hpp"
@@ -337,6 +340,273 @@ template <class Runtime>
     result.metrics.decode_tokens = result.generated_token_ids.size();
     result.metrics.decode_seconds =
         std::chrono::duration<double>(Clock::now() - decode_started).count();
+    return result;
+}
+
+
+// The greedy benchmark plan's number: how long a draft block has to be. The
+// acceptance estimate is a decaying mean of the last blocks' land rate; the
+// draft count follows it, so a drafter that stops landing costs one wasted slot
+// per block instead of seven, and a verify never straddles the attention split
+// shape's band (a row's one-token partition changes when its span crosses a
+// multiple of 8192, see docs/models/inkling2-mtp.md).
+struct SpeculationPlan {
+    double acceptance{2.0};      // tokens landed per block, drafts included
+    double decay{0.75};
+    int drafts(int position, std::uint32_t remaining) const noexcept {
+        int count = static_cast<int>(acceptance * 1.3) + 1;
+        count = std::clamp(count, 1, 7);
+        // Keep every candidate row inside one split band.
+        const int room = 8192 - (position % 8192);
+        count = std::min(count, std::max(1, room - 1));
+        count = std::min<int>(count, static_cast<int>(remaining) - 1);
+        return std::max(count, 0);
+    }
+    void observe(int /*drafts*/, int landed) noexcept {
+        acceptance = decay * acceptance + (1.0 - decay) * static_cast<double>(landed);
+    }
+};
+
+// Greedy generation with the DSpark drafter: every block proposes up to seven
+// drafts, one multi-token target forward verifies them, the longest matching
+// prefix plus the target's own next token is emitted, and the sequence rewinds
+// to the accepted prefix. Every emitted token is the target's own greedy choice
+// at its position (docs/models/inkling2-mtp.md, "Verify and accept").
+[[nodiscard]] inline GenerationResult generate_sequence_speculative(
+    Inkling2Runtime& runtime, SequenceLedger& ledger, PromptSnapshot& snapshot,
+    std::span<const std::uint32_t> prompt, const GenerationOptions& options,
+    const SequencePresentation& presentation, bool continuation_enabled,
+    const TokenStreamCallback& on_token) {
+    using Clock = std::chrono::steady_clock;
+    GenerationResult result;
+    result.prompt_token_ids.assign(prompt.begin(), prompt.end());
+    result.metrics.prompt_tokens = prompt.size();
+    MtpDevice* drafter = runtime.drafter();
+    if (options.maximum_new_tokens == 0 || drafter == nullptr) return result;
+    constexpr std::size_t hidden = kMtpHidden;
+    // Every token the runtime has consumed, so the ledger can be restarted from
+    // it whatever the turn does (a verified draft can carry an end-of-turn token
+    // past the point the emission stops at).
+    std::vector<std::uint32_t> consumed(prompt.begin(), prompt.end());
+    std::string error;
+
+    // --- prefill, one page at a time, projecting each page's taps ------------
+    const auto prefill_started = Clock::now();
+    auto reused = continuation_enabled ? ledger.prefill_offset(prompt) : 0U;
+    ValidationResult checked;
+    if (reused == 0U && continuation_enabled) {
+        reused = snapshot.reusable(prompt);
+        if (reused != 0U && !snapshot.restore(runtime)) reused = 0U;
+    }
+    if (reused == 0U) {
+        snapshot.clear();
+        checked = runtime.reset();
+        if (!checked.ok()) {
+            ledger.invalidate();
+            result.errors = std::move(checked.errors);
+            return result;
+        }
+        if (!drafter->reset(error)) {
+            result.errors.push_back(error);
+            return result;
+        }
+    }
+    std::size_t position = reused;
+    const auto page = std::max<std::size_t>(1U, static_cast<std::size_t>(runtime.options().chunk));
+    while (position < prompt.size()) {
+        const auto count = std::min(page, prompt.size() - position);
+        checked = runtime.append(prompt.subspan(position, count));
+        if (!checked.ok()) {
+            ledger.invalidate();
+            snapshot.clear();
+            result.errors = std::move(checked.errors);
+            return result;
+        }
+        if (!drafter->write_context(static_cast<int>(position), static_cast<int>(count), runtime.taps(),
+                                    runtime.tap_stride(), error)) {
+            result.errors.push_back(error);
+            ledger.invalidate();
+            return result;
+        }
+        position += count;
+    }
+    result.metrics.prefill_tokens = prompt.size() - reused;
+    result.metrics.reused_prompt_tokens = reused;
+    result.metrics.incremental_kv_continuation = reused != 0U;
+    result.metrics.prefill_seconds = std::chrono::duration<double>(Clock::now() - prefill_started).count();
+    snapshot.capture(runtime, prompt);
+
+    // --- decode -------------------------------------------------------------
+    const auto decode_started = Clock::now();
+    StopSequenceBuffer output(options.stop);
+    const auto vocab = static_cast<std::size_t>(runtime.logits().size());
+    if (vocab == 0) {
+        result.errors.emplace_back("Inkling 2: the prompt left no logits");
+        return result;
+    }
+    std::vector<float> rows(static_cast<std::size_t>(kAttentionDecodeRows) * vocab, 0.0F);
+    std::vector<std::uint32_t> candidates(kAttentionDecodeRows, 0U);
+    std::vector<std::uint16_t> anchor(hidden, 0);
+    std::vector<float> f_rnn(hidden, 0.0F);
+    SpeculationPlan plan;
+    // The tap row of the last committed position and the stride of the forward
+    // that produced the taps.
+    std::size_t last_row = runtime.tap_rows() > 0 ? runtime.tap_rows() - 1 : 0;
+    std::size_t last_stride = runtime.tap_stride();
+    bool thinking = false;
+    bool finished = false;
+    std::uint64_t blocks = 0;
+    std::uint64_t landed_total = 0;
+    std::uint32_t step = 0;
+
+    const auto argmax = [&](std::span<const float> row) {
+        auto best = std::uint32_t{0};
+        for (std::uint32_t i = 1; i < row.size(); ++i) {
+            if (row[i] > row[best]) best = i;
+        }
+        return best;
+    };
+    // Emits one token; false when the turn ends (a stop token, a stop string,
+    // cancellation or the token budget). Mirrors the one-token path.
+    const auto emit = [&](std::uint32_t token, bool last) {
+        if (std::find(presentation.end_turn_tokens.begin(), presentation.end_turn_tokens.end(), token) !=
+            presentation.end_turn_tokens.end()) {
+            result.stopped = true;
+            return false;
+        }
+        result.generated_token_ids.push_back(token);
+        const auto id = static_cast<std::int32_t>(token);
+        if (presentation.keep_frames ||
+            (id != presentation.model_tag && id != presentation.text_tag &&
+             (id != presentation.end_tag || thinking))) {
+            auto piece = presentation.decode(token);
+            if (!piece.ok()) {
+                result.errors = std::move(piece.errors);
+                return false;
+            }
+            output.append(token, piece.value, on_token);
+        }
+        if (id == presentation.thinking_tag) thinking = true;
+        if (id == presentation.end_tag) thinking = false;
+        return !(output.stopped() || output.cancelled() || last);
+    };
+
+    while (step < options.maximum_new_tokens && !finished) {
+        const auto anchor_logits = runtime.logits();
+        if (anchor_logits.size() != vocab) {
+            result.errors.emplace_back("Inkling 2: no logits for the next token");
+            break;
+        }
+        const auto best = argmax(anchor_logits);
+        const auto start_position = runtime.position();
+        const auto remaining = options.maximum_new_tokens - step;
+        const int drafts = remaining > 1 ? plan.drafts(static_cast<int>(start_position), remaining) : 0;
+        if (drafts == 0) {
+            if (!emit(best, step + 1 == options.maximum_new_tokens)) {
+                ++step;
+                break;
+            }
+            ++step;
+            checked = runtime.append(std::span<const std::uint32_t>(&best, 1));
+            if (!checked.ok()) {
+                result.errors = std::move(checked.errors);
+                break;
+            }
+            consumed.push_back(best);
+            last_row = 0;
+            last_stride = runtime.tap_stride();
+            continue;
+        }
+        checked = runtime.embed_anchor(best, anchor.data());
+        if (!checked.ok()) {
+            result.errors = std::move(checked.errors);
+            break;
+        }
+        // The Markov context comes from the taps of the last committed position,
+        // which is the last row the previous forward wrote.
+        if (!drafter->compute_f_rnn(runtime.taps() + last_row * hidden, last_stride, f_rnn.data(), error)) {
+            result.errors.push_back(error);
+            break;
+        }
+        candidates[0] = best;
+        std::vector<std::uint32_t> proposed(static_cast<std::size_t>(drafts), 0U);
+        if (!drafter->draft_block(static_cast<int>(start_position), best, anchor.data(), f_rnn.data(),
+                                  proposed.data(), nullptr, error)) {
+            result.errors.push_back(error);
+            break;
+        }
+        for (int i = 0; i < drafts; ++i) candidates[static_cast<std::size_t>(i) + 1] = proposed[static_cast<std::size_t>(i)];
+        const auto width = static_cast<std::size_t>(drafts) + 1;
+        checked = runtime.verify(std::span(candidates).first(width), std::span(rows).first(width * vocab));
+        if (!checked.ok()) {
+            result.errors = std::move(checked.errors);
+            break;
+        }
+        std::size_t keep = 0;
+        while (keep < static_cast<std::size_t>(drafts) &&
+               argmax(std::span(rows).subspan(keep * vocab, vocab)) == candidates[keep + 1]) {
+            ++keep;
+        }
+        const auto bonus = argmax(std::span(rows).subspan(keep * vocab, vocab));
+        checked = runtime.rewind(static_cast<std::uint32_t>(start_position + keep + 1),
+                                 std::span(rows).subspan(keep * vocab, vocab));
+        if (!checked.ok()) {
+            result.errors = std::move(checked.errors);
+            break;
+        }
+        consumed.push_back(best);
+        for (std::size_t i = 0; i < keep; ++i) consumed.push_back(candidates[i + 1]);
+        // The accepted rows' taps are the drafter's context rows; the last of
+        // them carries the next block's Markov context.
+        if (!drafter->write_context(static_cast<int>(start_position), static_cast<int>(keep) + 1, runtime.taps(),
+                                    runtime.tap_stride(), error)) {
+            result.errors.push_back(error);
+            break;
+        }
+        last_row = keep;
+        last_stride = runtime.tap_stride();
+        blocks += 1;
+        landed_total += keep + 1;
+        plan.observe(drafts, static_cast<int>(keep) + 1);
+        bool keep_going = true;
+        for (std::size_t i = 0; i < keep && keep_going; ++i) {
+            keep_going = emit(candidates[i + 1], step + 1 == options.maximum_new_tokens);
+            ++step;
+        }
+        if (!keep_going) {
+            finished = true;
+            break;
+        }
+        if (!emit(bonus, step + 1 == options.maximum_new_tokens)) {
+            ++step;
+            break;
+        }
+        ++step;
+        checked = runtime.append(std::span<const std::uint32_t>(&bonus, 1));
+        if (!checked.ok()) {
+            result.errors = std::move(checked.errors);
+            break;
+        }
+        consumed.push_back(bonus);
+        last_row = 0;
+        last_stride = runtime.tap_stride();
+    }
+    output.finish(on_token);
+    result.stopped = result.stopped || output.stopped() || output.cancelled();
+    result.text = output.text();
+    result.metrics.decode_tokens = result.generated_token_ids.size();
+    result.metrics.decode_seconds = std::chrono::duration<double>(Clock::now() - decode_started).count();
+    result.metrics.verify_blocks = blocks;
+    result.metrics.accepted_per_block =
+        blocks > 0 ? static_cast<double>(landed_total) / static_cast<double>(blocks) : 0.0;
+    // The runtime may hold more (a verified draft past an end-of-turn token) or
+    // fewer positions than the emission used: the ledger follows the runtime.
+    if (result.errors.empty()) {
+        ledger.restart(consumed);
+    } else {
+        ledger.invalidate();
+        snapshot.clear();
+    }
     return result;
 }
 

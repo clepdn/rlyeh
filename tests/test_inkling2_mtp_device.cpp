@@ -1,0 +1,195 @@
+#include "test.hpp"
+
+#include "strata/kernels/ggml_q8_0.hpp"
+#include "strata/models/inkling2/inkling2_mtp.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+// The drafter's device path against its FP32 reference, on the real checkpoint:
+// the same context rows, the same anchor, the same f_rnn, then the block's
+// hidden rows, its step logits and its drafts. The only differences that are
+// allowed come from the device keeping the checkpoint's BF16 weights and folding
+// the Markov projection in BF16 while the reference widens both to FP32.
+namespace {
+
+using namespace strata::inkling2;
+using strata::GgmlBlockQ8_0;
+using strata::kGgmlQ8_0BlockValues;
+
+constexpr int kHidden = 2304;
+constexpr int kHeadDim = 128;
+constexpr int kVocabulary = 512;   // a small head keeps the fold and the logits cheap
+
+std::filesystem::path mtp_path() {
+    if (const char* value = std::getenv("STRATA_INKLING2_MTP"); value && *value) {
+        if (!std::filesystem::exists(value)) SKIP(std::string("STRATA_INKLING2_MTP does not exist: ") + value);
+        return value;
+    }
+    if (const char* home = std::getenv("HOME")) {
+        auto path = std::filesystem::path(home) / "models/inkling2/mtp.safetensors";
+        if (std::filesystem::exists(path)) return path;
+    }
+    SKIP("set STRATA_INKLING2_MTP to run the DSpark drafter device check");
+}
+
+// A deterministic Q8_0 head: the device reads the blocks, the reference the
+// dequantized rows, and both see the same numbers.
+std::vector<GgmlBlockQ8_0> synthetic_head(std::uint64_t seed) {
+    std::mt19937_64 random(seed);
+    std::vector<GgmlBlockQ8_0> blocks(static_cast<std::size_t>(kVocabulary) * kHidden / kGgmlQ8_0BlockValues);
+    for (auto& block : blocks) {
+        std::memcpy(&block.d, "\x00\x18", 2);   // 2^-13 as binary16: a small, exact scale
+        for (auto& value : block.qs) {
+            value = static_cast<std::int8_t>(static_cast<int>(random() % 255U) - 128);
+        }
+    }
+    return blocks;
+}
+
+double max_abs_error(const float* a, const float* b, std::size_t count) {
+    double worst = 0.0;
+    for (std::size_t i = 0; i < count; ++i) worst = std::max(worst, std::abs(static_cast<double>(a[i]) - b[i]));
+    return worst;
+}
+
+double worst_relative(const float* device, const float* reference, std::size_t count) {
+    double worst = 0.0;
+    double scale = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        worst = std::max(worst, std::abs(static_cast<double>(device[i]) - reference[i]));
+        scale = std::max(scale, std::abs(static_cast<double>(reference[i])));
+    }
+    return scale > 0.0 ? worst / scale : worst;
+}
+
+float bf16_round(float value) {
+    std::uint32_t bits{};
+    std::memcpy(&bits, &value, sizeof(bits));
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+    bits <<= 16;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+}  // namespace
+
+TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference") {
+    if (MtpDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto path = mtp_path();
+    auto loaded = load_mtp_checkpoint(path.string());
+    REQUIRE(loaded.ok());
+    const auto& checkpoint = loaded.value;
+
+    auto head = synthetic_head(0x5eed);
+    std::vector<float> head_rows(static_cast<std::size_t>(kVocabulary) * kHidden, 0.0F);
+    const auto dequantized = strata::ggml_q8_0_dequantize_rows(head.data(), kVocabulary, kHidden,
+                                                              head_rows.data());
+    REQUIRE(dequantized.ok());
+
+    auto weights = mtp_float_weights(checkpoint, head_rows.data(), kVocabulary);
+    MtpReference reference(weights);
+
+    MtpDevice device;
+    std::string error;
+    if (!device.initialize(checkpoint, head.data(), kVocabulary, 64, nullptr, error)) {
+        throw std::runtime_error(error);
+    }
+    REQUIRE(device.reset(error));
+
+    // Four context positions of deterministic taps, one BF16 entry per tap.
+    constexpr int kContext = 4;
+    std::mt19937_64 random(0x1ce1ce);
+    std::vector<float> taps_bits(static_cast<std::size_t>(kContext) * 4U * kHidden);
+    std::vector<std::uint16_t> taps(static_cast<std::size_t>(kContext) * 4U * kHidden);
+    for (std::size_t i = 0; i < taps.size(); ++i) {
+        const float value = static_cast<float>(static_cast<double>(random() % 2000U) / 1000.0 - 1.0);
+        taps[i] = static_cast<std::uint16_t>(
+            [&] {
+                std::uint32_t bits{};
+                const float rounded = bf16_round(value);
+                std::memcpy(&bits, &rounded, sizeof(bits));
+                return bits >> 16;
+            }());
+        taps_bits[i] = bf16_round(value);
+    }
+    reference.write_context(taps_bits, kContext, 0);
+    // The device takes the taps slot-major (tap t of row r at
+    // taps[t * rows * hidden + r * hidden]), which is what the runtime's capture
+    // writes; the reference takes them row-major.
+    std::vector<std::uint16_t> taps_slot_major(taps.size());
+    for (int row = 0; row < kContext; ++row) {
+        for (int tap = 0; tap < 4; ++tap) {
+            std::memcpy(taps_slot_major.data() + (static_cast<std::size_t>(tap) * kContext + row) * kHidden,
+                        taps.data() + (static_cast<std::size_t>(row) * 4 + tap) * kHidden,
+                        kHidden * sizeof(std::uint16_t));
+        }
+    }
+    REQUIRE(device.write_context(0, kContext, taps_slot_major.data(), static_cast<std::size_t>(kContext) * kHidden, error));
+
+    // The Markov head's context from the last committed position's taps.
+    const std::vector<float> taps_last(taps_bits.end() - 4 * kHidden, taps_bits.end());
+    const auto f_rnn_reference = reference.compute_f_rnn(taps_last);
+    REQUIRE(f_rnn_reference.size() == static_cast<std::size_t>(kHidden));
+    std::vector<float> f_rnn(kHidden, 0.0F);
+    const auto* taps_last_bf16 = taps_slot_major.data() + 3U * kContext * kHidden;
+    if (!device.compute_f_rnn(taps_last_bf16, static_cast<std::size_t>(kContext) * kHidden, f_rnn.data(), error)) {
+        throw std::runtime_error(error);
+    }
+    REQUIRE(max_abs_error(f_rnn.data(), f_rnn_reference.data(), kHidden) < 2e-3);
+
+    // The anchor: the target's embedding stage for the block's first slot.
+    std::vector<std::uint16_t> anchor(kHidden);
+    std::vector<float> anchor_f32(kHidden);
+    for (std::size_t i = 0; i < anchor.size(); ++i) {
+        const float value = static_cast<float>(static_cast<double>(random() % 2000U) / 2000.0 - 0.5);
+        const float rounded = bf16_round(value);
+        std::uint32_t bits{};
+        std::memcpy(&bits, &rounded, sizeof(bits));
+        anchor[i] = static_cast<std::uint16_t>(bits >> 16);
+        anchor_f32[i] = rounded;
+    }
+
+    const auto anchor_token = static_cast<std::uint32_t>(random() % static_cast<std::uint64_t>(kVocabulary));
+    std::vector<std::uint32_t> drafts_reference(weights.geometry.drafts(), 0U);
+    std::vector<float> logits_reference(static_cast<std::size_t>(weights.geometry.drafts()) * kVocabulary, 0.0F);
+    REQUIRE(reference.draft_block(anchor_token, kContext, anchor_f32, f_rnn_reference, drafts_reference,
+                                  logits_reference.data()));
+
+    std::vector<std::uint32_t> drafts(weights.geometry.drafts(), 0U);
+    std::vector<float> logits(static_cast<std::size_t>(weights.geometry.drafts()) * kVocabulary, 0.0F);
+    error.clear();
+    const bool drafted = device.draft_block(kContext, anchor_token, anchor.data(), f_rnn.data(), drafts.data(),
+                                            logits.data(), error);
+    if (!drafted) throw std::runtime_error(error);
+
+    std::vector<std::uint16_t> hidden(static_cast<std::size_t>(weights.geometry.block) * kHidden);
+    REQUIRE(device.read_hidden(hidden.data(), hidden.size(), error));
+    const auto hidden_reference = reference.hidden();
+    REQUIRE(hidden_reference.size() == hidden.size());
+    std::vector<float> hidden_f32(hidden.size());
+    std::transform(hidden.begin(), hidden.end(), hidden_f32.begin(), [](std::uint16_t word) {
+        const std::uint32_t bits = static_cast<std::uint32_t>(word) << 16;
+        float value{};
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    });
+    const double hidden_error = worst_relative(hidden_f32.data(), hidden_reference.data(), hidden.size());
+    const double logits_error = worst_relative(logits.data(), logits_reference.data(), logits.size());
+    std::size_t matching = 0;
+    for (std::size_t i = 0; i < drafts.size(); ++i) matching += drafts[i] == drafts_reference[i] ? 1U : 0U;
+    std::cout << "  drafter device vs reference: hidden " << hidden_error << ", step logits "
+              << logits_error << ", drafts " << matching << "/" << drafts.size() << '\n';
+    // A layout, mask or RoPE error is O(1) here; the tolerance only has to cover
+    // BF16 weights and the BF16 fold.
+    REQUIRE(hidden_error < 2e-3);
+    REQUIRE(logits_error < 3e-2);
+    REQUIRE(matching >= drafts.size() - 1U);
+}

@@ -71,6 +71,11 @@ struct RuntimeConfig {
     bool load_progress{};
     bool enable_flash_attention{};
     bool enable_incremental_kv_continuation{true};
+    // Inkling 2 speculative decoding with the checkpoint's DSpark drafter:
+    // greedy requests propose a block and verify it in one multi-token forward
+    // (docs/models/inkling2-mtp.md). The drafter path comes from
+    // STRATA_INKLING2_MTP.
+    bool speculative{};
     bool deepseek_block_kv_cache{};
     // The DeepSeek device-resident decode contract: physical KV pages,
     // device-resident mHC, CUDA attention, the scalar lightning indexer, and
@@ -127,6 +132,11 @@ struct GenerationMetrics {
     double prefill_seconds{};
     double decode_seconds{};
     std::optional<bool> incremental_kv_continuation;
+    // Speculative decoding (docs/models/inkling2-mtp.md): how many verify blocks
+    // ran and how many candidate tokens each one landed, drafts included. Unset
+    // when the request decoded without speculation.
+    std::optional<std::uint64_t> verify_blocks;
+    std::optional<double> accepted_per_block;
 };
 
 struct GenerationResult {

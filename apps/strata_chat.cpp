@@ -75,6 +75,7 @@ struct Options {
     bool devices_explicit{};
     bool flash_attention{};
     bool incremental_kv_continuation{true};
+    bool speculative{};
     bool block_kv_cache{};
     bool device_resident_runtime{};
     bool rank_local_decode{};
@@ -146,7 +147,7 @@ bool takes_value(std::string_view argument) {
         "--model", "--model-type", "--prompt", "--system", "--plan-cache",
         "--reasoning-effort",
         "--decode-topology", "--context-size", "--max-context", "--max-new",
-        "--prefill-page-tokens", "--device-prefill",
+        "--prefill-page-tokens", "--device-prefill", "--speculative",
         "--temperature", "--vram-fraction", "--seed", "--preset", "--top-k",
         "--top-p", "--min-p", "--typical-p", "--xtc-probability",
         "--xtc-threshold", "--presence-penalty", "--frequency-penalty",
@@ -186,6 +187,9 @@ session:
 
 execution:
   --flash-attention           CUDA FlashAttention instead of the scalar path
+  --speculative               Inkling 2: propose a block with the checkpoint's DSpark
+                              drafter and verify it in one multi-token forward
+                              (greedy only; needs STRATA_INKLING2_MTP)
   --full-reprefill            re-prefill each turn instead of reusing the KV prefix
   --block-kv-cache            DeepSeek physical KV pages
   --device-resident-runtime   the whole DeepSeek device-resident decode contract
@@ -254,7 +258,9 @@ bool parse_options(int argc, char** argv, Options& options) {
             options.flash_attention = true;
             continue;
         }
-        if (argument == "--full-reprefill") {
+        if (argument == "--speculative") {
+            options.speculative = true;
+        } else if (argument == "--full-reprefill") {
             options.incremental_kv_continuation = false;
             continue;
         }
@@ -1053,6 +1059,7 @@ int main(int argc, char** argv) {
     config.deepseek_device_resident_runtime = options.device_resident_runtime;
     config.deepseek_rank_local_decode = options.rank_local_decode;
     config.prefill_page_tokens = options.prefill_page_tokens;
+    config.speculative = options.speculative;
     config.pin_resident_arena = options.pin_resident_arena;
     config.device_prefill = options.device_prefill;
     config.prepack_mhc_projection = options.prepack_mhc;

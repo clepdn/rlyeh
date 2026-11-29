@@ -65,6 +65,7 @@ struct Options {
     // Start every request from a fresh sequence instead of extending the live
     // one when the prompt prefix matches (see docs/models/inkling2.md).
     bool full_reprefill{};
+    bool speculative{};
     // Prompt rows per prefill page. The device-resident path executes a page
     // layer-major and groups its rows by expert, which is exact and faster;
     // 1 restores row-at-a-time prompt processing.
@@ -106,7 +107,7 @@ void usage() {
         << "                     [--pin-resident-arena]\n"
         << "                     [--device-resident-runtime]\n"
         << "                     [--decode-topology centralized|rank-local-tp2]\n"
-        << "                     [--prefill-page-tokens N] [--device-prefill]\n"
+        << "                     [--prefill-page-tokens N] [--device-prefill] [--speculative]\n"
         << "                     [--batch-slots N]\n"
         << "                     [--static-expert-plan PATH]\n"
         << "                     [--static-expert-bytes BYTES]\n"
@@ -144,7 +145,9 @@ bool parse_options(int argc, char** argv, Options& options) {
             options.flash_attention = true;
             continue;
         }
-        if (argument == "--full-reprefill") {
+        if (argument == "--speculative") {
+            options.speculative = true;
+        } else if (argument == "--full-reprefill") {
             options.full_reprefill = true;
             continue;
         }
@@ -1797,6 +1800,7 @@ int main(int argc, char** argv) {
     config.pin_resident_arena = options.pin_resident_arena;
     config.device_prefill = options.device_prefill;
     config.enable_incremental_kv_continuation = !options.full_reprefill;
+    config.speculative = options.speculative;
     config.verbose = registration->verbose_by_default;
     config.load_progress = registration->progress_by_default;
     config.placement_cache_directory = options.plan_cache;

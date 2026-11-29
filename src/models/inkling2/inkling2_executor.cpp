@@ -46,6 +46,10 @@ public:
         // One sequence slot per concurrent request the server allows. A single
         // slot keeps the one-sequence path every earlier build ran.
         options.sequences = std::max(1U, cfg.batch_slots);
+        options.speculation = cfg.speculative;
+        if (options.speculation && options.sequences > 1) {
+            return {{"Inkling 2: speculative decoding needs --batch-slots 1"}};
+        }
         auto tokenizer = load_tokenizer(path);
         if (!tokenizer.ok()) return {std::move(tokenizer.errors)};
         if (cfg.verbose || cfg.load_progress) {
@@ -164,6 +168,21 @@ public:
             // pieces of its own request, and a false return from on_token cancels
             // just this one.
             return scheduler_->pump(ticket, on_token);
+        }
+        // Speculative decoding when the runtime loaded the DSpark drafter and the
+        // request is greedy: it emits exactly the greedy tokens, faster when the
+        // drafter's blocks land.
+        // Greedy means the sampler draws the argmax: temperature 0 and no stage
+        // that rewrites the scores (penalties, DRY, n-gram bans, XTC, entropy).
+        const auto& sampling = options.sampling;
+        const bool greedy = sampling.temperature <= 0.0 && sampling.top_k <= 1 &&
+                            sampling.presence_penalty == 0.0 && sampling.frequency_penalty == 0.0 &&
+                            sampling.repetition_penalty == 1.0 && sampling.dry_multiplier == 0.0 &&
+                            sampling.no_repeat_ngram == 0 && sampling.xtc_probability == 0.0 &&
+                            sampling.future_entropy_candidates == 0;
+        if (runtime_.drafter() != nullptr && greedy && runtime_.slots() == 1) {
+            return inkling2::generate_sequence_speculative(runtime_, ledger_, snapshot_, encoded.value, options,
+                                                          presentation, continuation_, on_token);
         }
         return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
                                            presentation, continuation_, on_token);

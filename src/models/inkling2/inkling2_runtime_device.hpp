@@ -184,6 +184,20 @@ public:
                                      std::string& error);    [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
     [[nodiscard]] std::span<const std::int32_t> last_routes(int& tokens) const noexcept;
+    // The stream every forward uses. A speculative drafter shares it so its
+    // kernels are ordered with the target's without extra synchronisation.
+    [[nodiscard]] void* stream() const noexcept;
+    // Speculation taps (RuntimeOptions::speculation): device BF16
+    // [5][rows][hidden], slot 0..2 the stream entering visits 5, 23 and 41, slot
+    // 3 the final normalized hidden, slot 4 the embedding stage. Every forward
+    // writes the rows it consumed, so the DSpark drafter can project them into
+    // its context K/V and its Markov context. Null when speculation is off.
+    [[nodiscard]] const std::uint16_t* taps() const noexcept;
+    // The target's embedding stage for one token (BF16 [hidden]), which is the
+    // anchor row a draft block starts from: the token has not been consumed yet,
+    // so no forward has produced it.
+    [[nodiscard]] bool embed_token(const RuntimeWeights& w, std::uint32_t token, std::uint16_t* out,
+                                   std::string& error);
 
 private:
     // The one forward implementation. Batch = false is the contiguous

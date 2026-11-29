@@ -313,6 +313,9 @@ struct Inkling2Runtime::State {
         return s.device.promote(s.weights, s.promotions, error);
     }
 
+    // The DSpark drafter (speculation only): owns its weights, its context K/V
+    // and the verify step's scratch.
+    std::unique_ptr<MtpDevice> drafter;
     // Per slot (RuntimeOptions::sequences): [slots][vocab] logits, the position
     // each slot has consumed, and whether a slot's logits row belongs to it. A
     // reset or a restore makes that slot's logits stale and logits(slot) hides
@@ -322,6 +325,9 @@ struct Inkling2Runtime::State {
     std::vector<float> batch_logits;
     std::vector<std::uint32_t> slot_position;
     std::vector<char> slot_logits_valid;
+    std::size_t tap_rows{};
+    // Rows the last forward wrote to the tap buffer (a page, a verify's width).
+    std::size_t last_tap_rows{};
     bool failed{};
 };
 
@@ -404,6 +410,22 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         }
         state->cache.clear_stats();
     }
+    if (state->options.speculation) {
+        const char* env = std::getenv("STRATA_INKLING2_MTP");
+        if (state->options.mtp_path.empty() && env != nullptr && *env != '\0') state->options.mtp_path = env;
+        if (state->options.mtp_path.empty()) {
+            return failure("Inkling 2: speculation needs the drafter file (STRATA_INKLING2_MTP)");
+        }
+        auto drafter_file = load_mtp_checkpoint(state->options.mtp_path);
+        if (!drafter_file.ok()) return {drafter_file.errors};
+        state->drafter = std::make_unique<MtpDevice>();
+        std::string drafter_error;
+        if (!state->drafter->initialize(drafter_file.value, state->weights.output, state->weights.vocab,
+                                        static_cast<int>(state->options.context), state->device.stream(),
+                                        drafter_error)) {
+            return failure("Inkling 2 drafter: " + drafter_error);
+        }
+    }
     if (state->options.cpu_threads > 0) {
         std::vector<MoeExpertFormat> formats;
         for (const auto& l : state->weights.layer) formats.push_back(l.experts.format);
@@ -418,6 +440,9 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     state->batch_logits.assign(static_cast<std::size_t>(kAttentionDecodeRows) * c.vocab_size_unpadded, 0.0F);
     state->slot_position.assign(slots_count, 0U);
     state->slot_logits_valid.assign(slots_count, 0);
+    // The tap buffer of a speculation runtime holds one row per position of the
+    // page (or chunk) the device admitted.
+    state->tap_rows = state->options.speculation ? static_cast<std::size_t>(state->plan.page()) : 0U;
     state_ = std::move(state);
     return {};
 }
@@ -522,6 +547,7 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
         }
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         position += static_cast<std::uint32_t>(n);
+        s.last_tap_rows = n;
         s.slot_logits_valid[static_cast<std::size_t>(slot)] = !logits.empty();
         tokens = tokens.subspan(n);
     }
@@ -634,6 +660,7 @@ ValidationResult Inkling2Runtime::verify(int slot, std::span<const std::uint32_t
     if (!s.update_residency(s.options.decode_promotions, error)) return failure(std::move(error));
     s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
     position += static_cast<std::uint32_t>(tokens.size());
+    s.last_tap_rows = tokens.size();
     std::copy_n(logits.data() + (tokens.size() - 1) * vocab, vocab,
                 s.logits.data() + static_cast<std::size_t>(slot) * vocab);
     s.slot_logits_valid[static_cast<std::size_t>(slot)] = 1;
@@ -710,6 +737,30 @@ ValidationResult Inkling2Runtime::restore_sequence(int slot, std::span<const std
     // this state.
     s.slot_logits_valid[static_cast<std::size_t>(slot)] = 0;
     s.failed = false;
+    return {};
+}
+
+MtpDevice* Inkling2Runtime::drafter() noexcept { return state_ ? state_->drafter.get() : nullptr; }
+
+const std::uint16_t* Inkling2Runtime::taps() const noexcept {
+    return state_ ? state_->device.taps() : nullptr;
+}
+
+std::size_t Inkling2Runtime::tap_rows() const noexcept {
+    // The tap buffer's row count is the device's page row count, which is what
+    // TapRows reports: one row per position of the last forward's chunk.
+    return state_ ? state_->tap_rows : 0U;
+}
+
+std::size_t Inkling2Runtime::tap_stride() const noexcept {
+    return state_ ? state_->last_tap_rows * static_cast<std::size_t>(kMtpHidden) : 0U;
+}
+
+ValidationResult Inkling2Runtime::embed_anchor(std::uint32_t token, std::uint16_t* out) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    std::string error;
+    if (!state_->device.embed_token(state_->weights, token, out, error)) return failure(std::move(error));
     return {};
 }
 
