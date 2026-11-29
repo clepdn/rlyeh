@@ -337,6 +337,7 @@ add_library(strata_inkling2_device STATIC
     # those bytes live here, so the format header is owned here too. Plain
     # host C++, built in CUDA and CPU-only configurations alike.
     src/models/inkling2/inkling2_kv4.cpp
+    src/models/inkling2/inkling2_sparse.cpp
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)
@@ -627,6 +628,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_kv4.cpp
+        tests/test_inkling2_sparse.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp
