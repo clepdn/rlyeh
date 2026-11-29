@@ -61,6 +61,11 @@ struct RuntimeOptions {
     // budget as the expert cache (meaured cost: staging_bytes). The arithmetic
     // is untouched -- the record's bytes are the same bytes.
     double staging_gib{0.0};
+    // Bit i enables lending the i-th page-sized sweep buffer's tail to the arena
+    // between pages (see docs/models/inkling2-moe-tensor-core.md). All bits is
+    // the intent; it is a mask so the one buffer that is read past `chunk` rows
+    // can be found, and 0 keeps the ring's loan only.
+    std::uint32_t lend_page_tails{0xFFFFFFFFU};
     bool preload_experts{true};
     // Host budget for one prompt-boundary snapshot of the sequence state, which
     // costs the consumed rows of the eight full-attention visits (32 KiB per

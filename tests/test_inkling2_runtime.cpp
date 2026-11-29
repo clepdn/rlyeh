@@ -325,6 +325,46 @@ TEST_CASE("Inkling 2 CUDA runtime: tensor-core experts stay inside the prefill e
     REQUIRE(top1(got) == top1(reference));
 }
 
+TEST_CASE("Inkling 2 CUDA runtime: a staged page past 2,048 tokens keeps every bit") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    // A prompt long enough for a real visit-major page, so the staging ring runs
+    // over four tiles per visit and the page-sized sweep buffers (residual
+    // streams, FFN input, situ/down workspace) are live: their tails are lent to
+    // the arena between prompts, and a kernel that touches one of them past its
+    // first `chunk` rows outside the loan changes the logits. It did -- rel-L2
+    // 1.27 against this chunked run -- and no gate under 2,048 tokens could see
+    // it, because there the page is the chunk.
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358,
+                                             149876, 13, 70646, 198};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 2112; ++i) prompt.push_back(pattern[(i * 11) % pattern.size()]);
+    auto run = [&](RuntimeOptions options) {
+        options.context = 2144;
+        options.chunk = 512;  // four tiles per 2,048-token page
+        options.staging_gib = 1.5;
+        options.cpu_threads = 0;  // the GPU alone has to reproduce this
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        check(runtime.append(prompt));
+        const auto profile = runtime.profile();
+        return std::pair{std::vector<float>(runtime.logits().begin(), runtime.logits().end()), profile};
+    };
+    RuntimeOptions chunked_options{};
+    chunked_options.prefill_span = 512;  // the chunk: no page, no lent buffers
+    const auto [chunked, chunked_profile] = run(chunked_options);
+    RuntimeOptions page_options{};
+    page_options.prefill_span = 2048;
+    const auto [page, page_profile] = run(page_options);
+    // Not vacuous: both ran the ring, and the second one took a page.
+    REQUIRE(chunked_profile.prefill_page_tokens == 512);
+    REQUIRE(page_profile.prefill_page_tokens == 2048);
+    REQUIRE(chunked_profile.staged_experts > 0);
+    REQUIRE(page_profile.staged_experts > 0);
+    REQUIRE(chunked.size() == page.size());
+    REQUIRE(std::memcmp(chunked.data(), page.data(), chunked.size() * sizeof(float)) == 0);
+}
+
 TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {
     if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");

@@ -30,12 +30,6 @@ constexpr int kTableEntries = kLayers * kMoeExperts;
 // Below this many tokens a visit has too few routes per expert for a ring
 // copy to pay: a decode step reads its eight routes where they are.
 constexpr int kStageMinTokens = 32;
-// Lend the page-sized sweep buffers' tails to the arena as well. Off while the
-// bit-level check is red: with the tails lent, a 10,273-token prompt's logits
-// differ from the chunked path's by rel-L2 1.27 and a different argmax, so
-// something reads one of those buffers past `chunk` rows without the page's
-// borrow. The ring's loan is independent of this and is what decode parity needs.
-constexpr bool kLendPageTails = false;
 
 // selected[i] = table[layer][ids[i]]: the VRAM slot or mapped pinned record
 // of every route of one visit.
@@ -869,12 +863,16 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
     }
     // The page-sized sweep buffers' tails: idle outside a page, arena slots
     // inside its loan.
-    if (kLendPageTails && s.staged && staging_bytes > 0.0 && !s.page_tails.empty() &&
+    if (s.staged && staging_bytes > 0.0 && !s.page_tails.empty() && options.lend_page_tails != 0U &&
         s.record_bytes[0] != 0 && s.record_bytes[1] != 0) {
         std::array<std::size_t, 2> pitch{(s.record_bytes[0] + 255) & ~std::size_t{255},
                                          (s.record_bytes[1] + 255) & ~std::size_t{255}};
         std::array<double, 2> assigned{};
+        std::uint32_t index = 0;
         for (const auto& tail : s.page_tails) {
+            const bool lent = ((options.lend_page_tails >> index) & 1U) != 0U;
+            ++index;
+            if (!lent) continue;
             const auto bytes = tail.floats * sizeof(float);
             const int cls = assigned[0] * share1 <= assigned[1] * (1.0 - share1) ? 0 : 1;
             if (bytes < pitch[cls]) continue;
