@@ -852,6 +852,37 @@ TEST_CASE("the cartridge directory evicts the least recently used file") {
     std::filesystem::remove_all(directory);
 }
 
+TEST_CASE("a long harvested span is cut short by the seam and its tail prefilled live") {
+    const std::string directory = temporary_directory("seam");
+    CartridgeLibrary library;
+    std::string error;
+    std::vector<std::string> warnings;
+    REQUIRE(CartridgeLibrary::open(directory, false, kContext, 512ULL * 1024U * 1024U, false, library, error,
+                                   &warnings, 256U, 1000U));
+    REQUIRE(library.seam() == 256U);
+    REQUIRE(library.stored_span({0U, 500U}) == (CartridgeSpan{0U, 500U}));      // below the threshold
+    REQUIRE(library.stored_span({0U, 2000U}) == (CartridgeSpan{0U, 1744U}));    // 2000 - 256
+    CartridgePrefiller prefiller(library, 512U);
+    const auto body = sequence(6000U, 2000U);
+    std::vector<std::uint32_t> prompt = sequence(1U, 100U);
+    prompt.insert(prompt.end(), body.begin(), body.end());
+    prompt.insert(prompt.end(), {2U, 3U});
+    const CartridgeSpan span{100U, 100U + body.size()};
+    HarvestRuntime runtime;
+    REQUIRE(prefiller.prefill(runtime, prompt, 0U, nullptr, nullptr, std::span(&span, 1)).ok());
+    REQUIRE(runtime.saved_spans.size() == 1U);
+    REQUIRE(runtime.saved_spans[0].first == 100U);
+    REQUIRE(runtime.saved_spans[0].second == body.size() - 256U);
+    REQUIRE(prefiller.index().size() == 1U);
+    REQUIRE(prefiller.index().record(0).tokens.size() == body.size() - 256U);
+    // prefix, the stored head, then the seam tail and the closing tokens (one
+    // plain run, because only harvest boundaries split it).
+    REQUIRE(runtime.chunks.size() == 3U);
+    REQUIRE(runtime.chunks[1] == body.size() - 256U);
+    REQUIRE(runtime.chunks[2] == 256U + 2U);
+    std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("a read-only library never harvests") {
     const std::string directory = temporary_directory("readonly");
     CartridgeLibrary library;

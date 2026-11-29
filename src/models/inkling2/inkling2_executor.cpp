@@ -135,6 +135,7 @@ public:
                 return end != text && *end == '\0' ? value : fallback;
             };
             minimum = number("STRATA_INKLING2_CARTRIDGE_MIN_TOKENS", 512UL);
+            const auto seam = static_cast<std::uint32_t>(number("STRATA_INKLING2_CARTRIDGE_SEAM", 1024UL));
             harvest_minimum = number("STRATA_INKLING2_CARTRIDGE_HARVEST_MIN_TOKENS", 1024UL);
             // 4 GiB by default: a directory named on the command line is meant
             // to grow from the requests it serves. 0 keeps it read-only.
@@ -149,7 +150,7 @@ public:
             std::vector<std::string> warnings;
             const bool kv4 = runtime_.options().kv4;
             if (!inkling2::CartridgeLibrary::open(directory, kv4, context_, budget_bytes, harvest_rings, library,
-                                                  error, &warnings)) {
+                                                  error, &warnings, seam, 8192U)) {
                 std::cerr << "[inkling2] cartridges: " << error << '\n';
             } else {
                 for (const auto& warning : warnings) std::cerr << "[inkling2] cartridges: " << warning << '\n';

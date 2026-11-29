@@ -495,11 +495,14 @@ CartridgeLibrary CartridgeLibrary::read_only(CartridgeIndex index) noexcept {
 
 bool CartridgeLibrary::open(std::string directory, bool kv4, std::uint32_t context,
                             std::uint64_t budget_bytes, bool rings, CartridgeLibrary& library,
-                            std::string& error, std::vector<std::string>* warnings) {
+                            std::string& error, std::vector<std::string>* warnings,
+                            std::uint32_t seam, std::uint32_t seam_threshold) {
     library = CartridgeLibrary{};
     library.directory_ = std::move(directory);
     library.budget_bytes_ = budget_bytes;
     library.rings_ = rings;
+    library.seam_ = seam;
+    library.seam_threshold_ = seam_threshold;
     if (library.directory_.empty()) {
         error.clear();
         return true;

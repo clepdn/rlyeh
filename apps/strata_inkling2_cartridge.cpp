@@ -128,6 +128,7 @@ struct Arguments {
             "  plan     --dir D --prompt-file F [--min-tokens N] [--context C] [--kv4]\n"
             "  pack     --model M --file F --out D [--max-tokens N] [--context C]\n"
             "           [--kv4] [--rings] [--chunk N] [--seam S] [--sink-prefix none]\n"
+            "           (--seam defaults to 1024 above 8192 tokens; 0 disables)\n"
             "  pack-repo --model M --repo P --out D [--reads N] [--context C] [--rings]\n"
             "  selfcheck --model M [--prompt-file F] [--dir D] [--repo P] [--expect W]\n"
             "            [--pack-file F --pack-out D --seam S --rings] [--condition]\n"
@@ -437,8 +438,12 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
     const auto maximum = static_cast<std::size_t>(args.number("max-tokens", 0));
     if (maximum != 0U && body.size() > maximum) body.resize(maximum);
     // --seam S builds the cartridge S tokens short: the server prefills the
-    // last S tokens live, which is the only way those rows can be exact.
-    const auto seam = static_cast<std::size_t>(args.number("seam", 0));
+    // last S tokens live, which is the only way those rows can be exact. Above
+    // 8192 tokens the default is 1024, because that measured strictly better
+    // at 3% more prefill time (docs/models/inkling2-cartridges.md); --seam 0
+    // turns it off.
+    const auto seam = args.has("seam") ? static_cast<std::size_t>(args.number("seam", 0))
+                                       : (body.size() > 8192U ? 1024U : 0U);
     if (seam != 0U) {
         if (seam + 1U >= body.size()) fail("--seam must leave at least one token in the cartridge");
         body.resize(body.size() - seam);

@@ -312,6 +312,7 @@ the rest are 16 teacher-forced decode steps on the same inputs.
 | `qa` on that prompt: "72 bytes, one scale per 4 groups" | 2433 tok | - | - | - | - | both answer `72 bytes, 4 groups` |
 | agent re-read over `src/` (8948-token prompt, 5 cartridges, rows only) | 5033 tok at 2565 | 52.5 s -> 24.1 s (2.2x) | 6.19 | 0.14 | 0.021 (prefill row 0.017) | 17/17 |
 | 32k re-read, 31229-token prompt, 17866-token span, question after | 17866 tok at 13342 | 188.5 s -> 81.9 s (2.3x) | 11.9 | 0.26 | 0.723 (prefill row 0.129) | 15/17 |
+| the same, packed with `--seam 1024` (16842-token cartridge) | 16842 tok at 13342 | 189.5 s -> 87.7 s (2.2x) | 10.3 | 0.24 | 0.622 (prefill row 0.0519) | 15/17 |
 | the same prompt, cartridge cut from the prompt's own prefix | 17866 tok at 13342 | 188.5 s -> 81.9 s | 0.713 | 0.0118 | 0.000162 (prefill row 5.2e-8) | 17/17 |
 
 `verify` is the machinery gate: a cartridge mounted at the position it was cut
@@ -343,11 +344,16 @@ where it was on the small spans (KL 5e-8 at the prompt position when the same
 rows are cut from the prompt's own prefix, 17/17). Time to first token scales
 with the prompt instead, which is why this run is 2.3x.
 
-That is the one measurement here that argues for a knob rather than a smaller
-expectation: a very large span is exactly the case where `--seam 1024` should
-pay, because the 1024 rows the question reads would then be computed live
-(measured next; the option exists and is not yet measured on the real
-checkpoint).
+The seam row is that experiment: `--seam 1024` stores 16,842 rows instead of
+17,866 and prefills the last 1024 live, which costs 6 s of the 82 and cuts the
+prompt-position KL by 60% (0.129 -> 0.052) and the worst decode step by 14%
+(0.723 -> 0.622). It does **not** make a 17.8k-token span trustworthy: the two
+argmax flips stay, because the rows behind the seam — the state the answer is
+built on — are still the ones packed against a 21-token prefix. So `pack`
+defaults the seam to 1024 for spans above 8192 tokens (`--seam 0` disables it,
+and the harvest path applies the same rule), the gain is free enough to take,
+and the real advice for very large spans is to cut them into file- or
+function-sized cartridges instead.
 
 `qa` is the check that is not a logit metric: both paths answer the question —
 `72 bytes, 4 groups` — while their greedy continuations agree for only 6 of 48
@@ -393,7 +399,13 @@ only the noise of recomputing the tokens after the mount in different pages.
   directory (`STRATA_INKLING2_CARTRIDGES=""`), and the planner refuses to mount
   spans under `--cartridge-min-tokens`.
 - Cartridges are disk-hungry (196 MiB for a 1k-token span in FP16 state mode);
-  a repo-sized set belongs in `no_rings` mode or with `kv4`.
+  a repo-sized set belongs in `no_rings` mode or with `kv4`. The server's own
+  directory defaults to a 4 GiB budget and evicts by mtime, so this bounds
+  itself; `STRATA_INKLING2_CARTRIDGE_CACHE_GIB=0` makes it read-only.
+- A harvested span is exact for the request that built it and drifts like any
+  other cartridge when a *different* prompt repeats it; `STRATA_INKLING2_CARTRIDGE_SEAM`
+  (1024) cuts the last tokens off long harvested spans for the same reason the
+  packer does.
 - No partial spans yet: a `sed` range, a truncated file, or a file whose
   rendering differs from the cartridge is a miss, not a splice. The format
   reserves a per-1024-row anchor table for it (each row's token offset is
