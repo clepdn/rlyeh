@@ -241,9 +241,16 @@ public:
                 i = end;
             }
         }
+        const auto harvested_before = cartridges_ ? cartridges_->library().harvested() : 0U;
         result = inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
                                              presentation, continuation_, on_token, cartridges_.get(),
                                              harvest_);
+        if (cartridges_ && cartridges_->library().harvested() != harvested_before) {
+            std::cerr << "[inkling2] cartridges: harvested " << harvest_.size() << " spans, "
+                      << cartridges_->library().index().size() << " in the directory ("
+                      << format_bytes(cartridges_->library().bytes()) << " of "
+                      << format_bytes(cartridges_->library().budget_bytes()) << ")\n";
+        }
         if (cartridges_ && result.metrics.cartridge_tokens != 0U) {
             std::cerr << "[inkling2] cartridges: " << result.metrics.cartridge_tokens
                       << " prompt tokens mounted, " << result.metrics.prefill_tokens << " prefilled\n";
