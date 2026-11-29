@@ -66,7 +66,10 @@ The fixed part (window plus the two conv histories) is 163.8 MiB, and a span of
 
 `no_rings` drops the sliding window and the two conv histories: the mount is then
 only valid when at least 1024 tokens are prefilled after it (the planner enforces
-this), because the sliding rings are rebuilt by that text. It is the same
+this), because the sliding rings are rebuilt by that text. Until then those
+visits see the prefix's rows, and the width-4 convs keep the prefix's three taps
+for the first three appended tokens — a much shorter error than the window's and
+one that disappears after three tokens. It is the same
 trade as erisinky's "multi-file SWA collapse", except that they can skip the
 window for free when another file follows while we must also accept that the
 first tokens after the mount see a short/half-built window.

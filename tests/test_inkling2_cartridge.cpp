@@ -645,3 +645,58 @@ TEST_CASE("the sequence loop mounts cartridges, reports them and still decodes")
     REQUIRE(result.metrics.prefill_tokens == prompt.size() - span.size());
     std::filesystem::remove_all(directory);
 }
+
+TEST_CASE("a reused prefix still lets a cartridge cover the new suffix") {
+    const std::string directory = temporary_directory("reuse");
+    const auto span = sequence(1300U, 700U);
+    write_test_cartridge(directory + "/span.cart", span, CartridgeGeometry{false, true});
+    CartridgeIndex index;
+    std::string error;
+    std::vector<std::string> warnings;
+    REQUIRE(CartridgeIndex::load(directory, false, kContext, index, error, &warnings));
+    CartridgePrefiller prefiller(index, 512U);
+
+    LoopRuntime runtime;
+    SequenceLedger ledger;
+    PromptSnapshot no_snapshot(0U);
+    GenerationOptions generation;
+    generation.maximum_new_tokens = 2U;
+    generation.sampling = strata::greedy_sampling();
+    SequencePresentation presentation;
+    presentation.vocabulary = 64U;
+    presentation.keep_frames = true;
+    presentation.decode = [](std::uint32_t) { return strata::ParseResult<std::string>{"x", {}}; };
+
+    std::vector<std::uint32_t> first = sequence(1U, 100U);
+    auto result = generate_sequence(runtime, ledger, no_snapshot, first, generation, presentation, true,
+                                    strata::TokenStreamCallback{}, &prefiller);
+    REQUIRE(result.ok());
+    REQUIRE(runtime.mounts.empty());
+    // The fake prefers token 3; the loop appends every generated token except
+    // the last one it samples, so the live sequence is the prompt plus one 3.
+    REQUIRE(ledger.consumed().size() == first.size() + 1U);
+    REQUIRE(ledger.consumed().back() == 3U);
+
+    std::vector<std::uint32_t> second = first;
+    second.insert(second.end(), {3U});
+    second.insert(second.end(), span.begin(), span.end());
+    second.insert(second.end(), {7U, 8U, 9U});
+    runtime.mounts.clear();
+    runtime.counts.clear();
+    result = generate_sequence(runtime, ledger, no_snapshot, second, generation, presentation, true,
+                               strata::TokenStreamCallback{}, &prefiller);
+    REQUIRE(result.ok());
+    REQUIRE(runtime.mounts.size() == 1U);
+    REQUIRE(runtime.mounts[0].at == first.size() + 1U);
+    REQUIRE(runtime.mounts[0].tokens == span.size());
+    // Only the new suffix is consumed, and only its tail is prefilled: the
+    // mount, then the three tail tokens, then the generated token.
+    REQUIRE(runtime.counts.size() == 3U);
+    REQUIRE(runtime.counts[0] == 0U);
+    REQUIRE(runtime.counts[1] == 3U);
+    REQUIRE(runtime.counts[2] == 1U);
+    REQUIRE(result.metrics.cartridge_tokens == span.size());
+    REQUIRE(result.metrics.reused_prompt_tokens.has_value());
+    REQUIRE(*result.metrics.reused_prompt_tokens == first.size() + 1U);
+    std::filesystem::remove_all(directory);
+}
