@@ -793,6 +793,15 @@ TEST_CASE("a prefilled span is harvested into the live directory and mounts next
     REQUIRE(prefiller.index().record(0).tokens == body);
     REQUIRE(std::filesystem::exists(prefiller.index().record(0).path));
 
+    // The file parses back on a fresh open, so the harvest survives a restart.
+    CartridgeLibrary reloaded;
+    std::vector<std::string> reload_warnings;
+    REQUIRE(CartridgeLibrary::open(directory, false, kContext, 0U, false, reloaded, error, &reload_warnings));
+    REQUIRE(reloaded.index().size() == 1U);
+    REQUIRE(reloaded.index().record(0).tokens == body);
+    REQUIRE(reloaded.index().record(0).header.state_bytes ==
+            cartridge_state_bytes(static_cast<std::uint32_t>(body.size()), CartridgeGeometry{false, false}));
+
     // A later request that repeats the body, with a window of text after it,
     // mounts it instead of prefilling it.
     std::vector<std::uint32_t> later = sequence(9U, 200U);
