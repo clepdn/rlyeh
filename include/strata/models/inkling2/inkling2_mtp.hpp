@@ -150,6 +150,10 @@ public:
 
     // Drops every context row and the f_rnn.
     void reset();
+    // Stores the context K/V rounded to BF16, which is what the device path
+    // keeps (its context ring is BF16); off by default, so the reference stays
+    // the FP32 oracle of a block whose context is exactly the taps' projection.
+    void set_context_bf16(bool enabled) noexcept { context_bf16_ = enabled; }
     // Appends `rows` context rows at consecutive positions from `position`:
     // `taps` is [rows][taps][hidden], the four tapped target nodes per position.
     void write_context(std::span<const float> taps, int rows, int position);
@@ -190,6 +194,7 @@ private:
     std::vector<Context> context_;
     std::vector<float> hidden_;   // [block][hidden]
     std::uint32_t position_{};    // the last cached context length
+    bool context_bf16_{};         // round the context K/V like the device's ring
 };
 
 

@@ -92,8 +92,15 @@ position; the block's own K/V rows are written to a transient 8-row window. The
 key set every row sees is **the same for all 8 rows** (no causal mask inside the
 block):
 
-- full layer: all context positions `0..p-1` and the block's 8 rows;
+- full layer: the last `min(p, 4096)` context positions and the block's 8 rows;
 - local layer: context positions `max(0, p-1024)..p-1` and the block's 8 rows.
+
+The 4096 on the full layer is a *draft window*, not a modelling choice: the
+block's scores live in shared memory (16 KiB) and the score pass runs once per
+key, so a longer window would need the flash/chunked form. A shorter window can
+only cost acceptance -- the target verifies every draft -- and at 10k/32k context
+the recent window is where the signal is. The FP32 reference uses the whole
+context, so a device comparison has to stay below it (both device tests do).
 
 Score scale is `1/sqrt(128)`; there is no gate, sink or relative bias in the
 draft. Block rows and context rows use different projections (`qkv_proj` vs

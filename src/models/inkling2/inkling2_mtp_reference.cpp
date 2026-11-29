@@ -267,6 +267,15 @@ void MtpReference::write_context(std::span<const float> taps, int rows, int posi
             // v has no norm.
             norm_and_rope(key, kv_heads, head_dim, layer.k_norm_ctx.data(), g.epsilon, g.rope_theta,
                           static_cast<std::int64_t>(start + row));
+            // The device keeps these rows in BF16 (MtpDevice's context ring); a
+            // comparison that asks where a device's error came from rounds them
+            // here too, so the weights and the context can be told apart.
+            if (context_bf16_) {
+                for (std::size_t i = 0; i < kv_width; ++i) {
+                    key[i] = bf16_round_f32(key[i]);
+                    value[i] = bf16_round_f32(value[i]);
+                }
+            }
         }
         context.rows = std::max(context.rows, position + rows);
     }

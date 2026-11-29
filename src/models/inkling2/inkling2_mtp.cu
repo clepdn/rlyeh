@@ -226,7 +226,8 @@ __global__ void block_attention(const float* q, const std::uint16_t* ctx_k, cons
     const int head = blockIdx.y;
     const int kv_head = head / (kHeads / kKvHeads);
     const float* query = q + (static_cast<std::size_t>(row) * kHeads + head) * kHeadDim;
-    const int reach = window > 0 ? std::min(window, kBlockContextKeys) : kBlockContextKeys;
+    const int reach = window <= 0 ? kBlockContextKeys
+                                      : (window < kBlockContextKeys ? window : kBlockContextKeys);
     const int first = position > reach ? position - reach : 0;
     const int context_keys = position - first;
     __shared__ float scores[kBlockContextKeys + kBlock];

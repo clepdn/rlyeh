@@ -640,7 +640,11 @@ TEST_CASE("Inkling 2 DSpark drafter: Q8_0 projections explain the device's hidde
 
     MtpReference exact(plain);
     MtpReference approx(quantized);
-    // The two widened copies are 1.2 GB each; the references hold their own.
+    // The device's whole precision budget: Q8_0 projections *and* the BF16
+    // context ring it keeps.
+    MtpReference budget(quantized);
+    budget.set_context_bf16(true);
+    // The widened copies are 1.2 GB each; the references hold their own.
     plain = MtpFloatWeights{};
     quantized = MtpFloatWeights{};
 
@@ -650,6 +654,7 @@ TEST_CASE("Inkling 2 DSpark drafter: Q8_0 projections explain the device's hidde
     bf16_round_all(taps);
     exact.write_context(taps, kRows, 0);
     approx.write_context(taps, kRows, 0);
+    budget.write_context(taps, kRows, 0);
     std::vector<float> anchor_embedding = random_vector(rng, static_cast<std::size_t>(g.hidden));
     bf16_round_all(anchor_embedding);
     const std::vector<float> f_rnn = exact.compute_f_rnn(tap_row(taps, g, kRows - 1));
@@ -657,6 +662,7 @@ TEST_CASE("Inkling 2 DSpark drafter: Q8_0 projections explain the device's hidde
     const auto anchor = static_cast<std::uint32_t>(g.vocab / 2);
     const BlockResult reference = run_block(exact, anchor, position, anchor_embedding, f_rnn);
     const BlockResult quantized_block = run_block(approx, anchor, position, anchor_embedding, f_rnn);
+    const BlockResult budget_block = run_block(budget, anchor, position, anchor_embedding, f_rnn);
 
     std::size_t matching = 0;
     for (std::size_t i = 0; i < reference.drafts.size(); ++i) {
@@ -667,6 +673,17 @@ TEST_CASE("Inkling 2 DSpark drafter: Q8_0 projections explain the device's hidde
     std::cout << "  q8_0-only block: hidden " << hidden_error << " (worst " << difference << " of "
               << peak(reference.hidden) << "), drafts " << matching << "/" << reference.drafts.size()
               << '\n';
+    {
+        std::size_t budget_matching = 0;
+        for (std::size_t i = 0; i < reference.drafts.size(); ++i) {
+            budget_matching += reference.drafts[i] == budget_block.drafts[i] ? 1U : 0U;
+        }
+        const double budget_difference = worst_difference(budget_block.hidden, reference.hidden);
+        std::cout << "  budget block (q8_0 + bf16 context): hidden "
+                  << budget_difference / peak(reference.hidden) << " (worst " << budget_difference
+                  << "), drafts " << budget_matching << "/" << reference.drafts.size() << '\n';
+        REQUIRE(budget_difference / peak(reference.hidden) < 1.0e-1);
+    }
     // Per row, so a single bad row (the anchor) cannot hide inside the mask rows.
     const auto row_span = [&](const std::vector<float>& values, std::size_t row) {
         return std::span<const float>(values).subspan(row * static_cast<std::size_t>(g.hidden),

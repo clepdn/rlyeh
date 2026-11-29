@@ -235,6 +235,14 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
         return value;
     });
     const double hidden_error = worst_relative(hidden_f32.data(), hidden_reference.data(), hidden.size());
+    // Per row: the anchor row and the seven mask rows are different inputs, and
+    // a single bad row must not hide inside the whole-block maximum.
+    for (int row = 0; row < weights.geometry.block; ++row) {
+        const auto first = static_cast<std::size_t>(row) * kHidden;
+        std::cout << "    hidden row " << row << ": worst "
+                  << worst_relative(hidden_f32.data() + first, hidden_reference.data() + first, kHidden)
+                  << '\n';
+    }
     const double logits_error = worst_relative(logits.data(), logits_reference.data(), logits.size());
     std::size_t matching = 0;
     for (std::size_t i = 0; i < drafts.size(); ++i) matching += drafts[i] == drafts_reference[i] ? 1U : 0U;
@@ -247,6 +255,51 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     // A layout, mask or RoPE error is O(1) here. What the tolerance has to cover
     // is the device's Q8_0 projections (about 0.6% per row), its BF16 fold and
     // its BF16 context K/V.
+    // The same block at position 0 sees no context rows at all, so its difference
+    // can only come from the block's own q/k/v/o and MLP path. A reader of the
+    // two numbers can tell a context-K/V bug from a block bug.
+    {
+        MtpReference bare(weights);
+        MtpDevice fresh;
+        if (!fresh.initialize(checkpoint, head.data(), kVocabulary, 64, nullptr, error)) {
+            throw std::runtime_error(error);
+        }
+        REQUIRE(fresh.reset(error));
+        std::vector<std::uint32_t> bare_drafts(weights.geometry.drafts(), 0U);
+        REQUIRE(bare.draft_block(anchor_token, 0U, anchor_f32, f_rnn_reference, bare_drafts, nullptr));
+        std::vector<std::uint32_t> device_drafts(weights.geometry.drafts(), 0U);
+        std::uint16_t* bare_anchor = nullptr;
+        float* bare_f_rnn = nullptr;
+        REQUIRE(cudaMalloc(reinterpret_cast<void**>(&bare_anchor), kHidden * sizeof(std::uint16_t)) == cudaSuccess);
+        REQUIRE(cudaMalloc(reinterpret_cast<void**>(&bare_f_rnn), kHidden * sizeof(float)) == cudaSuccess);
+        REQUIRE(cudaMemcpy(bare_anchor, anchor.data(), kHidden * sizeof(std::uint16_t), cudaMemcpyHostToDevice) ==
+                cudaSuccess);
+        REQUIRE(cudaMemcpy(bare_f_rnn, f_rnn_reference.data(), kHidden * sizeof(float), cudaMemcpyHostToDevice) ==
+                cudaSuccess);
+        const bool bare_ok = fresh.draft_block(0, anchor_token, bare_anchor, bare_f_rnn, device_drafts.data(),
+                                               nullptr, error);
+        REQUIRE(cudaFree(bare_anchor) == cudaSuccess);
+        REQUIRE(cudaFree(bare_f_rnn) == cudaSuccess);
+        if (!bare_ok) throw std::runtime_error(error);
+        std::vector<std::uint16_t> bare_hidden(static_cast<std::size_t>(weights.geometry.block) * kHidden);
+        REQUIRE(fresh.read_hidden(bare_hidden.data(), bare_hidden.size(), error));
+        std::vector<float> bare_f32(bare_hidden.size());
+        std::transform(bare_hidden.begin(), bare_hidden.end(), bare_f32.begin(), [](std::uint16_t word) {
+            const std::uint32_t bits = static_cast<std::uint32_t>(word) << 16;
+            float value{};
+            std::memcpy(&value, &bits, sizeof(value));
+            return value;
+        });
+        const auto bare_reference = bare.hidden();
+        std::cout << "  block at position 0 (no context): hidden "
+                  << worst_relative(bare_f32.data(), bare_reference.data(), bare_f32.size()) << '\n';
+        std::size_t bare_matching = 0;
+        for (std::size_t i = 0; i < bare_drafts.size(); ++i) {
+            bare_matching += bare_drafts[i] == device_drafts[i] ? 1U : 0U;
+        }
+        std::cout << "    drafts " << bare_matching << "/" << bare_drafts.size() << '\n';
+        REQUIRE(worst_relative(bare_f32.data(), bare_reference.data(), bare_f32.size()) < 6e-2);
+    }
     REQUIRE(hidden_error < 3e-2);
     REQUIRE(logits_error < 1.5e-1);
     REQUIRE(matching >= drafts.size() - 1U);
