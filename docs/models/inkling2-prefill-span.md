@@ -49,7 +49,9 @@ controllers, the controller ranks, the attention output and the attention
 object's own scratch. The router, the expert projection, the combine and the
 final logits work on the page.
 
-Buffer footprint (context 32,768, chunk 1024, MiB; `prefill_span_footprint`):
+Buffer footprint (context 32,768, chunk 1024, MiB; `prefill_span_footprint`, which keeps the
+page buffers in every row; the shipped chunked path does not allocate the
+FFN-input and attention-output buffers, 18.8 MiB of the 1,847.1 below):
 
 | Plan | Streams + MoE | Tile scratch | Attention KV + scratch | Total |
 | --- | ---: | ---: | ---: | ---: |

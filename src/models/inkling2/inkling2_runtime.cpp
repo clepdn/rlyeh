@@ -403,7 +403,7 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         const auto n = std::min(tokens.size(), page);
         const auto logits = n == tokens.size() ? std::span<float>(s.logits) : std::span<float>{};
         std::string error;
-        const bool visit_major = !s.plan.visit_major() ? false : n > 1;
+        const bool visit_major = s.plan.visit_major() && n > 1;
         if (n == 1 && s.workers.running()) {
             Resume resume(s.workers);
             if (!s.device.forward(s.weights, static_cast<int>(s.position), tokens.first(n), logits, trace, error)) {

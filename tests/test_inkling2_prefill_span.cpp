@@ -209,15 +209,17 @@ struct ToyEngine {
 constexpr int kContext = 16;
 constexpr int kTokens = 16;
 
-std::vector<ToyEngine::Row> run_schedule(std::uint32_t chunk, std::uint32_t span, bool broken = false) {
+std::vector<ToyEngine::Row> run_schedule(std::uint32_t chunk, std::uint32_t span, bool broken = false,
+                                        int total = kTokens) {
     ToyEngine engine(kContext);
     const auto toy = plan(chunk, span, kContext);
     int position = 0;
-    while (position < kTokens) {
-        const int tokens = std::min<int>(toy.page(), kTokens - position);
+    while (position < total) {
+        const int tokens = std::min<int>(toy.page(), total - position);
         engine.run(toy, position, tokens, broken);
         position += tokens;
     }
+    engine.cur.resize(static_cast<std::size_t>(total));
     return engine.cur;
 }
 
@@ -291,6 +293,20 @@ TEST_CASE("Inkling 2 prefill span: chunked and span schedules are bit-identical"
                     span_run[position][static_cast<std::size_t>(i)]);
         }
     }
+    // A prompt that ends inside a page, and a page of three tiles, must match
+    // the chunked partition too (the tail keeps the chunk boundaries).
+    for (const auto& [chunk, span, total] : {std::array<int, 3>{4, 8, 14}, std::array<int, 3>{4, 12, 14},
+                                             std::array<int, 3>{4, 8, 6}}) {
+        const auto a = run_schedule(static_cast<std::uint32_t>(chunk), 0, false, total);
+        const auto b = run_schedule(static_cast<std::uint32_t>(chunk), static_cast<std::uint32_t>(span), false,
+                                    total);
+        REQUIRE(a.size() == b.size());
+        for (std::size_t position = 0; position < a.size(); ++position) {
+            for (int i = 0; i < ToyEngine::kHidden; ++i) {
+                REQUIRE(a[position][static_cast<std::size_t>(i)] == b[position][static_cast<std::size_t>(i)]);
+            }
+        }
+    }
     // The comparison has to be able to fail: a schedule that folds the
     // residual in the wrong order must not match.
     const auto broken_run = run_schedule(4, 8, /*broken=*/true);
@@ -345,7 +361,7 @@ TEST_CASE("Inkling 2 prefill span: cost model matches docs/models/inkling2-prefi
     // 20 NVFP4 blocks (12 of them looped three times) and four Q5_K/Q8_0.
     std::cout << "all-miss expert bytes per page visit sum=" << visit_bytes << '\n';
     // 44 NVFP4 visits (incl. the twelve looped blocks three times) and four
-    // Q5_K/Q8_0 visits, 128 records each: 28,538,607,616 bytes.
+    // Q5_K/Q8_0 visits, 128 records each: 28,538,044,416 bytes.
     REQUIRE(visit_bytes == 28538044416ULL);
 
     // Steady-state arithmetic that the design document quotes.
