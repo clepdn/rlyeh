@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <cstring>
+#include <iostream>
 #include <initializer_list>
 #include <span>
 #include <stdexcept>
@@ -610,4 +612,63 @@ TEST_CASE("Inkling 2 device: a batched hybrid step is bit-identical to the GPU p
                            std::span<const float>(hybrid_logits).subspan(from, kVocab)));
     }
     REQUIRE(workers.stats().routes > 0U);
+}
+
+// The batching claim in one number: aggregate tokens per second is rows / step
+// cost. Prints the step cost for 1, 2 and 4 rows with the CPU expert workers
+// serving the misses, which is what a multi-slot server runs.
+TEST_CASE("Inkling 2 device: batched step cost with the CPU expert workers") {
+    if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    SyntheticModel model;
+    model.build_sources();
+    std::string error;
+    RuntimeDevice device;
+    RuntimeWeights weights{};
+    auto options = device_options(kSequences);
+    REQUIRE(device.initialize(options, model.upload_bytes(), error));
+    model.upload(device, weights, error, /*mapped_experts=*/true);
+    REQUIRE(error.empty());
+    std::array<std::size_t, 2> slots{};
+    REQUIRE(device.configure_experts(weights, options, slots, error));
+    const std::vector<MoeExpertFormat> formats(kPhysical, MoeExpertFormat::Q5K_Q8_0);
+    CpuExpertWorkers workers;
+    REQUIRE(workers.start(8, device.mailbox(), device.mapped_experts(), formats, weights.beta,
+                          weights.linear_beta, error));
+    device.set_hybrid(true);
+
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4};
+    for (int slot = 0; slot < kSequences; ++slot) {
+        reset_slot(device, slot);
+        append_chunked(device, weights, slot, prompt, error);
+    }
+    constexpr int kTimedSteps = 8;
+    for (const int rows : {1, 2, 4}) {
+        std::vector<int> sequence_rows;
+        std::vector<int> positions;
+        std::vector<std::uint32_t> tokens;
+        for (int i = 0; i < rows; ++i) {
+            sequence_rows.push_back(i);
+            positions.push_back(device.position(i));
+            tokens.push_back(1U);
+        }
+        std::vector<float> logits(static_cast<std::size_t>(rows * kVocab), 0.0F);
+        // One warm-up step, then the timed ones (the worker handshake warms up).
+        workers.resume();
+        REQUIRE(device.forward_batch(weights, positions, sequence_rows, tokens, logits, error));
+        const auto started = std::chrono::steady_clock::now();
+        for (int step = 0; step < kTimedSteps; ++step) {
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                positions[i] = device.position(static_cast<int>(i));
+            }
+            REQUIRE(device.forward_batch(weights, positions, sequence_rows, tokens, logits, error));
+        }
+        workers.pause();
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        const double per_step_ms = seconds * 1000.0 / kTimedSteps;
+        std::cout << "batched step rows=" << rows << ": " << per_step_ms << " ms/step, "
+                  << (static_cast<double>(rows) / (per_step_ms / 1000.0)) << " tok/s aggregate, "
+                  << (1.0 / (per_step_ms / 1000.0)) << " tok/s per request\n";
+        for (const float value : logits) REQUIRE(std::isfinite(value));
+    }
 }

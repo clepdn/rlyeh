@@ -66,11 +66,14 @@ struct BatchLimits {
     // Exact-extension prompt reuse per slot (the executor's
     // enable_incremental_kv_continuation).
     bool continuation{true};
-    // Tokens of a prompt prefilled per scheduler iteration; 0 prefills the whole
-    // prompt in one go. Slicing lets the requests that are already decoding keep
-    // their one token per iteration while a long prompt streams in, at the cost
-    // of a different prefill chunking (and therefore different low bits) from a
-    // whole-prompt prefill -- the same caveat as --prefill-page-tokens.
+    // Tokens of a prompt prefilled per scheduler iteration *when the device is
+    // shared*; a request that is alone when its prefill starts always takes the
+    // whole prompt in the runtime's own pages, so a single client keeps the
+    // single-sequence prefill speed and chunking. Slicing lets the requests that
+    // are already decoding keep their one token per iteration while a long prompt
+    // streams in, at the cost of a different prefill chunking (and therefore
+    // different low bits) -- the same caveat as --prefill-page-tokens. 0 disables
+    // slicing entirely.
     std::uint32_t prefill_slice_tokens{256};
 };
 
@@ -271,6 +274,11 @@ private:
         bool prefill_started{};
         std::size_t prefill_offset{};
         std::size_t prefill_reused{};
+        // Tokens appended per iteration for this request's prefill; 0 appends the
+        // whole prompt. Decided once, when the prefill starts, from whether the
+        // device is being shared at that moment: a lone request prefills exactly
+        // as it did before batching, a shared one streams in slices.
+        std::size_t prefill_slice{};
     };
 
     bool busy() const {
@@ -308,6 +316,7 @@ private:
             slot.prefill_started = false;
             slot.prefill_offset = 0U;
             slot.prefill_reused = 0U;
+            slot.prefill_slice = 0U;
         }
     }
 
@@ -382,6 +391,17 @@ private:
         if (!slot.prefill_started) {
             slot.prefill_started = true;
             ticket.prefill_started = Ticket::Clock::now();
+            // Alone on the device, prefill the whole prompt in the runtime's own
+            // pages: that is the speed (and the chunking, hence the numerics) of
+            // the single-sequence path. Sharing it, slice the prompt so the other
+            // requests keep their one token per iteration.
+            bool shared = false;
+            for (int i = 0; i < static_cast<int>(slots_.size()) && !shared; ++i) {
+                if (i == index) continue;
+                const auto& other = slots_[static_cast<std::size_t>(i)];
+                shared = other.ticket != nullptr;
+            }
+            slot.prefill_slice = shared ? static_cast<std::size_t>(limits_.prefill_slice_tokens) : 0U;
             std::size_t reused = 0;
             if (limits_.continuation) reused = slot.ledger.prefill_offset(ticket.prompt);
             ValidationResult checked;
@@ -407,9 +427,9 @@ private:
             ticket.result.metrics.incremental_kv_continuation = reused != 0U;
         }
         const std::size_t remaining = ticket.prompt.size() - slot.prefill_offset;
-        const std::size_t slice = limits_.prefill_slice_tokens == 0U
+        const std::size_t slice = slot.prefill_slice == 0U
                                       ? remaining
-                                      : std::min<std::size_t>(remaining, limits_.prefill_slice_tokens);
+                                      : std::min<std::size_t>(remaining, slot.prefill_slice);
         std::string error;
         const auto checked = runtime_.append(index, std::span(ticket.prompt).subspan(slot.prefill_offset, slice));
         if (!checked.ok()) {
