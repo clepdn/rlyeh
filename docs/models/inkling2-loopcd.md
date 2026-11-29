@@ -133,8 +133,9 @@ Per forward that produces logits, on top of the unchanged path:
   0.49 GB of weight traffic per decoded token;
 - one softmax-top-2 reduction over the vocabulary and one in-place combine
   over the vocabulary (both device kernels, ~0.1 ms);
-- the `z1` staging copy to the host (only when a caller reads
-  `first_loop_logits()`).
+- the `z1` staging copy to the host: one vocabulary row per row of the forward,
+  which is what `first_loop_logits()` returns (and what the device/CPU
+  comparison in `tests/test_inkling2_runtime.cpp` reads).
 
 Nothing grows with context, and the prefill path pays it once per prompt (the
 final row of the page).
