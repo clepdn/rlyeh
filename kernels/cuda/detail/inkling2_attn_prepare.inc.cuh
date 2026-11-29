@@ -217,3 +217,58 @@ __global__ void save_history(float* history, const float* k0, const float* v0,
 #pragma unroll
     for (int j = 0; j < 3; ++j) history[3 * i + j] = tail[j];
 }
+
+// Row -> sequence map of a batched decode step. It travels by value because a
+// kernel parameter lives in constant memory, so no host array is dereferenced
+// on the device.
+struct DecodeRows {
+    int ids[kAttentionDecodeRows];
+};
+
+// Several sequences, one token each, in one launch: blockIdx.y selects the
+// row, and rows read their own sequence's position counter, KV ring and
+// short-conv history. The per-row work is the same body as decode_prepare, so
+// a row produces the bits a one-token forward on its own object produces.
+__global__ void decode_prepare_rows(const float* k0, const float* v0, float* history,
+                                    const float* k_conv, const float* v_conv,
+                                    const float* k_dyn, const float* v_dyn,
+                                    float* k, float* v, __half* keys, __half* values,
+                                    float* q, float* rel, const float* sink,
+                                    const float* q_clip, const float* rel_clip, const float* rel_bias,
+                                    float* bias, const int* positions, DecodeRows rows,
+                                    std::size_t cache_stride, std::size_t history_stride,
+                                    int slots, bool full) {
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
+    const int start = positions[sequence * kAttentionVisits];
+    if (blockIdx.x >= 2 * kKvHeads) {
+        prepare_q_head(q + row * kQ, rel + row * kHeads * kRel, sink + row * kHeads, q_clip, rel_clip, rel_bias,
+                       bias + row * kHeads * kTable, start, full, blockIdx.x - 2 * kKvHeads, 0);
+        return;
+    }
+    const int head = blockIdx.x % kKvHeads;
+    const bool is_v = blockIdx.x >= kKvHeads;
+    const auto row_kv = row * kKv;
+    auto* row_history = history + sequence * history_stride;
+    prepare_kv_head(k0 + row_kv, v0 + row_kv, row_history, k_conv, v_conv,
+                    k_dyn ? k_dyn + row * kDyn : nullptr, v_dyn ? v_dyn + row * kDyn : nullptr,
+                    k + row_kv, v + row_kv, keys + sequence * cache_stride, values + sequence * cache_stride,
+                    start, slots, head, 0, is_v);
+    const int c = head * kDim + threadIdx.x;
+    shift_history(row_history + (is_v ? 3 * kKv : 0) + 3 * c, (is_v ? v0 + row_kv : k0 + row_kv)[c]);
+}
+
+// decode_post for several rows; each row's first thread advances that row's
+// own sequence position, so every row advances exactly once.
+__global__ void decode_post_rows(const float* post0, float* history, const float* taps, float* out,
+                                 int* positions, DecodeRows rows, std::size_t history_stride) {
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int* position = positions + sequence * kAttentionVisits;
+    if (c == 0) ++*position;
+    if (c >= kEmb) return;
+    float* state = history + sequence * history_stride + 6 * kKv;
+    out[row * kEmb + c] = convolve(post0 + row * kEmb, state, taps, nullptr, kEmb, 0, c);
+    shift_history(state + 3 * c, post0[row * kEmb + c]);
+}

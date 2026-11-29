@@ -98,6 +98,9 @@ struct Inkling2Attention::State {
     __half* values{};
     float* history{};
     float* scratch{};
+    // [min(sequences, kAttentionDecodeRows)][heads][kMaxSplits][kSplitStride],
+    // the split partials of a batched decode step.
+    float* batch_partials{};
     int* positions{}; // [sequence][visit] device copy of next[], for the decode kernels
 
     ~State() {
@@ -168,8 +171,12 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
     state->history_stride = static_cast<std::size_t>(kHistory) * kAttentionVisits;
     constexpr int scratch_per_token = 4 * kEmb + 4 * kQ + 4 * kKv +
                                       kHeads * (kRel + 1 + kTable) + 2 * kDyn;
-    const auto scratch = static_cast<std::size_t>(scratch_per_token) * max_chunk +
-                         static_cast<std::size_t>(std::max(max_chunk, kMaxSplits)) * kHeads * kSplitStride;
+    // A batched decode step needs one partials row per sequence; the row count
+    // is capped by the decode batch limit, not by the sequence capacity.
+    const auto batch_rows = static_cast<std::size_t>(std::min(sequences, kAttentionDecodeRows));
+    const auto single_scratch = static_cast<std::size_t>(scratch_per_token) * max_chunk +
+                                static_cast<std::size_t>(std::max(max_chunk, kMaxSplits)) * kHeads * kSplitStride;
+    const auto scratch = single_scratch + batch_rows * kHeads * kMaxSplits * kSplitStride;
     const auto copies = static_cast<std::size_t>(sequences);
     const auto history_bytes = sizeof(float) * state->history_stride * copies;
     const auto position_bytes = sizeof(int) * kAttentionVisits * copies;
@@ -181,6 +188,7 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
         !ok(cudaMemsetAsync(state->history, 0, history_bytes, state->stream), "clear history", error) ||
         !ok(cudaMemsetAsync(state->positions, 0, position_bytes, state->stream),
             "clear positions", error)) return false;
+    state->batch_partials = state->scratch + single_scratch;
     // KV need not be cleared: positions are contiguous and masked, and reads
     // are enqueued after the writes in the same stream.
     state->usable = true;
@@ -350,6 +358,151 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
     if (trace) *trace = {q, k, v, rel, bias, mix,
                          reinterpret_cast<const std::uint16_t*>(keys),
                          reinterpret_cast<const std::uint16_t*>(values), slots, history};
+    error.clear();
+    return true;
+}
+
+
+bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences, const int* positions,
+                                       const AttentionWeights& w, AttentionInputs x, float* output,
+                                       std::string& error, AttentionTrace* trace) {
+    if (trace) {
+        for (int i = 0; i < rows && i < kAttentionDecodeRows; ++i) trace[i] = {};
+    }
+    if (!state_ || !state_->usable) {
+        error = "Inkling 2 attention state must be initialized (or reset after a failed launch)";
+        return false;
+    }
+    auto& s = *state_;
+    if (visit < 0 || visit >= kAttentionVisits || rows < 1 || rows > kAttentionDecodeRows ||
+        rows > s.max_chunk) {
+        error = "Inkling 2 attention: invalid visit or decode row count";
+        return false;
+    }
+    for (int i = 0; i < rows; ++i) {
+        const int sequence = sequences[i];
+        if (sequence < 0 || sequence >= s.sequences || positions[i] < 0 || positions[i] + 1 > s.context ||
+            positions[i] != s.next[static_cast<std::size_t>(sequence)][visit]) {
+            error = "Inkling 2 attention: invalid decode row";
+            return false;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (sequences[j] == sequence) {
+                error = "Inkling 2 attention: decode rows must name distinct sequences";
+                return false;
+            }
+        }
+    }
+    // The row map travels as a kernel parameter, so no host array is
+    // dereferenced on the device.
+    DecodeRows row_map{};
+    for (int i = 0; i < rows; ++i) row_map.ids[i] = sequences[i];
+    const bool full = is_full(visit);
+    if (!validate_weights(w, full) || !aligned(x.q, alignof(float)) || !aligned(x.k, alignof(float)) ||
+        !aligned(x.v, alignof(float)) || !aligned(output, alignof(float)) ||
+        output == x.q || output == x.k || output == x.v) {
+        error = "Inkling 2 attention: invalid weights or activation pointers";
+        return false;
+    }
+    if (decode_ == AttentionDecodePath::Reference) {
+        // The reference launch sequence has no row form; one call per row keeps
+        // its bits for the equivalence test. Every row reuses the same
+        // workspace, so only the last row's activation views would survive;
+        // the per-sequence ring and history views are dropped in as usual.
+        for (int i = 0; i < rows; ++i) {
+            const auto offset = static_cast<std::size_t>(i) * kEmb;
+            if (!forward(visit, positions[i], 1, w, {x.q + offset, x.k + offset, x.v + offset}, output + offset,
+                         error, trace ? &trace[i] : nullptr, sequences[i])) return false;
+            if (trace) {
+                trace[i].q = nullptr;
+                trace[i].k = nullptr;
+                trace[i].v = nullptr;
+                trace[i].rel = nullptr;
+                trace[i].bias = nullptr;
+                trace[i].value_mix = nullptr;
+            }
+        }
+        error.clear();
+        return true;
+    }
+    float* next = s.scratch;
+    const auto take = [&](int width) {
+        auto* p = next;
+        next += static_cast<std::size_t>(rows) * width;
+        return p;
+    };
+    auto* nq = take(kEmb);
+    const bool share_k_q = x.q == x.k && w.q_norm == w.k_norm;
+    const bool share_v_q = x.q == x.v && w.q_norm == w.v_norm;
+    const bool share_v_k = x.k == x.v && w.k_norm == w.v_norm;
+    auto* nk = share_k_q ? nq : take(kEmb);
+    auto* nv = share_v_q ? nq : share_v_k ? nk : take(kEmb);
+    auto* q = take(kQ);
+    auto* k0 = take(kKv);
+    auto* v0 = take(kKv);
+    auto* k = take(kKv);
+    auto* v = take(kKv);
+    auto* rel = take(kHeads * kRel);
+    auto* gate = take(kQ);
+    auto* sink = take(kHeads);
+    auto* kd = full ? take(kDyn) : nullptr;
+    auto* vd = full ? take(kDyn) : nullptr;
+    auto* bias = take(kHeads * kTable);
+    auto* mix = take(kQ);
+    auto* gated = take(kQ);
+    auto* post0 = take(kEmb);
+    auto* partials = s.batch_partials;
+    auto* history = s.history + static_cast<std::size_t>(visit) * kHistory;
+    auto* keys = s.keys + s.cache_offsets[visit];
+    auto* values = s.values + s.cache_offsets[visit];
+    int* device_positions = s.positions + visit;
+    const int slots = s.slots[visit];
+    const auto stream = s.stream;
+
+    s.usable = false;
+    weighted_norm<<<dim3(rows, share_k_q && share_v_q ? 1 : 3), kThreads, 0, stream>>>(
+        {x.q, w.q_norm, nq}, {x.k, w.k_norm, share_k_q ? nullptr : nk},
+        {x.v, w.v_norm, (share_v_q || share_v_k) ? nullptr : nv});
+    if (!ok(cudaGetLastError(), "input RMSNorm", error)) return false;
+    if (!project_q8(w.q, kQ, kEmb, nq, rows, q, stream, error) ||
+        !project_q8(w.k, kKv, kEmb, nk, rows, k0, stream, error) ||
+        !project_q8(w.v, kKv, kEmb, nv, rows, v0, stream, error) ||
+        !project_q8(w.rel, kHeads * kRel, kEmb, nq, rows, rel, stream, error) ||
+        !project_q8(w.gate, kQ, kEmb, nq, rows, gate, stream, error)) return false;
+    bf16_project<<<dim3(full ? 8 : 6, rows, full ? 3 : 1), kThreads, 0, stream>>>(
+        {w.sink, nq, sink, kHeads}, {w.k_dynamic, nk, kd, kDyn}, {w.v_dynamic, nv, vd, kDyn});
+    if (!ok(cudaGetLastError(), "BF16 projection", error)) return false;
+    decode_prepare_rows<<<dim3(2 * kKvHeads + kHeads, rows), kThreads, 0, stream>>>(
+        k0, v0, history, w.k_conv, w.v_conv, kd, vd, k, v, keys, values, q, rel, sink, w.q_clip, w.rel_clip,
+        w.rel_bias, bias, device_positions, row_map, s.cache_stride, s.history_stride, slots, full);
+    if (!ok(cudaGetLastError(), "decode prepare", error)) return false;
+    decode_attention_splits_rows<<<dim3(full ? kMaxSplits : kMaxSlidingSplits, rows, kKvHeads), kThreads, 0,
+                                 stream>>>(q, bias, keys, values, partials, device_positions, row_map,
+                                           s.cache_stride, slots, full);
+    if (!ok(cudaGetLastError(), "decode split attention", error)) return false;
+    decode_attention_merge_rows<<<dim3(kHeads, rows), kThreads, 0, stream>>>(
+        partials, gate, mix, gated, device_positions, row_map, full);
+    if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
+    if (!project_q8(w.output, kEmb, kQ, gated, rows, post0, stream, error)) return false;
+    decode_post_rows<<<dim3(ceil_div(kEmb, kThreads), rows), kThreads, 0, stream>>>(
+        post0, history, w.post_conv, output, device_positions, row_map, s.history_stride);
+    if (!ok(cudaGetLastError(), "decode output short convolution", error)) return false;
+
+    // The kernels advanced the device counters; mirror them on the host.
+    for (int i = 0; i < rows; ++i) ++s.next[static_cast<std::size_t>(sequences[i])][visit];
+    s.usable = true;
+    if (trace) {
+        for (int i = 0; i < rows; ++i) {
+            const auto row = static_cast<std::size_t>(i);
+            const auto sequence = static_cast<std::size_t>(sequences[i]);
+            const auto ring = sequence * s.cache_stride;
+            trace[i] = {q + row * kQ, k + row * kKv, v + row * kKv, rel + row * kHeads * kRel,
+                        bias + row * kHeads * kTable, mix + row * kQ,
+                        reinterpret_cast<const std::uint16_t*>(keys + ring),
+                        reinterpret_cast<const std::uint16_t*>(values + ring), slots,
+                        history + sequence * s.history_stride};
+        }
+    }
     error.clear();
     return true;
 }

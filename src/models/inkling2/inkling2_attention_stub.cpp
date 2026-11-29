@@ -22,5 +22,9 @@ bool Inkling2Attention::forward(int, int, int, const AttentionWeights&, Attentio
                                 float*, std::string& error, AttentionTrace*, int) {
     return initialize(0, 0, nullptr, error);
 }
+bool Inkling2Attention::forward_decode(int, int, const int*, const int*, const AttentionWeights&, AttentionInputs,
+                                       float*, std::string& error, AttentionTrace*) {
+    return initialize(0, 0, nullptr, error);
+}
 
 }  // namespace strata::inkling2

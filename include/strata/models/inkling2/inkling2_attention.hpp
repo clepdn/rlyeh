@@ -16,6 +16,10 @@ inline constexpr int kAttentionExtent = 1024;
 // Largest sequence capacity initialize accepts. KV memory is 4 KiB per token
 // per visit per sequence, so this is a validation bound, not a target.
 inline constexpr int kAttentionMaxSequences = 64;
+// Largest row count forward_decode accepts. One row is one token of one
+// sequence, and the Q8_0 projections keep the decode accumulating order only
+// up to eight rows (the batched matvec specializations).
+inline constexpr int kAttentionDecodeRows = 8;
 
 // Device pointers to native GGUF payloads of ONE physical block. Norm weights
 // are shared (same pointer) across Q/K/V on SWA layers. Dynamic taps are null
@@ -119,6 +123,23 @@ public:
                                const AttentionWeights& weights, AttentionInputs inputs,
                                float* output, std::string& error, AttentionTrace* trace = nullptr,
                                int sequence = 0);
+
+    // One visit, one token per sequence: row i is the next token of
+    // sequences[i] at positions[i], which must equal that sequence's next
+    // position for this visit. Rows must name distinct sequences, and there
+    // are at most kAttentionDecodeRows of them. The inputs are device FP32
+    // [rows, 2304] and row-major (row i starts at inputs.q + i*2304); every
+    // row is projected and attended with the arithmetic a one-token forward
+    // on that sequence uses, so a row is bit-identical to calling
+    // forward(visit, positions[i], 1, ..., sequences[i]) on its own object.
+    // output is device FP32 [rows, 2304] and must not alias the inputs or the
+    // weights. trace, when given, receives one entry per row pointing into
+    // that row's own KV ring and history; on an object built for the Reference
+    // path the activation views are null instead, because every row reuses the
+    // same workspace.
+    [[nodiscard]] bool forward_decode(int visit, int rows, const int* sequences, const int* positions,
+                                      const AttentionWeights& weights, AttentionInputs inputs,
+                                      float* output, std::string& error, AttentionTrace* trace = nullptr);
 
 private:
     struct State;

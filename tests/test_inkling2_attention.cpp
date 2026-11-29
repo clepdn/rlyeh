@@ -645,7 +645,7 @@ void require_same_trace(const AttentionTrace& a, const AttentionTrace& b, int to
 void require_sequence_step(Inkling2Attention& shared, Inkling2Attention& alone, const AttentionWeights& w,
                            const SequenceStep& step, int tokens, bool full, bool deep,
                            DeviceBytes& input, DeviceBytes& out_shared, DeviceBytes& out_alone,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, int alone_sequence = 0) {
     const auto rows = sequence_rows(step.sequence, step.visit, step.position, tokens);
     gpu(cudaMemcpyAsync(input.floats(), rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     const auto rows_offset = static_cast<std::size_t>(emb) * static_cast<std::size_t>(tokens);
@@ -656,9 +656,13 @@ void require_sequence_step(Inkling2Attention& shared, Inkling2Attention& alone, 
                     " position " + std::to_string(step.position) + ": ";
     AttentionTrace a, b;
     std::string error;
-    require_ok(shared.forward(step.visit, step.position, tokens, w, {xq, xk, xv}, out_shared.floats(), error, &a,
-                              step.sequence), error);
-    require_ok(alone.forward(step.visit, step.position, tokens, w, {xq, xk, xv}, out_alone.floats(), error, &b), error);
+    const bool shared_ok =
+        shared.forward(step.visit, step.position, tokens, w, {xq, xk, xv}, out_shared.floats(), error, &a,
+                       step.sequence);
+    if (!shared_ok) throw std::runtime_error(at + "shared: " + error);
+    const bool alone_ok = alone.forward(step.visit, step.position, tokens, w, {xq, xk, xv}, out_alone.floats(),
+                                        error, &b, alone_sequence);
+    if (!alone_ok) throw std::runtime_error(at + "alone: " + error);
     require_same_trace(a, b, tokens, deep ? step.position + tokens : 0, stream, at);
     require_same(static_cast<const float*>(out_shared.floats()), static_cast<const float*>(out_alone.floats()),
                  static_cast<std::size_t>(emb * tokens), stream, at + "output");
@@ -757,6 +761,183 @@ void check_sequence_axis() {
     REQUIRE(!rejected.initialize(context, max_chunk, kAttentionMaxSequences + 1, stream.handle, error));
     require_ok(shared.reset(error), error);
 }
+
+// A batched decode step advances one token of each of several sequences in one
+// call per visit. Every row must be bit-identical to a separate one-token
+// forward on that sequence, at its own position, in its own KV ring.
+void check_batched_decode() {
+    constexpr int count = 3;
+    constexpr int context = 1200;
+    constexpr int max_chunk = 64;
+    const std::vector<int> visits{0, 5};  // sliding (1087 slots) and full (1200)
+    const Stream stream;
+    RandomWeights random(0xdec0de11ULL, false);
+    std::vector<AttentionWeights> weights;
+    for (const int visit : visits) weights.push_back(random.block((visit + 1) % 6 == 0));
+    std::string error;
+
+    Inkling2Attention batched;
+    require_ok(batched.initialize(context, max_chunk, count, stream.handle, error), error);
+    std::array<std::unique_ptr<Inkling2Attention>, count> alone;
+    for (auto& one : alone) {
+        one = std::make_unique<Inkling2Attention>();
+        require_ok(one->initialize(context, max_chunk, stream.handle, error), error);
+    }
+    DeviceBytes input(3U * emb * static_cast<std::size_t>(max_chunk) * sizeof(float));
+    DeviceBytes out_batched(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    DeviceBytes out_reference(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    std::array<std::unique_ptr<DeviceBytes>, count> out_alone;
+    for (auto& out : out_alone) {
+        out = std::make_unique<DeviceBytes>(static_cast<std::size_t>(emb) * max_chunk * sizeof(float));
+    }
+
+    // Different prefill lengths put the batched rows at unrelated positions.
+    const std::array<int, count> prefill{40, 3, 17};
+    std::array<int, count> visit0_position{};
+    for (std::size_t v = 0; v < visits.size(); ++v) {
+        const int visit = visits[v];
+        const bool full = (visit + 1) % 6 == 0;
+        for (int s = 0; s < count; ++s) {
+            SequenceStep step{s, visit, static_cast<int>(v), prefill[static_cast<std::size_t>(s)],
+                              prefill[static_cast<std::size_t>(s)], 0};
+            require_sequence_step(batched, *alone[static_cast<std::size_t>(s)], weights[v], step,
+                                  prefill[static_cast<std::size_t>(s)], full, true, input, out_batched,
+                                  *out_alone[static_cast<std::size_t>(s)], stream.handle);
+        }
+        std::array<int, count> position = prefill;
+        const int limit = full ? 320 : 1120;  // position 0 crosses the sliding ring only
+        for (int index = 0; position[0] < limit; ++index) {
+            // Rotate the row order and drop to two rows every third step, so
+            // the rows never share a position or a visit phase.
+            const int rows = index % 3 == 2 ? count - 1 : count;
+            int sequences[kAttentionDecodeRows]{};
+            int positions[kAttentionDecodeRows]{};
+            for (int i = 0; i < rows; ++i) {
+                const int s = (i + index) % count;
+                sequences[i] = s;
+                positions[i] = position[static_cast<std::size_t>(s)];
+            }
+            std::vector<float> x(static_cast<std::size_t>(3 * emb) * static_cast<std::size_t>(rows));
+            for (int part = 0; part < (full ? 3 : 1); ++part) {
+                for (int i = 0; i < rows; ++i) {
+                    const auto one = sequence_rows(sequences[i], visit, positions[i], 1);
+                    const auto from = one.begin() + static_cast<std::ptrdiff_t>(part) * emb;
+                    std::copy(from, from + emb,
+                              x.begin() + static_cast<std::ptrdiff_t>((part * rows + i) * emb));
+                }
+            }
+            gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                stream.handle));
+            const auto row_bytes = static_cast<std::size_t>(emb) * static_cast<std::size_t>(rows);
+            const float* xq = input.floats();
+            const float* xk = full ? xq + row_bytes : xq;
+            const float* xv = full ? xk + row_bytes : xq;
+            AttentionTrace traces[kAttentionDecodeRows];
+            const bool batched_ok =
+                batched.forward_decode(visit, rows, sequences, positions, weights[v], {xq, xk, xv},
+                                       out_batched.floats(), error, traces);
+            if (!batched_ok) {
+                throw std::runtime_error("batched step " + std::to_string(index) + " rows " +
+                                         std::to_string(rows) + ": " + error);
+            }
+            const bool deep = index % 32 == 0;
+            for (int i = 0; i < rows; ++i) {
+                const auto offset = static_cast<std::size_t>(i) * emb;
+                const int s = sequences[i];
+                const auto at = "batched visit " + std::to_string(visit) + " row " + std::to_string(i) +
+                                " sequence " + std::to_string(s) + " position " + std::to_string(positions[i]) + ": ";
+                AttentionTrace single;
+                const bool single_ok = alone[static_cast<std::size_t>(s)]->forward(
+                    visit, positions[i], 1, weights[v],
+                    {xq + offset, full ? xk + offset : xq + offset, full ? xv + offset : xq + offset},
+                    out_alone[static_cast<std::size_t>(s)]->floats(), error, &single);
+                if (!single_ok) throw std::runtime_error(at + "one-token: " + error);
+                require_same_trace(traces[i], single, 1, deep ? positions[i] + 1 : 0, stream.handle, at);
+                require_same(static_cast<const float*>(out_batched.floats()) + offset,
+                             static_cast<const float*>(out_alone[static_cast<std::size_t>(s)]->floats()),
+                             static_cast<std::size_t>(emb), stream.handle, at + "output");
+            }
+            for (int i = 0; i < rows; ++i) ++position[static_cast<std::size_t>(sequences[i])];
+        }
+        if (v == 0) visit0_position = position;
+    }
+
+    // The reference launch sequence has no row form, so the batched entry falls
+    // back to one call per row there; its rows must still match the fused rows.
+    Inkling2Attention reference(AttentionDecodePath::Reference);
+    Inkling2Attention mirror;
+    require_ok(reference.initialize(context, max_chunk, count, stream.handle, error), error);
+    require_ok(mirror.initialize(context, max_chunk, count, stream.handle, error), error);
+    {
+        const int visit = visits[0];
+        int sequences[count] = {0, 1, 2};
+        std::array<int, count> position{11, 4, 26};
+        for (int s = 0; s < count; ++s) {
+            SequenceStep step{s, visit, 0, position[static_cast<std::size_t>(s)],
+                              position[static_cast<std::size_t>(s)], 0};
+            require_sequence_step(reference, mirror, weights[0], step, position[static_cast<std::size_t>(s)],
+                                  false, true, input, out_reference, out_batched, stream.handle, s);
+        }
+        for (int index = 0; index < 8; ++index) {
+            std::vector<float> x(static_cast<std::size_t>(emb) * count);
+            int positions[count]{};
+            for (int i = 0; i < count; ++i) {
+                positions[i] = position[static_cast<std::size_t>(sequences[i])];
+                const auto one = sequence_rows(sequences[i], visit, positions[i], 1);
+                std::copy(one.begin(), one.begin() + emb,
+                          x.begin() + static_cast<std::ptrdiff_t>(i * emb));
+            }
+            gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                stream.handle));
+            const float* xq = input.floats();
+            AttentionTrace fast_traces[kAttentionDecodeRows];
+            AttentionTrace slow_traces[kAttentionDecodeRows];
+            require_ok(reference.forward_decode(visit, count, sequences, positions, weights[0], {xq, xq, xq},
+                                                out_reference.floats(), error, slow_traces), error);
+            require_ok(mirror.forward_decode(visit, count, sequences, positions, weights[0], {xq, xq, xq},
+                                             out_batched.floats(), error, fast_traces), error);
+            for (int i = 0; i < count; ++i) {
+                // The reference path runs one row at a time through the shared
+                // workspace, so it traces the per-sequence ring and history,
+                // not the activation views.
+                const auto at = "reference row " + std::to_string(i) + ": ";
+                REQUIRE(slow_traces[i].q == nullptr && fast_traces[i].q != nullptr);
+                REQUIRE(slow_traces[i].cache_slots == fast_traces[i].cache_slots);
+                const auto slots = static_cast<std::size_t>(std::min(positions[i] + 1, fast_traces[i].cache_slots)) *
+                                   kv_width;
+                require_same(slow_traces[i].keys, fast_traces[i].keys, slots, stream.handle, at + "keys");
+                require_same(slow_traces[i].values, fast_traces[i].values, slots, stream.handle, at + "values");
+                require_same(slow_traces[i].history, fast_traces[i].history,
+                             static_cast<std::size_t>(3 * (2 * kv_width + emb)), stream.handle, at + "history");
+            }
+            require_same(static_cast<const float*>(out_reference.floats()),
+                         static_cast<const float*>(out_batched.floats()),
+                         static_cast<std::size_t>(emb) * count, stream.handle, "reference output");
+            for (int s = 0; s < count; ++s) ++position[static_cast<std::size_t>(s)];
+        }
+    }
+
+    // Rows are validated like single calls: stale position, duplicate
+    // sequence, unknown sequence and too many rows are all rejected.
+    const int visit = visits[0];
+    int ok_sequences[count] = {0, 1, 2};
+    int ok_positions[count] = {visit0_position[0], visit0_position[1], visit0_position[2]};
+    int stale_positions[count] = {visit0_position[0] + 1, visit0_position[1], visit0_position[2]};
+    int duplicate[2] = {1, 1};
+    int unknown[1] = {count};
+    const float* x = input.floats();
+    REQUIRE(!batched.forward_decode(visit, count, ok_sequences, stale_positions, weights[0], {x, x, x},
+                                    out_batched.floats(), error));
+    REQUIRE(!batched.forward_decode(visit, 2, duplicate, ok_positions, weights[0], {x, x, x},
+                                    out_batched.floats(), error));
+    REQUIRE(!batched.forward_decode(visit, 1, unknown, ok_positions, weights[0], {x, x, x},
+                                    out_batched.floats(), error));
+    REQUIRE(!batched.forward_decode(visit, kAttentionDecodeRows + 1, ok_sequences, ok_positions, weights[0],
+                                    {x, x, x}, out_batched.floats(), error));
+    require_ok(batched.forward_decode(visit, count, ok_sequences, ok_positions, weights[0], {x, x, x},
+                                      out_batched.floats(), error), error);
+    require_ok(batched.reset(error), error);
+}
 }  // namespace
 #endif
 
@@ -809,6 +990,15 @@ TEST_CASE("Inkling 2 CUDA attention: sequences interleaved in one object are bit
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
     check_sequence_axis();
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: a batched decode step is bit-identical to per-sequence one-token steps") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_batched_decode();
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif
