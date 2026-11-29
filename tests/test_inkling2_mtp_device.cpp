@@ -103,14 +103,22 @@ TEST_CASE("Inkling 2 DSpark drafter: the shipping vocabulary initializes") {
         std::memcpy(&block.d, "\x00\x18", 2);
         for (auto& value : block.qs) value = static_cast<std::int8_t>(static_cast<int>(random() % 255U) - 128);
     }
+    // The runtime hands the drafter its device-resident Q8_0 head; a pageable host
+    // pointer is readable on some drivers and not on others (Pascal refuses), so
+    // the test uploads it the way the runtime has it.
+    void* head_device = nullptr;
+    REQUIRE(cudaMalloc(&head_device, head.size() * sizeof(GgmlBlockQ8_0)) == cudaSuccess);
+    REQUIRE(cudaMemcpy(head_device, head.data(), head.size() * sizeof(GgmlBlockQ8_0), cudaMemcpyHostToDevice) ==
+            cudaSuccess);
     MtpDevice device;
     std::string error;
-    if (!device.initialize(checkpoint, head.data(), vocab, 2048, nullptr, error)) {
+    if (!device.initialize(checkpoint, head_device, vocab, 2048, nullptr, error)) {
         throw std::runtime_error(error);
     }
     std::cout << "  drafter at the shipping vocabulary: " << (device.vram_bytes() >> 20) << " MiB of device memory\n";
     REQUIRE(device.vram_bytes() > (600ULL << 20));
     REQUIRE(device.reset(error));
+    REQUIRE(cudaFree(head_device) == cudaSuccess);
 }
 
 TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference") {
@@ -129,9 +137,13 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     auto weights = mtp_float_weights(checkpoint, head_rows.data(), kVocabulary);
     MtpReference reference(weights);
 
+    void* head_device = nullptr;
+    REQUIRE(cudaMalloc(&head_device, head.size() * sizeof(GgmlBlockQ8_0)) == cudaSuccess);
+    REQUIRE(cudaMemcpy(head_device, head.data(), head.size() * sizeof(GgmlBlockQ8_0), cudaMemcpyHostToDevice) ==
+            cudaSuccess);
     MtpDevice device;
     std::string error;
-    if (!device.initialize(checkpoint, head.data(), kVocabulary, 64, nullptr, error)) {
+    if (!device.initialize(checkpoint, head_device, kVocabulary, 64, nullptr, error)) {
         throw std::runtime_error(error);
     }
     REQUIRE(device.reset(error));
@@ -261,7 +273,7 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     {
         MtpReference bare(weights);
         MtpDevice fresh;
-        if (!fresh.initialize(checkpoint, head.data(), kVocabulary, 64, nullptr, error)) {
+        if (!fresh.initialize(checkpoint, head_device, kVocabulary, 64, nullptr, error)) {
             throw std::runtime_error(error);
         }
         REQUIRE(fresh.reset(error));
@@ -300,6 +312,7 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
         std::cout << "    drafts " << bare_matching << "/" << bare_drafts.size() << '\n';
         REQUIRE(worst_relative(bare_f32.data(), bare_reference.data(), bare_f32.size()) < 6e-2);
     }
+    REQUIRE(cudaFree(head_device) == cudaSuccess);
     REQUIRE(hidden_error < 3e-2);
     REQUIRE(logits_error < 1.5e-1);
     REQUIRE(matching >= drafts.size() - 1U);
