@@ -90,6 +90,20 @@ struct MoeTrace {
                                const MoeWorkspace& workspace, const MoeTrace& trace,
                                void* stream, std::string& error);
 
+// Batched decode across sequences: the same arithmetic as moe_combine, with
+// per-sequence taps. Each row is one token of ITS OWN sequence (a continuous
+// batch step), so `history` is a [sequences][hidden][3] table of pre-conv inputs
+// and `row_sequence[row]` names the sequence that row belongs to; each sequence
+// appears at most once per call. A row loads and stores only its own sequence's
+// taps, so it produces the same bits it would as the only row of a batch of
+// one. `out` is [tokens, hidden], after convolution but before the caller's
+// residual. No trace outputs: this path exists for batching, and node-level
+// verification stays on moe_combine.
+[[nodiscard]] bool moe_combine_rows(const float* conv_weight, float* history,
+                                    const int* row_sequence, float* out, int tokens,
+                                    const MoeWorkspace& workspace, void* stream,
+                                    std::string& error);
+
 [[nodiscard]] bool moe_forward(const MoeRouterWeights& router, const MoeExpertAccess& experts,
                                const float* x, const float* conv_weight, float* history, float* out,
                                int tokens, float beta, float linear_beta,
