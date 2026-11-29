@@ -91,6 +91,8 @@ struct Arguments {
     std::map<std::string, std::string> values;
     std::vector<std::string> positional;
 
+    Arguments() = default;
+
     explicit Arguments(int argc, char** argv) {
         if (argc < 2) usage();
         command = argv[1];
@@ -127,6 +129,8 @@ struct Arguments {
             "  pack     --model M --file F --out D [--max-tokens N] [--context C]\n"
             "           [--kv4] [--rings] [--chunk N] [--seam S] [--sink-prefix none]\n"
             "  pack-repo --model M --repo P --out D [--reads N] [--context C] [--rings]\n"
+            "  selfcheck --model M [--prompt-file F] [--dir D] [--repo P] [--expect W]\n"
+            "            [--context C] [--decode N]   (all checks in one model load)\n"
             "  verify   --model M [--tokens N] [--rows-only] [--split K]\n"
             "  compare  --model M --prompt-file F --dir D [--decode N] [--condition]\n"
             "  qa       --model M --prompt-file F --dir D --expect WORD [--new-tokens N]\n"
@@ -402,12 +406,13 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
 
 // Pack every file a `bench` would read, in one model load: a directory of
 // cartridges has to be built without paying the 16 GiB load per file.
-int command_pack_repo(const Arguments& args) {
+int command_pack_repo(const Arguments& args, Model* shared) {
     const auto repo = args.get("repo");
     const auto out = args.get("out");
     if (repo.empty() || out.empty()) Arguments::usage();
-    Model model;
-    load_model(model, args);
+    Model local;
+    Model& model = shared != nullptr ? *shared : local;
+    if (shared == nullptr) load_model(model, args);
     const auto files = repo_files(repo, static_cast<std::size_t>(args.number("reads", 6)));
     for (const auto& file : files) {
         pack_one(model, args, file.string(), out, args.has("rings"), false);
@@ -483,9 +488,10 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
 // Pure machinery check, no prefix divergence and no partition difference: a
 // cartridge saved from a prefill and mounted at the same position must leave
 // byte-identical state, and the next token must produce bit-identical logits.
-int command_verify(const Arguments& args) {
-    Model model;
-    load_model(model, args);
+int command_verify(const Arguments& args, Model* shared) {
+    Model local;
+    Model& model = shared != nullptr ? *shared : local;
+    if (shared == nullptr) load_model(model, args);
     const auto count = static_cast<std::uint32_t>(args.number("tokens", 900));
     if (count == 0U || count + 2U > model.options.context) fail("--tokens does not fit the context");
     std::vector<std::uint32_t> tokens(count);
@@ -556,9 +562,10 @@ int command_verify(const Arguments& args) {
     return (differing == 0U && row.max_abs == 0.0) ? 0 : 1;
 }
 
-int command_compare(const Arguments& args) {
-    Model model;
-    load_model(model, args);
+int command_compare(const Arguments& args, Model* shared) {
+    Model local;
+    Model& model = shared != nullptr ? *shared : local;
+    if (shared == nullptr) load_model(model, args);
     auto index = load_index(args, model.options.kv4, model.options.context);
     const auto prompt = encode_text(model, read_file(args.get("prompt-file")));
     std::cout << "prompt " << prompt.size() << " tokens, context " << model.options.context << ", "
@@ -623,9 +630,10 @@ int command_compare(const Arguments& args) {
     return 0;
 }
 
-int command_qa(const Arguments& args) {
-    Model model;
-    load_model(model, args);
+int command_qa(const Arguments& args, Model* shared) {
+    Model local;
+    Model& model = shared != nullptr ? *shared : local;
+    if (shared == nullptr) load_model(model, args);
     auto index = load_index(args, model.options.kv4, model.options.context);
     const auto prompt = encode_text(model, read_file(args.get("prompt-file")));
     const auto expect = args.get("expect");
@@ -677,9 +685,10 @@ int command_qa(const Arguments& args) {
     return 0;
 }
 
-int command_bench(const Arguments& args) {
-    Model model;
-    load_model(model, args);
+int command_bench(const Arguments& args, Model* shared) {
+    Model local;
+    Model& model = shared != nullptr ? *shared : local;
+    if (shared == nullptr) load_model(model, args);
     auto index = load_index(args, model.options.kv4, model.options.context);
     std::string prompt_text;
     if (args.has("prompt-file")) {
@@ -715,6 +724,45 @@ int command_bench(const Arguments& args) {
     return 0;
 }
 
+// One model load for the whole measurement set. Four agents share one GPU lock,
+// so the harness batches instead of paying 16 GiB of checkpoint load per
+// command: machinery, blind stitch (with the conditioned row), factual recall,
+// and the agent re-read over real files.
+int command_selfcheck(const Arguments& args) {
+    Model model;
+    load_model(model, args);
+    {
+        std::printf("== machinery: mount at the position the cartridge was cut from (verify)\n");
+        Arguments step = args;
+        step.values["tokens"] = args.get("tokens", "900");
+        command_verify(step, &model);
+    }
+    if (!args.get("prompt-file").empty()) {
+        Arguments step = args;
+        step.values["condition"] = "1";
+        std::printf("== blind stitch: full prefill vs a mount (compare --condition)\n");
+        command_compare(step, &model);
+        if (!args.get("expect").empty()) {
+            std::printf("== factual recall over the pasted file (qa)\n");
+            command_qa(step, &model);
+        }
+    }
+    if (!args.get("repo").empty()) {
+        const auto directory = fs::temp_directory_path() / "strata-cartridge-selfcheck";
+        fs::remove_all(directory);
+        Arguments pack = args;
+        pack.values["out"] = directory.string();
+        std::printf("== packing the files the re-read reads (pack-repo, rows only)\n");
+        command_pack_repo(pack, &model);
+        Arguments bench = args;
+        bench.values["dir"] = directory.string();
+        std::printf("== agent re-read: flag off vs flag on (bench)\n");
+        command_bench(bench, &model);
+        fs::remove_all(directory);
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -723,10 +771,11 @@ int main(int argc, char** argv) {
     if (command == "inspect") return command_inspect(args);
     if (command == "plan") return command_plan(args);
     if (command == "pack") return command_pack(args);
-    if (command == "pack-repo") return command_pack_repo(args);
-    if (command == "verify") return command_verify(args);
-    if (command == "compare") return command_compare(args);
-    if (command == "qa") return command_qa(args);
-    if (command == "bench") return command_bench(args);
+    if (command == "pack-repo") return command_pack_repo(args, nullptr);
+    if (command == "selfcheck") return command_selfcheck(args);
+    if (command == "verify") return command_verify(args, nullptr);
+    if (command == "compare") return command_compare(args, nullptr);
+    if (command == "qa") return command_qa(args, nullptr);
+    if (command == "bench") return command_bench(args, nullptr);
     Arguments::usage();
 }

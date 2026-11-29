@@ -198,8 +198,13 @@ public:
             // just this one.
             return scheduler_->pump(ticket, on_token);
         }
-        return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
-                                           presentation, continuation_, on_token, cartridges_.get());
+        result = inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
+                                             presentation, continuation_, on_token, cartridges_.get());
+        if (cartridges_ && result.metrics.cartridge_tokens != 0U) {
+            std::cerr << "[inkling2] cartridges: " << result.metrics.cartridge_tokens
+                      << " prompt tokens mounted, " << result.metrics.prefill_tokens << " prefilled\n";
+        }
+        return result;
     }
 
 private:

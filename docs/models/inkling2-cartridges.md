@@ -16,7 +16,7 @@ turn 7: [system][user: and Y?][tool: src/b.cpp][tool: src/a.cpp (4120 tok)][user
 ```
 
 The feature is opt-in, default off: `STRATA_INKLING2_CARTRIDGES=<directory>` on
-`strata-server` / `strata-chat`, `--cartridges <dir>` on the cartridge tool.
+`strata-server` / `strata-chat`, `--dir <directory>` on the cartridge tool.
 Mounted state is an approximation of a full prefill, not a substitute for one;
 "Exactness and the seam" below says exactly where it stops being exact.
 
@@ -48,7 +48,7 @@ provenance -- the layout does not depend on it (see "Mount semantics").
 
 | Section | Size | Notes |
 | --- | --- | --- |
-| Header | 256 B | magic `STRK`, version, flags (`kv4`, `no_rings`, `sink_prefix`), geometry (context-independent: 48 visits, 8 full, 40 sliding, 8 kv heads, 128 head size, 1024 window), span token count, bind position, chunk used at build, source name |
+| Header | 256 B | magic `STRK`, version, flags (`kv4`, `rings`, `sink_prefix`), geometry (48 visits, 8 full, 40 sliding, 8 kv heads, 128 head size, 1024 window), span token count, token hash, state size, build chunk and sink-prefix length (provenance only), source name |
 | Tokens | 4 B x n | The exact token ids of the span. Matching is done on these, never on text. |
 | Full rows | 8 x n x 4096 B (FP16) or 8 x n x 8 x 72 B (`kv4`) | Per visit, all K rows then all V rows, oldest first |
 | Sliding window | 40 x W x 4096 B, `W = min(n, 1024)` | Per visit, all K rows then all V rows, **oldest to newest**; omitted with `no_rings` |
@@ -58,13 +58,13 @@ provenance -- the layout does not depend on it (see "Mount semantics").
 The fixed part (window plus the two conv histories) is 163.8 MiB, and a span of
 `n` tokens adds 32 KiB/token (9 KiB/token with `STRATA_INKLING2_KV4`):
 
-| Span | `no_rings=0`, FP16 | `no_rings=0`, kv4 | `no_rings=1`, FP16 |
+| Span | rings, FP16 | rings, kv4 | rows only (FP16) |
 | ---: | ---: | ---: | ---: |
 | 1,024 tok | 196 MiB | 173 MiB | 36 MiB |
 | 4,096 tok | 292 MiB | 200 MiB | 132 MiB |
 | 32,768 tok | 1.16 GiB | 452 MiB | 1.03 GiB |
 
-`no_rings` drops the sliding window and the two conv histories: the mount is then
+Rows-only (`rings` clear) drops the sliding window and the two conv histories: the mount is then
 only valid when at least 1024 tokens are prefilled after it (the planner enforces
 this), because the sliding rings are rebuilt by that text. Until then those
 visits see the prefix's rows, and the width-4 convs keep the prefix's three taps
@@ -102,11 +102,18 @@ of the serving path is unchanged.
   the host counters too. The kernel masks reads by distance, so rows the mount
   does not write (positions at+length-1024 .. at-1 in a sliding visit, if the
   prefix is shorter than the window) are never read.
-- **Log-scale tau.** A full visit scales its query by
-  `tau = 1 + 0.1*log(max(1, (p+1)/8192))` (`inkling2_attn_prepare.inc.cuh`), so
-  a row packed at position 4096 and pasted at 20480 is attended to with a
-  ~7% larger query scale. Nothing in the format can undo that; it is one more
-  reason the mount is an approximation off its build position and exact on it.
+- **Position, and why the mount does not add any.** A full visit scales its
+  query by `tau = 1 + 0.1*log(max(1, (p+1)/8192))`
+  (`inkling2_attn_prepare.inc.cuh`), a function of the *query's* absolute
+  position, and its relative bias is a function of distance only. A mounted
+  row stores K/V, never a query, so the queries that read it are the live ones
+  and carry exactly the `tau` the reference run would have used: **mounting at a
+  far position changes nothing by itself**. What the stored rows do carry is the
+  effect of the position and the prefix they were *packed* with, through the
+  forward that produced them. That is why `compare --condition` (same prefix,
+  same pack position) is nearly exact while a standalone cartridge is not, and
+  why the position effect cannot be measured separately from the prefix: the two
+  are the same thing seen through the packer.
 - **Logits.** A mount consumes state but computes no output, so `logits()` is
   invalid afterwards, exactly as after `restore_sequence`. The planner always
   ends a prompt with a plain (prefilled) segment so the request has logits.
@@ -219,9 +226,12 @@ format, the index and the planner, with no CUDA in them so
    scheduler's per-slot ledger and per-slot snapshots would need per-slot
    cartridge reads inside the generation thread. A batch slot falls back to
    plain prefill, and the request reports no cartridge tokens.
-6. **Reporting.** `usage.cache_n` counts mounted tokens as reused prompt
-   tokens, and the server log lines `[inkling2] cartridges: N mounted spans,
-   M tokens` per request. `STRATA_INKLING2_CARTRIDGE_LOG=1` prints each match.
+6. **Reporting.** `GenerationMetrics::cartridge_tokens` is the mounted count and
+   `prefill_tokens` excludes it, so the HTTP `usage.cache_n` keeps its meaning
+   (exact reuse) while a request that mounted a span reports less prefill. The
+   executor logs `[inkling2] cartridges: N prompt tokens mounted, M prefilled`
+   for each such request, and `plan` prints what a prompt would mount without
+   loading the checkpoint's weights.
 
 ## Prior art and what does not transfer
 
@@ -299,21 +309,24 @@ what a coding agent's re-read actually looks like.
 
 ### What the prefix costs, in the model's own terms
 
-Two approximations are worth naming precisely, because only one of them is
-removable:
+There is one approximation, not two: the span's rows were computed after a
+21-token frame at the packer's position instead of the real prefix at the mount
+position. Both halves — the prefix and the absolute position — enter only
+through the forward that produced those rows (`tau` and the pack-time context),
+never through the mount, because a query is always the live one. So the size of
+the effect is set by three knobs, none of which is the mount offset:
 
-- **Prefix conditioning.** The span's rows were computed after a 21-token frame
-  instead of the real prefix. Nothing stored in a cartridge can carry the
-  prefix's attention effects, so this is intrinsic to blind stitching; the
-  levers are which prefix the packer uses (`--sink-prefix`), how close to the
-  end of the prompt the span sits, and `--seam`.
-- **Log-scale temperature.** A full visit scales its query by
-  `tau = 1 + 0.1*log(max(1, (p+1)/8192))`, a function of absolute position, so a
-  row packed at position 2433 and mounted at 3009 is attended with `tau` 0.4%
-  larger (a row packed at 0 and mounted at 20,000, 8.6% larger). `verify`
-  isolates the machinery and `compare --condition` isolates position: the same
-  cartridge cut from the prompt's own prefix mounts with its `tau` intact and
-  leaves only partition noise.
+- which prefix the packer uses (`--sink-prefix`; the tool frame by default,
+  whose `<|content_text|>` also makes the file's tokenization match a request's),
+- how much context follows the mount, since the error is carried forward by
+  every token prefilled after it (the mid-prompt row above has 3336 of them and
+  the re-read row has 51),
+- `--seam S`, which builds the cartridge `S` tokens short so the last `S` are
+  prefilled live and cannot be wrong.
+
+`verify` isolates the machinery (no prefix, no partition), and
+`compare --condition` isolates the mount (same prefix, same position): it leaves
+only the noise of recomputing the tokens after the mount in different pages.
 
 ## Limits
 
