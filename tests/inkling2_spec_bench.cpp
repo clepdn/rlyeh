@@ -8,6 +8,8 @@
 // env: STRATA_INKLING2_GGUF (required)
 
 #include "strata/models/inkling2/inkling2_runtime.hpp"
+#include "strata/models/inkling2/inkling2_tokenizer.hpp"
+#include "strata/platform/gguf.hpp"
 #include "../src/models/inkling2/inkling2_sequence.hpp"
 #include "strata/engine/model_executor.hpp"
 
@@ -19,6 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -72,6 +75,27 @@ std::vector<std::uint32_t> read_ids(const char* path) {
     return ids;
 }
 
+// A prompt is either a file of whitespace-separated token ids or, when it ends
+// in `.txt`, text the checkpoint's own tokenizer encodes: the fixtures are ids,
+// but a prose/code/tool prompt is easier to keep as text, and every machine with
+// the model can then tokenize it instead of shipping a second tool.
+std::vector<std::uint32_t> read_prompt(const char* path) {
+    const std::string name(path);
+    if (name.size() < 4 || name.compare(name.size() - 4, 4, ".txt") != 0) return read_ids(path);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error(std::string("cannot read ") + path);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const char* gguf = std::getenv("STRATA_INKLING2_GGUF");
+    if (gguf == nullptr || *gguf == '\0') throw std::runtime_error("set STRATA_INKLING2_GGUF to tokenize a .txt prompt");
+    auto metadata = load_gguf_metadata(gguf);
+    if (!metadata.ok()) throw std::runtime_error(metadata.errors.empty() ? "bad GGUF" : metadata.errors.front());
+    auto tokenizer = Inkling2Tokenizer::load_from_gguf(metadata.value);
+    if (!tokenizer.ok()) throw std::runtime_error(tokenizer.errors.empty() ? "bad tokenizer" : tokenizer.errors.front());
+    auto encoded = tokenizer.value.encode(text);
+    if (!encoded.ok()) throw std::runtime_error(encoded.errors.empty() ? "cannot encode" : encoded.errors.front());
+    return encoded.value;
+}
+
 void report(const char* label, const RuntimeProfile& p, std::uint64_t tokens, std::uint64_t steps) {
     const auto per = [&](double ms) { return ms / static_cast<double>(tokens); };
     std::cout.precision(4);
@@ -98,7 +122,7 @@ void summarize(const std::string& label, std::vector<double> values, double refe
 // prints both rates plus the acceptance. Needs STRATA_INKLING2_MTP and
 // STRATA_INKLING2_SPEC=1.
 int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uint32_t decode_tokens) {
-    auto ids = read_ids(ids_path);
+    auto ids = read_prompt(ids_path);
     if (ids.size() < prefill_tokens) throw std::runtime_error("prompt.ids is too short");
     RuntimeOptions options;
     options.context = prefill_tokens + decode_tokens + 16;
@@ -173,13 +197,13 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "spec") {
         if (argc < 5) {
-            std::cerr << "usage: " << argv[0] << " spec <prompt.ids> <prefill tokens> <decode tokens>\n";
+            std::cerr << "usage: " << argv[0] << " spec <prompt.ids|prompt.txt> <prefill tokens> <decode tokens>\n";
             return 2;
         }
         return run_speculation(argv[2], number(argv[3]), number(argv[4]));
     }
     if (argc < 6) {
-        std::cerr << "usage: " << argv[0] << " <prompt.ids> <prefill tokens> <single steps> <block sizes csv>"
+        std::cerr << "usage: " << argv[0] << " <prompt.ids|prompt.txt> <prefill tokens> <single steps> <block sizes csv>"
                      " <blocks per size> [chunk] [profile]\n";
         return 2;
     }
@@ -196,7 +220,7 @@ int main(int argc, char** argv) {
     for (const auto s : sizes) widest = std::max(widest, s);
     std::uint32_t tail = single_steps;
     for (const auto s : sizes) tail += s * blocks;
-    auto ids = read_ids(argv[1]);
+    auto ids = read_prompt(argv[1]);
     if (ids.size() < prompt_tokens + tail) throw std::runtime_error("prompt.ids is too short for the requested steps");
 
     RuntimeOptions options;
