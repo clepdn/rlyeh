@@ -197,6 +197,11 @@ __global__ void ctx_store(std::uint16_t* keys, std::uint16_t* values, const floa
     }
     __syncthreads();
     rope_rotate(key, positions[row], theta);
+    // rope_rotate pairs coordinate i with i + head_dim / 2, so thread 64..127
+    // stores a value another thread rotated: the store must wait for it. (Without
+    // this barrier the context ring's upper half is a race, which is a per
+    // coordinate error in every key the block's rows then attend to.)
+    __syncthreads();
     const int position = positions[row];
     if (position < 0) return;
     const auto slot = static_cast<std::size_t>(position % slots);
