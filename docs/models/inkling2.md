@@ -143,6 +143,28 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 | `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
+| `STRATA_INKLING2_SPARSE` | `0` | `1` makes a decode token attend only the most relevant 64-token pages of the eight full-attention visits instead of the whole context. Prefill, the sliding visits and the exact path are unchanged. See [sparse paging](inkling2-sparse.md). |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per decode row and KV head, the sink page and the two-page recent window included (3 to 128). |
+
+### Sparse paging of the full-attention KV (opt-in)
+
+`STRATA_INKLING2_SPARSE=1` (`RuntimeOptions::sparse`) replaces the attention of
+a *decode* token on the eight full-attention visits with attention over the
+pages of KV whose low-bit key sketch matches that token's query, plus the sink
+page and a two-page recent window. A page is 64 tokens, one attention tile; the
+selected pages run through the same split and merge bodies the dense path uses,
+so only the keys that are read change. The 40 sliding visits keep their exact
+1024-token window, and a chunked prompt prefill stays exact everywhere, which is
+why the prompt-boundary snapshots, prefix reuse and the long-context prefill
+logits are unchanged by the flag. (A one-token `append` is a decode step, so a
+prompt fed one token at a time is paged as well.)
+
+[sparse paging](inkling2-sparse.md) is the design: the sketch format, the
+selection rule, the memory and compute it adds, and what it measured against
+the dense path. It works with `STRATA_INKLING2_KV4=1` (the compressed rows are
+already rotated, so their sketch needs no extra transform) and with the batched
+decode rows, and it is refused rather than silently ignored above a 262144-token
+context. Default off.
 
 ### Compressed full-attention KV (opt-in)
 

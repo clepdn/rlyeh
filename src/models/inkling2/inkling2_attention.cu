@@ -491,17 +491,22 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             row_map.ids[0] = sequence;
             auto* pages = s.page_list;
             auto* page_partials = s.batch_partials;
-            // The row kernels index the position array by sequence, so they take
-            // it without this sequence's offset (device_position has one).
+            // These kernels take sequence 0's ring and sketch bases and apply the
+            // per-sequence stride themselves, and they index the position array
+            // by sequence (device_position and keys carry both offsets already).
             int* row_positions = s.positions + visit;
+            auto* ring_keys = compressed ? nullptr : s.keys + s.cache_offsets[visit];
+            auto* ring_values = compressed ? nullptr : s.values + s.cache_offsets[visit];
+            auto* ring_keys4 = compressed ? s.keys4 + s.kv4_offsets[visit] : nullptr;
+            auto* ring_values4 = compressed ? s.values4 + s.kv4_offsets[visit] : nullptr;
             const auto select_shared = static_cast<std::size_t>(sparse_select_shared_words(position)) * sizeof(int);
             sparse_select_pages<<<dim3(kKvHeads, 1), kSparseSelectThreads, select_shared, stream>>>(
-                q_rotated, s.sketch + base * s.sketch_stride + s.sketch_offsets[visit], row_positions, pages,
-                s.sketch_stride, static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map, kAttentionVisits);
+                q_rotated, s.sketch + s.sketch_offsets[visit], row_positions, pages, s.sketch_stride,
+                static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map, kAttentionVisits);
             if (!ok(cudaGetLastError(), "select KV pages", error)) return false;
             decode_attention_splits_pages<<<dim3(kMaxSplits, 1, kKvHeads), kThreads, 0, stream>>>(
-                compressed ? q_rotated : q, bias, keys, values, keys4, values4, page_partials, pages, row_positions,
-                row_map, s.cache_stride, s.kv4_stride, slots, kAttentionVisits);
+                compressed ? q_rotated : q, bias, ring_keys, ring_values, ring_keys4, ring_values4, page_partials,
+                pages, row_positions, row_map, s.cache_stride, s.kv4_stride, slots, kAttentionVisits);
             if (!ok(cudaGetLastError(), "decode page split attention", error)) return false;
             decode_attention_merge_pages<<<dim3(kHeads, 1), kThreads, 0, stream>>>(
                 page_partials, gate, mix, gated, row_positions, row_map, compressed, kAttentionVisits);

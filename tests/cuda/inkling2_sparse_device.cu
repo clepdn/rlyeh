@@ -236,9 +236,10 @@ void run(int slots, int position) {
 
     // 2. Selection, per row and KV head.
     const int select_shared = sparse_select_shared_words(position) * static_cast<int>(sizeof(int));
+    // Both rows read the same ring, so the per-sequence sketch stride is zero.
     sparse_select_pages<<<dim3(kKvHeads, rows), kSparseSelectThreads, select_shared>>>(
-        d_q, d_sketch, d_positions, d_lists, kKvHeads * kSparseSubs, static_cast<std::size_t>(kKvHeads) * kSparseSubs,
-        row_map, kAttentionVisits);
+        d_q, d_sketch, d_positions, d_lists, 0, static_cast<std::size_t>(kKvHeads) * kSparseSubs, row_map,
+        kAttentionVisits);
     check(cudaDeviceSynchronize(), "select");
     std::vector<int> device_lists(static_cast<std::size_t>(rows) * kKvHeads * kMaxSplits);
     check(cudaMemcpy(device_lists.data(), d_lists, device_lists.size() * sizeof(int), cudaMemcpyDeviceToHost), "read lists");

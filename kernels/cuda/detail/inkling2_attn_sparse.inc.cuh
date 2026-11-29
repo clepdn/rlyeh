@@ -187,7 +187,6 @@ __global__ void sparse_select_pages(const float* q_rotated, const SparseSubSketc
     for (int i = threadIdx.x; i < kGroup * kDim; i += blockDim.x) {
         query[i] = q_rotated[static_cast<std::size_t>(row) * kQ + head * kGroup * kDim + i];
     }
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) histogram[i] = 0U;
     __syncthreads();
 
     const SparseSubSketch* base = sketch + sequence * sequence_stride +
@@ -200,39 +199,59 @@ __global__ void sparse_select_pages(const float* q_rotated, const SparseSubSketc
             score = sparse_page_score(query, base + static_cast<std::size_t>(page) * page_stride);
         }
         keys[page] = sparse_key(score);
-        atomicAdd(&histogram[keys[page] >> 24], 1U);
     }
     __syncthreads();
 
-    // Highest bucket that still reaches `need`; every page above it is selected.
-    __shared__ unsigned cut;
+    // Radix select on the monotone key, eight bits a stage: each stage keeps
+    // the pages whose key still matches the bits settled so far and finds the
+    // digit the `count`-th best falls in. After the last stage `threshold` is
+    // the exact key of that page, so only true ties are left to break, in page
+    // order, which is the rule the host oracle applies.
+    __shared__ unsigned digit;
     __shared__ unsigned above;
-    if (threadIdx.x == 0) {
-        unsigned cumulative = 0U;
-        for (int bucket = 255; bucket >= 0; --bucket) {
-            cumulative += histogram[bucket];
-            if (cumulative >= static_cast<unsigned>(need)) {
-                cut = static_cast<unsigned>(bucket);
-                above = cumulative - histogram[bucket];
-                break;
+    // The loop state is identical in every thread; only the chosen digit and
+    // the count above it come back through shared memory.
+    unsigned threshold = 0U;
+    unsigned remaining = static_cast<unsigned>(need);
+    unsigned settled = 0U;  // bits of the key already fixed, as a mask
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) histogram[i] = 0U;
+        __syncthreads();
+        for (int page = threadIdx.x; page < pages; page += blockDim.x) {
+            if ((keys[page] & settled) != threshold) continue;
+            atomicAdd(&histogram[(keys[page] >> shift) & 0xFFU], 1U);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned cumulative = 0U;
+            for (int bucket = 255; bucket >= 0; --bucket) {
+                cumulative += histogram[bucket];
+                if (cumulative >= remaining) {
+                    digit = static_cast<unsigned>(bucket);
+                    above = cumulative - histogram[bucket];
+                    break;
+                }
             }
         }
+        __syncthreads();
+        remaining -= above;
+        const unsigned mask = 0xFFU << shift;
+        threshold = (threshold & ~mask) | (digit << shift);
+        settled |= mask;
+        __syncthreads();
     }
-    __syncthreads();
 
+    // Pages strictly above the threshold, then the first `remaining` of the
+    // pages equal to it, both emitted in page order.
     for (int page = threadIdx.x; page < pages; page += blockDim.x) {
-        marks[page] = (keys[page] >> 24) == cut ? 1U : 0U;
+        marks[page] = keys[page] == threshold ? 1U : 0U;
     }
     __syncthreads();
     sparse_prefix(marks, pages, warps);
-    // Ties at the cut bucket are taken in page order, so the row keeps exactly
-    // `need` pages and the result is deterministic. `marks[page] - 1` is the
-    // number of tie pages before this one (marks is the inclusive count and a
-    // tie page counted itself).
     for (int page = threadIdx.x; page < pages; page += blockDim.x) {
-        const unsigned bucket = keys[page] >> 24;
-        const unsigned rank = marks[page] - 1U;  // marks is the inclusive count of ties so far
-        marks[page] = (bucket > cut || (bucket == cut && rank < need - above)) ? 1U : 0U;
+        const bool tied = keys[page] == threshold;
+        const unsigned rank = marks[page] - 1U;  // equal pages before this one
+        marks[page] = (keys[page] > threshold || (tied && rank < remaining)) ? 1U : 0U;
     }
     __syncthreads();
     sparse_prefix(marks, pages, warps);

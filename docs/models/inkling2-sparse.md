@@ -28,6 +28,9 @@ assigns whole chunks to one GEMM, sparse selection is per query row, and the
 prefill is what produces the KV a decode then reads. Keeping it exact keeps
 prompt-boundary snapshots, prefix reuse and the long gates bit-identical with
 the flag on, so the only thing it changes is what a generated token attends to.
+A one-token append *is* a decode step by definition, so a prompt handed to the
+runtime one token at a time takes the paged path; every chunked prefill does
+not.
 
 ## Pages
 
@@ -152,8 +155,10 @@ the MoE phase's work, plus 18.9 MiB of sketch reads.
 | Variable | Default | Effect |
 | --- | ---: | --- |
 | `STRATA_INKLING2_SPARSE` | `0` | `1` pages the eight full visits at decode. |
-| `STRATA_INKLING2_SPARSE_PAGES` | `64` | Page tokens (fixed at 64: it is one attention tile). |
-| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per row and KV head, including the always-on ones. |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per row and KV head, including the always-on ones; `0` selects the default, and the range is 3 to 128. |
+
+The page size is not a knob: a page is one 64-key attention tile, so it divides
+every admitted prefill chunk and a selected page is exactly one split.
 
 ## Validation
 
