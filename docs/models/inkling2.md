@@ -197,6 +197,13 @@ all (the eight full-attention rings alone are 4.29 GiB), while the compressed
 cache runs with 1.66 GiB of attention and KV. The 128k prompt is the 32k
 public-domain Alice text repeated to ~105k tokens.
 
+The long-context gates also pass with the compressed cache enabled
+(`STRATA_INKLING2_KV4=1`, `strata-inkling2-long-context`): at 10,273 tokens
+greedy top-1 is 17/17 with the 1,024-token replay (16/17 with the 127-token
+replay) and the worst prefill logit delta against the llama.cpp golden is
+1.00–1.17; at 32,801 tokens top-1 is 17/17 with a worst prefill delta of
+1.70–1.74. Both report zero failures.
+
 The gate's own caps still pass with the compressed cache, so its errors stay
 inside the envelope the runtime already ships. A multi-token full visit stages
 each dequantized row into the tensor-core tile's binary16, which is a further
