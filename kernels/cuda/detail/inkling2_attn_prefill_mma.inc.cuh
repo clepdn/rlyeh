@@ -15,10 +15,18 @@ constexpr int kKStride = kDim + 8;        // halves; conflict-free B loads
 constexpr int kVStride = kTileKeys + 8;
 constexpr int kMinMmaTokens = 8;
 
+// A validation build for a card without tensor cores (SM61) never launches
+// this kernel - the host falls back to attention_splits - but the translation
+// unit still has to compile for that architecture, so the instruction itself
+// and the body below are compiled only for SM75 and newer.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+__device__ __forceinline__ void mma_16808(float (&c)[4], unsigned, unsigned, unsigned) { (void)c; }
+#else
 __device__ __forceinline__ void mma_16808(float (&c)[4], unsigned a0, unsigned a1, unsigned b) {
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
+#endif
 
 __device__ __forceinline__ void split_pair(float x, float y, unsigned& hi, unsigned& lo) {
     const __half2 h = __floats2half2_rn(x, y);
@@ -35,6 +43,10 @@ __global__ __launch_bounds__(kMmaThreads, 1) void prefill_mma(
     const float* q, const float* bias, const __half* keys, const __half* values, const std::uint8_t* keys4,
     const std::uint8_t* values4, float* partials, int start, int tokens, int slots, int splits,
     int keys_per_split, bool full) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // No tensor cores on this architecture; the host never launches this
+    // kernel there (see initialize's tensor_cores flag).
+#else
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int group = lane / 4, quad = lane % 4;
     const int kv_head = blockIdx.z;
@@ -195,4 +207,5 @@ __global__ __launch_bounds__(kMmaThreads, 1) void prefill_mma(
             out[kDim + 1] = row_sum[r];
         }
     }
+#endif  // __CUDA_ARCH__ < 750
 }

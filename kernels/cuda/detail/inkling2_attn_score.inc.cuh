@@ -362,3 +362,41 @@ __global__ void decode_attention_merge(const float* partials, const float* gate,
     attention_merge_head(partials, gate, mix, gated, start, shape.splits, shape.keys_per_split, full, unrotate,
                          blockIdx.x, 0);
 }
+
+// Decode row variants: blockIdx.y selects a row, and each row reads its own
+// sequence's position from `positions` (indexed by sequence, stride
+// kAttentionVisits) and its own KV ring. Every row runs the same
+// attention_split_fast / attention_merge_head body as the single-row decode
+// kernels, so the arithmetic per row is unchanged.
+__global__ void decode_attention_splits_rows(const float* q, const float* bias, const __half* keys,
+                                             const __half* values, const std::uint8_t* keys4,
+                                             const std::uint8_t* values4, float* partials, const int* positions,
+                                             DecodeRows rows, std::size_t cache_stride,
+                                             std::size_t kv4_stride, int slots, bool full) {
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
+    const int start = positions[sequence * kAttentionVisits];
+    const auto shape = split_shape(start, 1, full);
+    if (static_cast<int>(blockIdx.x) >= shape.splits) return;
+    const auto ring = sequence * cache_stride;
+    const auto ring4 = sequence * kv4_stride;
+    // A compressed visit keeps no FP16 ring, so both bases are null there.
+    const auto* row_keys4 = keys4 ? keys4 + ring4 : nullptr;
+    const auto* row_values4 = values4 ? values4 + ring4 : nullptr;
+    attention_split_fast(q + row * kQ, bias + row * kHeads * kTable, keys ? keys + ring : nullptr,
+                         values ? values + ring : nullptr, row_keys4, row_values4,
+                         partials + row * (kHeads * kMaxSplits * kSplitStride),
+                         start, slots, shape.splits, shape.keys_per_split, full, blockIdx.x, 0, blockIdx.z);
+}
+
+__global__ void decode_attention_merge_rows(const float* partials, const float* gate, float* mix, float* gated,
+                                            const int* positions, DecodeRows rows, bool full, bool unrotate) {
+    const auto row = static_cast<std::size_t>(blockIdx.y);
+    const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
+    const int start = positions[sequence * kAttentionVisits];
+    const auto shape = split_shape(start, 1, full);
+    attention_merge_head(partials + row * (kHeads * kMaxSplits * kSplitStride), gate + row * kQ, mix + row * kQ,
+                         gated + row * kQ, start, shape.splits, shape.keys_per_split, full, unrotate,
+                         blockIdx.x, 0);
+}
+

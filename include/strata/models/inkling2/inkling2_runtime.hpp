@@ -13,7 +13,7 @@ namespace strata::inkling2 {
 struct RuntimeOptions {
     int device{0};
     std::uint32_t context{2048};
-    std::uint32_t chunk{1024};  // prefill tokens per forward (grouped experts amortize over the chunk)
+    std::uint32_t chunk{1024};  // maximum prefill tokens per forward; may shrink to fit VRAM
     bool profile{};
     // Keep the routed expert ids of the last forward chunk (last_routes()).
     bool record_routes{};
@@ -34,9 +34,17 @@ struct RuntimeOptions {
     bool grouped_prefill{true};
     // Fill the VRAM cache at load, whole layers by passes per token.
     bool preload_experts{true};
+    // Host budget for one prompt-boundary snapshot of the sequence state, which
+    // costs the consumed rows of the eight full-attention visits (32 KiB per
+    // token) plus the 40 sliding rings (~320 MiB with a 1024-token prefill
+    // chunk): ~2 GiB at a 50k-token prompt. 0 disables snapshots; a state larger
+    // than the budget is not kept, and the request then only reuses the live
+    // sequence by exact extension.
+    double snapshot_gib{2.0};
     // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard
     // rotated groups (inkling2_attention.hpp: initialize's kv4 flag) instead of
-    // exact FP16. Default off: exact FP16 KV.
+    // exact FP16, in every sequence and in prompt-boundary snapshots too.
+    // Default off: exact FP16 KV.
     bool kv4{false};
 };
 
@@ -49,6 +57,12 @@ struct RuntimeProfile {
     double pre_attention_ms{};// stream mixes and loop controllers before attention
     double pre_moe_ms{};      // residual update, FFN mix and norm before the router
     std::uint64_t vram_bytes{};
+    std::uint64_t spine_bytes{};           // native non-expert VRAM weights
+    std::uint64_t attention_bytes{};       // exact FP16 KV (all 48 visits), short-conv history and attention scratch
+    std::uint64_t full_kv_bytes{};         // of which: full-attention visit caches (K+V)
+    std::uint64_t workspace_bytes{};      // temporary activations and sequence metadata, including short-conv
+    std::uint64_t free_vram_bytes{};      // device-wide free memory after allocating the arena, at load
+    std::uint32_t prefill_chunk_tokens{}; // selected maximum prefill chunk
     std::uint64_t pinned_expert_bytes{};
     std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
@@ -87,6 +101,18 @@ public:
     // validation does not advance the sequence or invalidate previous logits.
     [[nodiscard]] ValidationResult append(std::span<const std::uint32_t> tokens,
                                           const ResidualTrace& trace = {});
+    // Host copy of the state of the live sequence (attention rings, short-conv
+    // histories, FFN post-conv history) at position(). A later
+    // restore_sequence() puts the sequence back exactly there, so a request can
+    // restart from the end of an earlier request's prompt instead of prefilling
+    // it again. sequence_state_bytes() is fixed by initialize().
+    [[nodiscard]] std::uint64_t sequence_state_bytes() const noexcept;
+    [[nodiscard]] ValidationResult save_sequence(std::span<std::byte> out) const;
+    // `position` must be the position the state was saved at; logits are
+    // invalid afterwards until the next append.
+    [[nodiscard]] ValidationResult restore_sequence(std::span<const std::byte> in,
+                                                    std::uint32_t position);
+
     [[nodiscard]] std::span<const float> logits() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
     [[nodiscard]] RuntimeProfile profile() const noexcept;

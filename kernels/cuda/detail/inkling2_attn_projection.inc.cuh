@@ -90,16 +90,26 @@ __global__ void decode_output_project(const void* weights, const float* input, f
 // part and residual (two MMAs). The eight MMAs of one 32-wide Q8_0 block start
 // from zero; the block sum is then scaled by its FP16 scale with an FP32 fmaf,
 // so in-MMA truncation never sees the running sum. No widened weight copy.
+// As in the prefill attention tile: a validation build for a card without
+// tensor cores compiles this file for that architecture, and the host routes
+// wide projections to the matvec instead of launching this kernel.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+__device__ __forceinline__ void q8_mma(float (&c)[4], unsigned, unsigned, unsigned) { (void)c; }
+#else
 __device__ __forceinline__ void q8_mma(float (&c)[4], unsigned a0, unsigned a1, unsigned b) {
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
+#endif
 
 constexpr int kQ8MmaTile = 64;          // tokens and output rows per CTA
 constexpr int kQ8MmaStride = 32 + 8;    // halves per staged row
 
 __global__ __launch_bounds__(128) void prefill_q8_mma(const GgmlBlockQ8_0* weights, int rows, int columns,
                                                       const float* input, int tokens, float* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // No tensor cores: the host sends wide projections to the matvec.
+#else
     __shared__ __align__(16) __half xh[kQ8MmaTile * kQ8MmaStride];
     __shared__ __align__(16) __half xl[kQ8MmaTile * kQ8MmaStride];
     __shared__ __align__(16) __half wq[kQ8MmaTile * kQ8MmaStride];
@@ -167,4 +177,5 @@ __global__ __launch_bounds__(128) void prefill_q8_mma(const GgmlBlockQ8_0* weigh
             for (int n = 0; n < 4; ++n) out[static_cast<std::size_t>(t) * rows + row0 + wn + n * 8 + 2 * quad + (j & 1)] = acc[m][n][j];
         }
     }
+#endif  // __CUDA_ARCH__ < 750
 }

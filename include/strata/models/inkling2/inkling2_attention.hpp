@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace strata::inkling2 {
@@ -13,6 +14,13 @@ inline constexpr int kAttentionKvHeads = 8;
 inline constexpr int kAttentionHeadSize = 128;
 inline constexpr int kAttentionRelative = 16;
 inline constexpr int kAttentionExtent = 1024;
+// Largest sequence capacity initialize accepts. KV memory is 4 KiB per token
+// per visit per sequence, so this is a validation bound, not a target.
+inline constexpr int kAttentionMaxSequences = 64;
+// Largest row count forward_decode accepts. One row is one token of one
+// sequence, and the Q8_0 projections keep the decode accumulating order only
+// up to eight rows (the batched matvec specializations).
+inline constexpr int kAttentionDecodeRows = 8;
 
 // Device pointers to native GGUF payloads of ONE physical block. Norm weights
 // are shared (same pointer) across Q/K/V on SWA layers. Dynamic taps are null
@@ -75,11 +83,14 @@ struct AttentionTrace {
 // produce bit-identical outputs, traces, KV and history.
 enum class AttentionDecodePath { Optimized, Reference };
 
-// Mini, one sequence, one device/stream. Owns KV (exact FP16, or four-bit for
-// the full visits when asked) and FP32 short-conv history per logical visit,
-// plus a workspace shared by the 48 visits. It does
-// not own the caller's stream; keep it alive through destruction. Not thread
-// safe. Select the device before initialize, forward, reset and destruction.
+// Mini, one device/stream, holding a fixed number of independent sequences.
+// Owns KV (exact FP16, or four-bit for the full visits when asked) and FP32
+// short-conv history per (sequence, logical visit), plus a workspace shared by
+// the 48 visits and every sequence. It does not own the
+// caller's stream; keep it alive through destruction. Not thread safe, but
+// calls are serialized on the stream, so one object can advance several
+// sequences interleaved. Select the device before initialize, forward, reset
+// and destruction.
 class Inkling2Attention {
 public:
     explicit Inkling2Attention(AttentionDecodePath decode = AttentionDecodePath::Optimized) : decode_(decode) {}
@@ -89,25 +100,79 @@ public:
 
     [[nodiscard]] static bool cuda_available() noexcept;
     // Context capacity in tokens; max_chunk bounds prefill scratch footprint.
-    // stream is a cudaStream_t, or nullptr for the default stream. With kv4
-    // the eight full-attention visits keep their ring as four-bit rotated
-    // groups (inkling2_kv4.hpp) instead of FP16; the default keeps every visit
-    // exact. The flag is fixed at initialize.
+    // stream is a cudaStream_t, or nullptr for the default stream. This
+    // overload holds one sequence. With kv4 the eight full-attention visits
+    // keep their ring as four-bit rotated groups (inkling2_kv4.hpp) instead of
+    // FP16; the default keeps every visit exact.
     [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error,
                                   bool kv4 = false);
+    // As above, with room for `sequences` independent sequences (1 to
+    // kAttentionMaxSequences). Each sequence owns its KV rings, short-conv
+    // histories and position counters, so KV memory and the cost of reset()
+    // scale with this number. Sequence 0 stores exactly what the one-sequence
+    // overload stores. The kv4 flag applies to every sequence.
+    [[nodiscard]] bool initialize(int context, int max_chunk, int sequences, void* stream, std::string& error,
+                                  bool kv4 = false);
+    // Reset the positions and short-conv histories of every sequence.
     [[nodiscard]] bool reset(std::string& error);
+    // Reset one sequence, leaving every other sequence's state untouched.
+    [[nodiscard]] bool reset(int sequence, std::string& error);
 
     // Inputs are post-residual-mix and post-loop-control, but before norms.
     // Each is a device FP32 [tokens, 2304]; identical inputs may alias each
     // other. output (attn_out, before residual addition) is device FP32
     // [tokens, 2304] and must not alias the inputs or weights. Positions for
-    // each visit must start at 0 after initialize/reset and be contiguous;
-    // visit = 0..47 in execution order, NOT physical block index.
+    // each (sequence, visit) must start at 0 after initialize/reset and be
+    // contiguous; visit = 0..47 in execution order, NOT physical block index.
+    // sequence selects whose KV, history and position counter advance. Calls
+    // for other sequences may interleave freely and sit at unrelated
+    // positions; nothing carries over between them except the shared scratch,
+    // which each call overwrites. trace views are valid for one call of one
+    // sequence and point into that sequence's own KV ring and history.
     // Async: keep buffers alive and synchronize the stream to check completion.
     // If a launch fails after enqueueing work, reset before reusing the state.
     [[nodiscard]] bool forward(int visit, int position, int tokens,
                                const AttentionWeights& weights, AttentionInputs inputs,
-                               float* output, std::string& error, AttentionTrace* trace = nullptr);
+                               float* output, std::string& error, AttentionTrace* trace = nullptr,
+                               int sequence = 0);
+
+    // One visit, one token per sequence: row i is the next token of
+    // sequences[i] at positions[i], which must equal that sequence's next
+    // position for this visit. Rows must name distinct sequences, and there
+    // are at most kAttentionDecodeRows of them. The inputs are device FP32
+    // [rows, 2304] and row-major (row i starts at inputs.q + i*2304); every
+    // row is projected and attended with the arithmetic a one-token forward
+    // on that sequence uses, so a row is bit-identical to calling
+    // forward(visit, positions[i], 1, ..., sequences[i]) on its own object.
+    // output is device FP32 [rows, 2304] and must not alias the inputs or the
+    // weights. trace, when given, receives one entry per row pointing into
+    // that row's own KV ring and history; on an object built for the Reference
+    // path the activation views are null instead, because every row reuses the
+    // same workspace.
+    [[nodiscard]] bool forward_decode(int visit, int rows, const int* sequences, const int* positions,
+                                      const AttentionWeights& weights, AttentionInputs inputs,
+                                      float* output, std::string& error, AttentionTrace* trace = nullptr);
+
+    // Host copy of everything this object carries across tokens: the K/V of
+    // every visit (FP16 rows, or four-bit rows on a compressed visit), the
+    // short-conv history of every visit, and the position counters. Used by the
+    // runtime's prompt-boundary snapshots, which let a later request restart
+    // from the end of an earlier prompt instead of prefilling it again.
+    //
+    // A compressed visit stores kKv4VectorBytes per row instead of the FP16
+    // row, and a snapshot carries exactly what the visit keeps.
+    //
+    // The size depends on how many positions the sequence has consumed. A
+    // full-attention visit never wraps, so only its consumed rows are worth
+    // copying: at a 128k context a whole ring is 4 GiB and 50k tokens are
+    // 1.6 GiB. A sliding-window visit is a ring whose live slots are the whole
+    // ring, so those are copied whole. state_bytes(position) is the exact size
+    // for a sequence at `position`, and save/restore require that size.
+    [[nodiscard]] std::size_t state_bytes(int sequence, int position) const noexcept;
+    [[nodiscard]] bool save_state(std::span<std::byte> out, int sequence, int position,
+                                  std::string& error) const;
+    [[nodiscard]] bool restore_state(std::span<const std::byte> in, int sequence, int position,
+                                     std::string& error);
 
 private:
     struct State;
