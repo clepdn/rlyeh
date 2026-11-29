@@ -214,6 +214,21 @@ what the last commit adds). With the tails lent (bits wrong, so not shippable) 1
 decode was 36.5 tok/s against 35.5 off — i.e. the loan is the mechanism that makes
 the page free, once its bug is found.
 
+To finish it, in this order (each line is one run of the focused test):
+
+    # The gate is tests/test_inkling2_runtime.cpp, "a staged page past 2,048
+    # tokens keeps every bit": 2,112 tokens, chunk 512, page 2,048 against the
+    # same run with page 512, staging on in both, bit compare.
+    STRATA_INKLING2_LEND_TAILS=0     strata-tests "staged page past"   # ring only: PASS
+    STRATA_INKLING2_LEND_TAILS=0x1fff strata-tests "staged page past"  # all lent: FAIL today
+    # then bisect the mask: 0xff (the four streams and the blocks) against
+    # 0x1f00 (ffn_input, moe.logits/weights/situ/down), and so on to one bit.
+    STRATA_INKLING2_LEND_TAILS=<bit>  strata-tests "staged page past"
+
+Then re-measure decode at 1k/10k/32k with the tails lent
+(`strata-inkling2-prefill --decode 32 --profile`) against the same run with
+`STRATA_INKLING2_EXPERT_CACHE_GIB=0`.
+
 Until it is, the honest default is **opt-in**: `TC_EXPERTS=1` + `STAGING_GB=1.5`
 with the page as the caller asked for it (`STRATA_INKLING2_PREFILL_SPAN`), which
 buys 2.0-2.4x prefill and costs 5-20% decode depending on the page. Turning the
