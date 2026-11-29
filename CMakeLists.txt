@@ -210,6 +210,7 @@ add_library(strata_models STATIC
     src/models/inkling2/inkling2_tokenizer.cpp
     src/models/inkling2/inkling2_chat.cpp
     src/models/inkling2/inkling2_reference.cpp
+    src/models/inkling2/inkling2_kv4.cpp
     src/models/inkling2/inkling2_cpu_experts.cpp
     src/models/inkling2/inkling2_cpu_workers.cpp
     src/models/deepseek/deepseek_manifest.cpp
@@ -575,6 +576,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_cpu_experts.cpp
         tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
+        tests/test_inkling2_kv4.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling_runtime.cpp
         tests/test_inkling2_tokenizer.cpp
