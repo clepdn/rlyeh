@@ -59,7 +59,9 @@ constexpr int kTcRawBytes = 80;
 template <bool Nv, bool Gate>
 __device__ __forceinline__ void tc_stage_raw(const unsigned char* row, int k0, unsigned char* staged) {
     if constexpr (Nv) {
-        // One 36-byte NVFP4 block is 64 values: two tiles read it once each.
+        // One 36-byte NVFP4 block is 64 values: the second tile of a block
+        // reads what the first one staged.
+        if (k0 % 64 != 0) return;
         const auto* src = row + static_cast<std::size_t>(k0 / 64) * kNvBlockBytes;
 #pragma unroll
         for (int i = 0; i < kNvBlockBytes / 4; ++i) {
@@ -68,30 +70,42 @@ __device__ __forceinline__ void tc_stage_raw(const unsigned char* row, int k0, u
         }
     } else if constexpr (Gate) {
         const auto* src = row + static_cast<std::size_t>(k0 / kQK_K) * kGgmlQ5_KBlockBytes;
-        // The 32-byte qs window this tile's two halves read.
-        const auto* window = src + 48 + ((k0 % kQK_K) / 32 / 2) * 32;
-        // Header (d, dmin, scales) then qh, 48 contiguous bytes, and the
-        // window: 16-byte vectors when the row allows it, words otherwise (a
-        // mapped expert bank only promises 4-byte alignment).
-        if (reinterpret_cast<std::uintptr_t>(src) % 16 == 0) {
+        // Header (d, dmin, scales, qh) is shared by all eight 32-value groups of
+        // a 256-value block, and the 32-byte qs window by two of them, so each
+        // is staged once and the later tiles of the block read the same slot.
+        // Re-staging them per tile read 3.6x the row's bytes.
+        const bool header = k0 % kQK_K == 0;
+        const bool window = k0 % 64 == 0;
+        if (!header && !window) return;
+        const auto* qs = src + 48 + ((k0 % kQK_K) / 32 / 2) * 32;
+        const bool wide = reinterpret_cast<std::uintptr_t>(src) % 16 == 0;  // a mapped bank promises 4
+        if (header) {
+            if (wide) {
 #pragma unroll
-            for (int i = 0; i < 3; ++i) {
-                *reinterpret_cast<uint4*>(staged + 16 * i) = __ldg(reinterpret_cast<const uint4*>(src) + i);
+                for (int i = 0; i < 3; ++i) {
+                    *reinterpret_cast<uint4*>(staged + 16 * i) = __ldg(reinterpret_cast<const uint4*>(src) + i);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 12; ++i) {
+                    *reinterpret_cast<unsigned*>(staged + 4 * i) =
+                        __ldg(reinterpret_cast<const unsigned*>(src) + i);
+                }
             }
+        }
+        if (window) {
+            if (wide) {
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                *reinterpret_cast<uint4*>(staged + 48 + 16 * i) =
-                    __ldg(reinterpret_cast<const uint4*>(window) + i);
-            }
-        } else {
+                for (int i = 0; i < 2; ++i) {
+                    *reinterpret_cast<uint4*>(staged + 48 + 16 * i) =
+                        __ldg(reinterpret_cast<const uint4*>(qs) + i);
+                }
+            } else {
 #pragma unroll
-            for (int i = 0; i < 12; ++i) {
-                *reinterpret_cast<unsigned*>(staged + 4 * i) = __ldg(reinterpret_cast<const unsigned*>(src) + i);
-            }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                *reinterpret_cast<unsigned*>(staged + 48 + 4 * i) =
-                    __ldg(reinterpret_cast<const unsigned*>(window) + i);
+                for (int i = 0; i < 8; ++i) {
+                    *reinterpret_cast<unsigned*>(staged + 48 + 4 * i) =
+                        __ldg(reinterpret_cast<const unsigned*>(qs) + i);
+                }
             }
         }
     } else {
