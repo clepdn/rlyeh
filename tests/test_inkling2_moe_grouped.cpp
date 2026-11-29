@@ -130,7 +130,8 @@ struct ExpertBank {
 };
 
 struct Schedule {
-    Schedule(const std::vector<MoeExpert>& bank, const std::vector<int>& ids, std::mt19937& rng)
+    Schedule(const std::vector<MoeExpert>& bank, const std::vector<int>& ids, std::mt19937& rng,
+             bool empty_group = false)
         : selected(ids.size()) {
         std::vector<std::vector<int>> buckets(bank.size());
         for (std::size_t r = 0; r < ids.size(); ++r) {
@@ -147,6 +148,10 @@ struct Schedule {
             route_list.insert(route_list.end(), routes.begin(), routes.end());
             max_count = std::max(max_count, count);
         }
+        // The runtime always hands over one group per expert, empty ones
+        // included; a skewed fixture keeps one so the kernels' empty-group exit
+        // stays covered.
+        if (empty_group && !groups.empty()) groups.push_back({bank.back(), static_cast<int>(route_list.size()), 0});
         std::shuffle(groups.begin(), groups.end(), rng);
     }
     std::vector<MoeExpert> selected;
@@ -231,7 +236,7 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
             std::copy_n(choices.begin(), kMoeTop, ids.begin() + t * kMoeTop);
         }
     }
-    const Schedule schedule(records, ids, rng);
+    const Schedule schedule(records, ids, rng, skewed);
     Buffer<MoeGroup> groups(skewed ? schedule.groups.size() : kMoeExperts);
     Buffer<int> listed(schedule.route_list.size());
     Buffer<MoeExpert> table(kMoeExperts);
@@ -347,12 +352,14 @@ TEST_CASE("Inkling2 grouped CUDA MoE projections preserve every selected route b
                 verify(format, mapped, bank, tokens, false, rng);
                 verify(format, mapped, bank, tokens, true, rng);
                 // The tensor-core variant is taken for prefill-shaped chunks;
-                // same routes and combine order, FP16 operands. Only the
-                // well-formed schedule: the synthetic skewed one (null expert
-                // down matrices and negative ids, which the runtime never
-                // produces) still trips it, see the note in
-                // docs/models/inkling2-moe-tensor-core.md.
-                if (tokens > 32) verify(format, mapped, bank, tokens, false, rng, true);
+                // same routes and combine order, FP16 operands. Both schedules
+                // are gates: the skewed one (a null expert down matrix,
+                // negative ids and an empty group) is what the earlier
+                // non-finite defect hid in.
+                if (tokens > 32) {
+                    verify(format, mapped, bank, tokens, false, rng, true);
+                    verify(format, mapped, bank, tokens, true, rng, true);
+                }
             }
         }
     }

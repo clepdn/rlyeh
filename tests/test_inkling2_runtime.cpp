@@ -279,6 +279,41 @@ TEST_CASE("Inkling 2 CUDA runtime: a visit-major prefill page keeps every bit") 
     REQUIRE(!rejected.initialize(model.string(), ragged).ok());
 }
 
+// The tensor-core expert GEMM (docs/models/inkling2-moe-tensor-core.md) is only
+// reachable on a prompt chunk wider than 32 tokens, so the golden test above
+// stays on the CUDA-core path (bit-exact) and this one compares the two
+// arithmetic paths directly: same runtime, same sequence, same routes.
+TEST_CASE("Inkling 2 CUDA runtime: tensor-core experts stay inside the prefill envelope") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358, 149876};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 96; ++i) prompt.push_back(pattern[(i * 5) % pattern.size()]);
+    auto run = [&](bool tensor_cores) {
+        RuntimeOptions options;
+        options.context = 128;
+        options.chunk = 96;  // one page wider than the 32-token variant switch
+        options.tensor_core_experts = tensor_cores;
+        options.cpu_threads = 0;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        check(runtime.append(prompt));
+        return std::vector<float>(runtime.logits().begin(), runtime.logits().end());
+    };
+    const auto reference = run(false);
+    const auto got = run(true);
+    REQUIRE(got.size() == reference.size());
+    // FP16 operands with FP32 accumulate: the Q8_0 activation rounding the
+    // CUDA-core path already does is the same order of error. Hold it to the
+    // envelope the published goldens use for prefill (0.30 logit), and require
+    // the same argmax.
+    const Error d(got, reference);
+    std::cout << "tensor-core experts logits rel-L2=" << d.relative_l2 << " max abs=" << d.max_abs << '\n';
+    REQUIRE(d.relative_l2 <= 1.0e-2);
+    REQUIRE(d.max_abs <= 0.30);
+    REQUIRE(top1(got) == top1(reference));
+}
+
 TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {
     if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
