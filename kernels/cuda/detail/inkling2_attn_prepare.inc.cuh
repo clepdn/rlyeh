@@ -191,17 +191,6 @@ __global__ void post_convolve(const float* x, const float* history, const float*
         convolve(x, history + 6 * kKv, taps, nullptr, kEmb, t, c);
 }
 
-// Decode: post_convolve plus the post-projection part of save_history; the
-// last kernel of a visit also advances the device position.
-__global__ void decode_post(const float* post0, float* history, const float* taps, float* out, int* position) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c == 0) ++*position;
-    if (c >= kEmb) return;
-    float* state = history + 6 * kKv;
-    out[c] = convolve(post0, state, taps, nullptr, kEmb, 0, c);
-    shift_history(state + 3 * c, post0[c]);
-}
-
 __global__ void save_history(float* history, const float* k0, const float* v0,
                              const float* post0, int tokens, int* position) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

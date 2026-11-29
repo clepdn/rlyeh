@@ -13,7 +13,7 @@ namespace strata::inkling2 {
 struct RuntimeOptions {
     int device{0};
     std::uint32_t context{2048};
-    std::uint32_t chunk{1024};  // prefill tokens per forward (grouped experts amortize over the chunk)
+    std::uint32_t chunk{1024};  // maximum prefill tokens per forward; may shrink to fit VRAM
     bool profile{};
     // Keep the routed expert ids of the last forward chunk (last_routes()).
     bool record_routes{};
@@ -52,6 +52,12 @@ struct RuntimeProfile {
     double pre_attention_ms{};// stream mixes and loop controllers before attention
     double pre_moe_ms{};      // residual update, FFN mix and norm before the router
     std::uint64_t vram_bytes{};
+    std::uint64_t spine_bytes{};           // native non-expert VRAM weights
+    std::uint64_t attention_bytes{};       // exact FP16 KV (all 48 visits), short-conv history and attention scratch
+    std::uint64_t full_kv_bytes{};         // of which: full-attention visit caches (K+V)
+    std::uint64_t workspace_bytes{};      // temporary activations and sequence metadata, including short-conv
+    std::uint64_t free_vram_bytes{};      // device-wide free memory after allocating the arena, at load
+    std::uint32_t prefill_chunk_tokens{}; // selected maximum prefill chunk
     std::uint64_t pinned_expert_bytes{};
     std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)

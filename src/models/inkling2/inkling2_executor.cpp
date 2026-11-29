@@ -48,11 +48,16 @@ public:
         if (!loaded.ok()) return loaded;
         if (cfg.verbose || cfg.load_progress) {
             const auto mem = runtime_.profile();
-            std::cerr << "[inkling2] VRAM allocations " << format_bytes(mem.vram_bytes)
-                      << " (expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
-                      << mem.expert_cache_slots << " slots), pinned host experts "
-                      << format_bytes(mem.pinned_expert_bytes) << ", embeddings "
-                      << format_bytes(mem.pinned_other_bytes) << '\n';
+            std::cerr << "[inkling2] context " << options.context << ", prefill page " << mem.prefill_chunk_tokens
+                      << " tokens; device allocations " << format_bytes(mem.vram_bytes)
+                      << " (spine " << format_bytes(mem.spine_bytes)
+                      << ", attention+KV " << format_bytes(mem.attention_bytes) << " (full-attention KV "
+                      << format_bytes(mem.full_kv_bytes) << ", FP16)"
+                      << ", workspace " << format_bytes(mem.workspace_bytes)
+                      << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
+                      << mem.expert_cache_slots << " slots); device free " << format_bytes(mem.free_vram_bytes)
+                      << "; pinned host experts " << format_bytes(mem.pinned_expert_bytes)
+                      << ", embeddings " << format_bytes(mem.pinned_other_bytes) << '\n';
         }
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;

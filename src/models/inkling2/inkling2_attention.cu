@@ -40,9 +40,11 @@ constexpr float kQkClip = 22.627416998F;
 // has 12 blocks per loop, so the two full blocks repeat every six visits.
 constexpr bool is_full(int visit) { return (visit + 1) % 6 == 0; }
 
+#include "../../../kernels/cuda/detail/inkling2_attn_kv.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_prepare.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_projection.inc.cuh"
 #include "../../../kernels/cuda/detail/inkling2_attn_score.inc.cuh"
+#include "../../../kernels/cuda/detail/inkling2_attn_prefill_mma.inc.cuh"
 
 static_assert(kMaxSplits == kThreads);
 
@@ -58,7 +60,7 @@ bool project_q8(const void* w, int rows, int columns, const float* x,
                 int tokens, float* y, cudaStream_t stream, std::string& error) {
     if (tokens <= 8) return ggml_q8_0_matvec_device(w, rows, columns, x, tokens, y, stream, error);
     // Every output width in the Mini is a multiple of 64.
-    prefill_q8<<<dim3(rows / 64, ceil_div(tokens, 32)), kThreads, 0, stream>>>(
+    prefill_q8_mma<<<dim3(rows / kQ8MmaTile, ceil_div(tokens, kQ8MmaTile)), 128, 0, stream>>>(
         static_cast<const GgmlBlockQ8_0*>(w), rows, columns, x, tokens, y);
     return ok(cudaGetLastError(), "prefill Q8_0 projection", error);
 }
@@ -325,11 +327,9 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         if (!ok(cudaGetLastError(), "decode split attention", error)) return false;
         decode_attention_merge<<<kHeads, kThreads, 0, stream>>>(partials, gate, mix, gated, device_position, full);
         if (!ok(cudaGetLastError(), "decode merge attention splits", error)) return false;
-        decode_output_project<<<kEmb / kDecodeRowsPerBlock, kThreads, 0, stream>>>(w.output, gated, post0);
-        if (!ok(cudaGetLastError(), "decode output projection", error)) return false;
-        decode_post<<<ceil_div(kEmb, kThreads), kThreads, 0, stream>>>(post0, history, w.post_conv, output,
-                                                                       device_position);
-        if (!ok(cudaGetLastError(), "decode output short convolution", error)) return false;
+        decode_output_project<<<kEmb / kDecodeRowsPerBlock, kThreads, 0, stream>>>(
+            w.output, gated, history, w.post_conv, output, device_position);
+        if (!ok(cudaGetLastError(), "decode output projection/convolution", error)) return false;
     } else {
         // Original sequence; also the reference for one-token forwards.
         prepare_kv<<<dim3(kKvHeads, tokens, 2), kThreads, 0, stream>>>(
@@ -339,8 +339,16 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
             q, rel, sink, w.q_clip, w.rel_clip, w.rel_bias, bias, position, full);
         if (!ok(cudaGetLastError(), "prepare Q/relative bias", error)) return false;
         const auto shape = split_shape(position, tokens, full);
-        attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
-            q, bias, keys, values, partials, position, slots, shape.splits, shape.keys_per_split, full);
+        // Multi-token chunks use tensor cores (split-FP16, FP32 accumulate);
+        // one-token forwards and short sliding chunks with several splits
+        // use the FP32 CUDA-core kernel.
+        if (tokens >= kMinMmaTokens && (full || shape.splits == 1)) {
+            prefill_mma<<<dim3(full ? shape.splits : 1, ceil_div(tokens, kMmaTokens), kKvHeads), kMmaThreads, 0, stream>>>(
+                q, bias, keys, values, partials, position, tokens, slots, shape.splits, shape.keys_per_split, full);
+        } else {
+            attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
+                q, bias, keys, values, partials, position, slots, shape.splits, shape.keys_per_split, full);
+        }
         if (!ok(cudaGetLastError(), "split attention", error)) return false;
         attention_merge<<<dim3(kHeads, tokens), kThreads, 0, stream>>>(
             partials, gate, mix, gated, position, shape.splits, shape.keys_per_split, full);

@@ -94,26 +94,47 @@ bool supports_cuda_profile(const Inkling2Config& c) {
     return true;
 }
 
-// Bind validated checkpoint roles once. Only the two expert matrices per
-// block are mapped pinned host memory; scales and routers are on the GPU.
+enum class WeightTier { Device, Embedding, Expert };
+
+// Use the same placement classification for admission and upload. The GGUF
+// reader has already rejected missing or unexpected tensors.
+WeightTier weight_tier(std::string_view name) {
+    if (name == "token_embd.weight") return WeightTier::Embedding;
+    if (name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight"))
+        return WeightTier::Expert;
+    return WeightTier::Device;
+}
+
+std::uint64_t spine_bytes(const Inkling2Checkpoint& checkpoint) {
+    std::uint64_t bytes = 0;
+    for (const auto& tensor : checkpoint.tensors) {
+        if (weight_tier(tensor.name) == WeightTier::Device) bytes += tensor.bytes;
+    }
+    return bytes;
+}
+
+// Bind validated roles once. The experts and embeddings are mapped pinned
+// host memory; scales and routers are on the GPU.
 bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
                   const ReadOnlyMap& map, RuntimeWeights& weights, std::string& error) {
     const auto& c = checkpoint.config;
-    auto save = [&](std::string_view name, bool host = false, bool expert = true) -> const void* {
+    auto save = [&](std::string_view name) -> const void* {
         if (!error.empty()) return nullptr;
         const auto* tensor = checkpoint.find(name);
         if (!tensor) {
             error = "Inkling 2: missing validated tensor " + std::string(name);
             return nullptr;
         }
-        const auto* ptr = device.save_weight(map.at(tensor->absolute_offset), tensor->bytes, host, error, expert);
+        const auto tier = weight_tier(name);
+        const auto* ptr = device.save_weight(map.at(tensor->absolute_offset), tensor->bytes,
+                                             tier != WeightTier::Device, error, tier == WeightTier::Expert);
         if (!ptr) error = tensor->name + ": " + error;
         return ptr;
     };
     auto f32 = [&](std::string_view name) { return static_cast<const float*>(save(name)); };
     // Decode reads one embedding row per token: keep the table (~0.5 GB) in
     // mapped pinned RAM and give the VRAM to the expert cache.
-    weights.embedding = save("token_embd.weight", true, false);
+    weights.embedding = save("token_embd.weight");
     weights.output = save("output.weight");
     weights.embedding_norm = f32("token_embd_norm.weight");
     weights.output_norm = f32("output_norm.weight");
@@ -168,8 +189,8 @@ bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
         w.ffn_conv = f("ffn_post_conv.weight");
         w.router = {f("ffn_gate_inp.weight"), f("exp_probs_b.bias"),
                     static_cast<float>(c.expert_weights_scale)};
-        w.experts.gate_up = save(prefix + "ffn_gate_up_exps.weight", true);
-        w.experts.down = save(prefix + "ffn_down_exps.weight", true);
+        w.experts.gate_up = save(prefix + "ffn_gate_up_exps.weight");
+        w.experts.down = save(prefix + "ffn_down_exps.weight");
         if (const auto* t = checkpoint.find(prefix + "ffn_gate_up_exps.weight")) w.gate_up_bytes = t->bytes / c.expert_count;
         if (const auto* t = checkpoint.find(prefix + "ffn_down_exps.weight")) w.down_bytes = t->bytes / c.expert_count;
         if (c.expert_quant[p] == Inkling2ExpertQuant::Nvfp4) {
@@ -321,7 +342,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
-        !state->device.initialize(state->options, error) ||
+        !state->device.initialize(state->options, spine_bytes(checkpoint.value), error) ||
         !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
         !state->device.configure_experts(state->weights, state->options, slots, error)) {
         return failure(std::move(error));

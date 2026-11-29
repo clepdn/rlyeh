@@ -12,7 +12,7 @@ bool unavailable(std::string& error) {
     return false;
 }
 }  // namespace
-bool RuntimeDevice::initialize(const RuntimeOptions&, std::string& error) { return unavailable(error); }
+bool RuntimeDevice::initialize(RuntimeOptions&, std::uint64_t, std::string& error) { return unavailable(error); }
 void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error, bool) {
     unavailable(error);
     return nullptr;

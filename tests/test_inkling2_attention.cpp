@@ -407,7 +407,7 @@ void check_wrap_and_split() {
         std::vector<float> keys, values;
         for (int pos = 0; pos < total;) {
             const int n = pos < 1021 ? std::min(batch, 1021 - pos) : pos == 1021 ? 8 :
-                          pos < 1149 ? std::min(batch, 1149 - pos) : pos == 1149 ? 8 : 1;
+                          pos < 1149 ? std::min(batch, 1149 - pos) : pos == 1149 ? 9 : 1;
             std::vector<float> x(static_cast<std::size_t>(emb * n));
             for (int j = 0; j < n; ++j) {
                 for (int c = 0; c < emb; ++c) {
@@ -432,7 +432,10 @@ void check_wrap_and_split() {
                     const auto got = download(trace.value_mix + t * q_width, q_width, stream.handle);
                     const auto reference = score_cpu(q.data(), b.data(), keys, values, full, pos + t);
                     const auto diff = measure(got, reference);
-                    REQUIRE(diff.nrms < 2.0e-5 && diff.max_abs < 4.0e-6);
+                    if (!(diff.nrms < 2.0e-5 && diff.max_abs < 4.0e-6)) {
+                        throw std::runtime_error("visit " + std::to_string(visit) + " position " + std::to_string(pos + t) +
+                                                 ": nrms " + std::to_string(diff.nrms) + " max abs " + std::to_string(diff.max_abs));
+                    }
                 }
             }
             pos += n;
@@ -586,6 +589,53 @@ void check_decode_bit_exact(int context, int max_chunk, int prefill, const std::
             while (pos < begin) step(std::min(max_chunk, begin - pos), false);
             while (pos < end) step(1, true);
         }
+    }
+}
+
+// Chunked prefill (tensor-core Q8_0 projections and attention) against the
+// one-token path (CUDA-core Q8_0 matvec and split attention), on the same
+// inputs, for a sliding and a full visit, including a chunk that is not a
+// multiple of the 32/64-row tiles and positions past the sliding window.
+void check_chunk_matches_serial() {
+    constexpr int context = 1300;
+    constexpr int chunk = 100;
+    const Stream stream;
+    RandomWeights random(0x5eedULL, false);
+    for (const int visit : {3, 5}) {
+        const bool full = visit == 5;
+        const auto w = random.block(full);
+        Inkling2Attention chunked, serial;
+        std::string error;
+        require_ok(chunked.initialize(context, chunk, stream.handle, error), error);
+        require_ok(serial.initialize(context, chunk, stream.handle, error), error);
+        DeviceBytes input(3U * emb * static_cast<std::size_t>(chunk) * sizeof(float));
+        DeviceBytes out_chunk(static_cast<std::size_t>(emb) * chunk * sizeof(float));
+        DeviceBytes out_serial(static_cast<std::size_t>(emb) * sizeof(float));
+        double worst = 0.0;
+        for (int pos = 0; pos < context; pos += chunk) {
+            const int n = std::min(chunk, context - pos);
+            std::vector<float> x(3U * emb * n);
+            for (auto& v : x) v = random.uniform(-2.0F, 2.0F);
+            gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, stream.handle));
+            const float* xq = input.floats();
+            const float* xk = full ? xq + static_cast<std::size_t>(emb) * n : xq;
+            const float* xv = full ? xk + static_cast<std::size_t>(emb) * n : xq;
+            require_ok(chunked.forward(visit, pos, n, w, {xq, xk, xv}, out_chunk.floats(), error), error);
+            const auto got = download(out_chunk.floats(), n * emb, stream.handle);
+            for (int t = 0; t < n; ++t) {
+                const auto off = static_cast<std::size_t>(t) * emb;
+                require_ok(serial.forward(visit, pos + t, 1, w, {xq + off, xk + off, xv + off},
+                                          out_serial.floats(), error), error);
+                const auto want = download(out_serial.floats(), emb, stream.handle);
+                const auto diff = measure(std::vector<float>(got.begin() + static_cast<std::ptrdiff_t>(off),
+                                                             got.begin() + static_cast<std::ptrdiff_t>(off + emb)), want);
+                worst = std::max(worst, diff.nrms);
+            }
+        }
+        std::cout << "visit " << visit << " chunked vs one-token max normalized RMS " << worst << '\n';
+        // Chunked and serial FP32 paths differ in summation order, amplified by
+        // the clip/RMS norms; the all-FP32 kernels measured 1.5e-4 here.
+        REQUIRE(worst < 5.0e-4);
     }
 }
 
@@ -940,6 +990,15 @@ void check_batched_decode() {
 }
 }  // namespace
 #endif
+
+TEST_CASE("Inkling 2 CUDA attention: chunked tensor-core prefill matches the one-token path") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_chunk_matches_serial();
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
 
 TEST_CASE("Inkling 2 CUDA attention: per-visit activations match the PR oracle") {
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
