@@ -1,3 +1,4 @@
+#if defined(STRATA_HAS_INKLING2_TENSOR_CORES)
 // Prefill attention on tensor cores (SM75 mma.sync m16n8k8, FP32
 // accumulate). Q and probabilities are FP32; each is split into an FP16 high
 // part and an FP16 residual, and both products are accumulated, so operands
@@ -185,3 +186,4 @@ __global__ __launch_bounds__(kMmaThreads, 1) void prefill_mma(
         }
     }
 }
+#endif  // STRATA_HAS_INKLING2_TENSOR_CORES

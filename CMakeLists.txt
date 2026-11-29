@@ -346,6 +346,18 @@ if(STRATA_HAS_INKLING2_CUDA)
         target_compile_definitions(strata_inkling2_device PRIVATE STRATA_CUDA_ALLOW_PRE_SM75=1)
         target_compile_definitions(strata_kernels PRIVATE STRATA_CUDA_ALLOW_PRE_SM75=1)
     endif()
+    # The prefill tensor-core kernels (mma.sync m16n8k8) need SM75. A target
+    # without one compiles the FP32 CUDA-core prefill kernels instead, which is
+    # what makes the SM61 validation build (STRATA_CUDA_ALLOW_PRE_SM75) work.
+    set(STRATA_INKLING2_TENSOR_CORES OFF)
+    foreach(arch ${STRATA_INKLING2_CUDA_ARCHITECTURES})
+        if(arch GREATER_EQUAL 75)
+            set(STRATA_INKLING2_TENSOR_CORES ON)
+        endif()
+    endforeach()
+    if(STRATA_INKLING2_TENSOR_CORES)
+        target_compile_definitions(strata_inkling2_device PRIVATE STRATA_HAS_INKLING2_TENSOR_CORES=1)
+    endif()
     target_link_libraries(strata_inkling2_device PUBLIC
         "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
     target_link_directories(strata_inkling2_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")

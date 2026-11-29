@@ -60,8 +60,13 @@ bool project_q8(const void* w, int rows, int columns, const float* x,
                 int tokens, float* y, cudaStream_t stream, std::string& error) {
     if (tokens <= 8) return ggml_q8_0_matvec_device(w, rows, columns, x, tokens, y, stream, error);
     // Every output width in the Mini is a multiple of 64.
+#if defined(STRATA_HAS_INKLING2_TENSOR_CORES)
     prefill_q8_mma<<<dim3(rows / kQ8MmaTile, ceil_div(tokens, kQ8MmaTile)), 128, 0, stream>>>(
         static_cast<const GgmlBlockQ8_0*>(w), rows, columns, x, tokens, y);
+#else
+    prefill_q8<<<dim3(rows / 64, ceil_div(tokens, 32)), kThreads, 0, stream>>>(
+        static_cast<const GgmlBlockQ8_0*>(w), rows, columns, x, tokens, y);
+#endif
     return ok(cudaGetLastError(), "prefill Q8_0 projection", error);
 }
 
@@ -342,10 +347,13 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         // Multi-token chunks use tensor cores (split-FP16, FP32 accumulate);
         // one-token forwards and short sliding chunks with several splits
         // use the FP32 CUDA-core kernel.
+#if defined(STRATA_HAS_INKLING2_TENSOR_CORES)
         if (tokens >= kMinMmaTokens && (full || shape.splits == 1)) {
             prefill_mma<<<dim3(full ? shape.splits : 1, ceil_div(tokens, kMmaTokens), kKvHeads), kMmaThreads, 0, stream>>>(
                 q, bias, keys, values, partials, position, tokens, slots, shape.splits, shape.keys_per_split, full);
-        } else {
+        } else
+#endif
+        {
             attention_splits<<<dim3(shape.splits, tokens, kKvHeads), kThreads, 0, stream>>>(
                 q, bias, keys, values, partials, position, slots, shape.splits, shape.keys_per_split, full);
         }
