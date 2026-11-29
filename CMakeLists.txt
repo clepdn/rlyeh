@@ -337,6 +337,9 @@ add_library(strata_inkling2_device STATIC
     # those bytes live here, so the format header is owned here too. Plain
     # host C++, built in CUDA and CPU-only configurations alike.
     src/models/inkling2/inkling2_kv4.cpp
+    # The cartridge layout, index and planner: host-only, so the model-free
+    # tests and the packer share exactly the code a mount runs.
+    src/models/inkling2/inkling2_cartridge.cpp
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)
@@ -627,6 +630,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_moe_grouped.cpp
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_kv4.cpp
+        tests/test_inkling2_cartridge.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp
@@ -677,6 +681,11 @@ if(BUILD_TESTING)
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     add_test(NAME strata-tests COMMAND strata-tests)
+
+    # Cartridge packer/inspector/comparator (docs/models/inkling2-cartridges.md).
+    # `pack` needs the checkpoint; `inspect` and the planning paths do not.
+    add_executable(strata-inkling2-cartridge apps/strata_inkling2_cartridge.cpp)
+    target_link_libraries(strata-inkling2-cartridge PRIVATE strata_core)
 
     add_executable(strata-inkling2-long-context tests/inkling2_long_context.cpp)
     target_link_libraries(strata-inkling2-long-context PRIVATE strata_core)
