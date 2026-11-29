@@ -78,6 +78,7 @@ LAYER_ORDER = [
     # below the models tier that is its only consumer.
     "strata_qwen4exp_device",
     "strata_flint_device",
+    "strata_inkling2_device",
     "strata_models",
     "strata_app",
 ]
@@ -123,10 +124,6 @@ HEADER_OVERRIDES = {
     "model_executor.hpp": "strata_engine",
     "lru_residency.hpp": "strata_engine",
     "quantization.hpp": "strata_platform",
-    # Header-only by construction: the cache has no flint_cache.cpp, so the
-    # same-basename rule that assigns flint_runtime.hpp/flint_checkpoint.hpp
-    # and friends leaves it unowned -- and an unowned header is not scanned.
-    "flint_cache.hpp": "strata_models",
     # model.hpp and checkpoint.hpp each have a same-basename .cpp assigned to
     # strata_models below, so neither needs an override; listed here only as
     # a note that both were checked, not assumed, given the misleading names.
@@ -141,6 +138,16 @@ LOCAL_HEADER_OVERRIDES = {
     "laguna_unicode.hpp": "strata_models",
     "flint_unicode.hpp": "strata_models",
     "executor_support.hpp": "strata_models",
+    # Host/device SiTU shared by the Inkling 2 CUDA projections and the CPU
+    # expert workers in strata_models (which sits above the device target).
+    "inkling2_situ.hpp": "strata_inkling2_device",
+    # Host-only sequence ledger and prefill/decode loop of the Inkling 2
+    # executor: no CUDA in it, so it belongs beside the executor in
+    # strata_models, not to the device target.
+    "inkling2_sequence.hpp": "strata_models",
+    # Host-only admission queue and generation thread over the slot API, for the
+    # same reason: it is executor policy, not device code.
+    "inkling2_batch.hpp": "strata_models",
 }
 
 INCLUDE_RE = re.compile(

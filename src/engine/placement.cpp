@@ -201,6 +201,7 @@ std::string_view to_string(PlacementModel model) noexcept {
         case PlacementModel::Inkling: return "inkling";
         case PlacementModel::Qwen4Exp: return "qwen4exp";
         case PlacementModel::Flint: return "flint";
+        case PlacementModel::Inkling2: return "inkling2";
     }
     return "unknown";
 }
@@ -242,6 +243,7 @@ bool parse_placement_model(std::string_view text, PlacementModel& model) noexcep
     if (text == "inkling") { model = PlacementModel::Inkling; return true; }
     if (text == "qwen4exp") { model = PlacementModel::Qwen4Exp; return true; }
     if (text == "flint") { model = PlacementModel::Flint; return true; }
+    if (text == "inkling2") { model = PlacementModel::Inkling2; return true; }
     return false;
 }
 

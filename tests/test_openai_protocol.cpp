@@ -1,8 +1,12 @@
 #include "test.hpp"
 
 #include "strata/app/openai_protocol.hpp"
+#include "strata/models/inkling2/inkling2_chat.hpp"
 
+#include <array>
 #include <span>
+#include <string_view>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -322,8 +326,9 @@ struct StreamedCalls {
 
 [[nodiscard]] StreamedCalls stream_calls(
     std::span<const strata::ChatTool> tools,
-    const std::vector<std::string>& pieces) {
-    strata::ToolCallParser parser(tools, "call_test-");
+    const std::vector<std::string>& pieces,
+    strata::ToolCallFormat format = strata::ToolCallFormat::TaggedArguments) {
+    strata::ToolCallParser parser(tools, "call_test-", false, format);
     StreamedCalls result;
     const auto take = [&](const strata::ToolCallParser::Delta& delta) {
         result.content += delta.content;
@@ -430,10 +435,14 @@ TEST_CASE("tool requests reject what this server cannot honour") {
                  R"("tools":[{"type":"function","function":{"name":"a","parameters":7}}]})",
              "object");
     rejected(std::string(head) + R"("tool_choice":"required"})",
-             "constrained");
+             "declared function");
     rejected(std::string(head) +
-                 R"("tool_choice":{"type":"function","function":{"name":"a"}}})",
-             "constrained");
+                 R"("tool_choice":{"type":"function","function":{"name":"b"}},)"
+                 R"("tools":[{"type":"function","function":{"name":"a"}}]})",
+             "not declared");
+    rejected(std::string(head) +
+                 R"("tool_choice":{"type":"function","function":{}}})",
+             "function name");
     rejected(std::string(head) +
                  R"("response_format":{"type":"json_object"},)"
                  R"("tools":[{"type":"function","function":{"name":"a"}}]})",
@@ -671,4 +680,116 @@ TEST_CASE("a truncated call keeps an incomplete string argument escaped") {
     REQUIRE(streamed.content.empty());
     REQUIRE(streamed.arguments ==
             std::vector<std::string>{R"({"text":"quote \" and )"});
+}
+
+TEST_CASE("Inkling 2 tool choice prepares the native template and preserves Flint admission") {
+    constexpr std::string_view head =
+        R"({"model":"local","messages":[{"role":"system","content":"brief"},)"
+        R"({"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"a"}},)"
+        R"({"type":"function","function":{"name":"b"}}],"tool_choice":)";
+    for (const auto& [choice, prepared_tool_count] :
+         std::array<std::pair<std::string_view, std::size_t>, 4>{{
+             {R"("auto"})", 2}, {R"("none"})", 0}, {R"("required"})", 2},
+             {R"({"type":"function","function":{"name":"b"}}})", 1}}}) {
+        strata::OpenAiChatRequest request;
+        std::string error;
+        REQUIRE(strata::parse_openai_chat_request(std::string(head) + std::string(choice),
+                                                  request, error));
+        auto flint = request;
+        REQUIRE(strata::prepare_openai_tools(strata::ToolCallFormat::TaggedArguments, flint, error)
+                != request.requires_tool_call());
+        REQUIRE(strata::prepare_openai_tools(strata::ToolCallFormat::NamedJson, request, error));
+        REQUIRE(request.generation.tools.size() == prepared_tool_count);
+        REQUIRE(request.messages.front().content == "brief");
+        REQUIRE(request.messages.back().content == "x");
+        REQUIRE(request.messages.size() == (request.requires_tool_call() ? 3U : 2U));
+        strata::Inkling2ChatOptions options;
+        options.tools = request.generation.tools;
+        const auto prompt = strata::render_inkling2_chat_prompt(request.messages, options);
+        REQUIRE(prompt.ok());
+        REQUIRE((prompt.value.find("tool_declare") != std::string::npos) == (prepared_tool_count != 0U));
+        if (prepared_tool_count == 1U) {
+            REQUIRE(prompt.value.find(R"("name":"b")") != std::string::npos);
+            REQUIRE(prompt.value.find(R"("name":"a")") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("Inkling 2 assistant calls round trip between OpenAI history and native frames") {
+    strata::OpenAiChatRequest request;
+    std::string error;
+    REQUIRE(strata::parse_openai_chat_request(
+        R"({"model":"local","tools":[{"type":"function","function":{"name":"weather"}},)"
+        R"({"type":"function","function":{"name":"now"}}],"messages":[)"
+        R"({"role":"user","content":"weather and time?"},)"
+        R"({"role":"assistant","content":null,"reasoning_content":"Need live data.","tool_calls":[)"
+        R"({"id":"a","type":"function","function":{"name":"weather",)"
+        R"("arguments":"{\"units\":\"C\",\"city\":\"Montréal\"}"}},)"
+        R"({"id":"b","type":"function","function":{"name":"now","arguments":{}}}]},)"
+        R"({"role":"tool","tool_call_id":"a","content":"17"},)"
+        R"({"role":"tool","tool_call_id":"b","content":"12:00"}]})", request, error));
+    const auto* registration = strata::find_model(strata::RuntimeModel::Inkling2);
+    REQUIRE(registration != nullptr);
+    REQUIRE(registration->tool_format == strata::ToolCallFormat::NamedJson);
+    strata::Inkling2ChatOptions options;
+    options.tools = request.generation.tools;
+    const auto rendered = strata::render_inkling2_chat_prompt(request.messages, options);
+    REQUIRE(rendered.ok());
+    constexpr std::string_view turn =
+        "<|message_model|><|content_thinking|>Need live data.<|end_message|>"
+        R"(<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":"Montréal","units":"C"}}<|end_message|>)"
+        R"(<|message_model|>now<|content_invoke_tool_json|>{"name":"now","args":{}}<|end_message|>)";
+    REQUIRE(rendered.value.find(turn) != std::string::npos);
+    REQUIRE(rendered.value.ends_with(
+        "<|content_model_end_sampling|><|message_tool|>weather<|content_text|>17<|end_message|>"
+        "<|message_tool|>now<|content_text|>12:00<|end_message|>"));
+    const auto full = strata::split_reasoning(registration->reasoning, turn);
+    REQUIRE(full.reasoning == "Need live data.");
+    std::vector<std::string> characters;
+    for (const auto c : full.content) characters.emplace_back(1, c);
+    const auto streamed = stream_calls(options.tools, characters, registration->tool_format);
+    REQUIRE(streamed.content.empty());
+    REQUIRE(streamed.completed == 2U);
+    REQUIRE(streamed.names == (std::vector<std::string>{"weather", "now"}));
+    REQUIRE(streamed.ids == (std::vector<std::string>{"call_test-0", "call_test-1"}));
+    REQUIRE(streamed.arguments == (std::vector<std::string>{
+        R"({"city":"Montréal","units":"C"})", "{}"}));
+    strata::ToolCallParser whole(options.tools, "call_test-", true, registration->tool_format);
+    const auto parsed = whole.consume(full.content);
+    REQUIRE(parsed.content.empty());
+    REQUIRE(parsed.invalid_arguments == 0U);
+    REQUIRE(whole.calls().size() == 2U);
+    REQUIRE(whole.calls()[0].arguments == streamed.arguments[0]);
+    REQUIRE(whole.calls()[1].arguments == streamed.arguments[1]);
+    REQUIRE(whole.finish().empty());
+}
+
+TEST_CASE("Inkling 2 keeps malformed argument text and does not commit broken frames") {
+    constexpr auto format = strata::ToolCallFormat::NamedJson;
+    const std::vector<strata::ChatTool> tools{tool("weather", "")};
+    strata::ToolCallParser parser(tools, "call_test-", false, format);
+    const auto before = parser.consume(
+        R"(<|message_model|><|content_text|>Answer < 24<|end_message|>)"
+        R"(<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{city:Paris}}<|end_)");
+    REQUIRE(before.content == "Answer < 24");
+    REQUIRE(before.starts.empty());
+    REQUIRE(parser.calls().empty());
+    const auto invalid = parser.consume("message|>");
+    REQUIRE(invalid.starts.size() == 1U);
+    REQUIRE(invalid.invalid_arguments == 1U);
+    REQUIRE(invalid.completed_calls == 1U);
+    REQUIRE(invalid.arguments[0].text == "{city:Paris}");
+    REQUIRE(parser.calls()[0].arguments == "{city:Paris}");
+    const auto missing_brace = parser.consume(
+        R"(<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":"Paris"}<|end_message|>)");
+    REQUIRE(missing_brace.invalid_arguments == 1U);
+    REQUIRE(missing_brace.arguments[0].text == R"({"city":"Paris"})");
+    constexpr std::string_view mismatch =
+        R"(<|message_model|>weather<|content_invoke_tool_json|>{"name":"now","args":{}}<|end_message|>)";
+    REQUIRE(parser.consume(mismatch).content == mismatch);
+    constexpr std::string_view truncated =
+        R"(<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{)";
+    REQUIRE(parser.consume(truncated).empty());
+    REQUIRE(parser.finish().content == truncated);
+    REQUIRE(parser.calls().size() == 2U);
 }

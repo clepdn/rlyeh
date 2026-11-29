@@ -36,6 +36,8 @@
 
 namespace strata {
 
+class ModelTokenizer;
+
 enum class RuntimeModel : std::uint8_t {
     Glm52,
     Glm53,
@@ -46,6 +48,7 @@ enum class RuntimeModel : std::uint8_t {
     Inkling,
     Qwen4Exp,
     Flint,
+    Inkling2,
 };
 
 struct RuntimeConfig {
@@ -85,6 +88,11 @@ struct RuntimeConfig {
     // layer-major and its rows are grouped by expert, so one weight traversal
     // serves the whole page; 1 restores row-at-a-time prompt processing.
     std::uint32_t prefill_page_tokens{};
+    // Independent sequence slots a runtime that can hold several may keep. Each
+    // slot serves one request at a time, so this is how many requests a
+    // continuous-batching model advances together; 1 keeps the single-sequence
+    // path every earlier build ran. Models without a slot table ignore it.
+    std::uint32_t batch_slots{1};
     // Routed-expert tier: a plan produced by the offline experiment planner,
     // VRAM each rank device spends holding its slice of it. The bytes come out
     // of the centralized prefill expert cache, which decode never reads.
@@ -146,7 +154,7 @@ struct GenerationOptions {
     // reasoning off, and the lowest budget still reasons.
     std::string reasoning_effort;
     // Functions the request offers the model. Only a model whose registration
-    // sets `accepts_tools` renders them; the server rejects tools for the rest.
+    // declares a tool format renders them; the server rejects tools for the rest.
     std::vector<ChatTool> tools;
 };
 
@@ -205,7 +213,14 @@ public:
 
     // Image parts in a chat message are rejected above unless this is true.
     [[nodiscard]] virtual bool accepts_images() const noexcept { return false; }
+
+    // Optional checkpoint-owned tokenizer for transport endpoints. The
+    // executor owns it for the lifetime of the loaded session.
+    [[nodiscard]] virtual const ModelTokenizer* transport_tokenizer() const noexcept { return nullptr; }
 };
+
+// Tool response syntax emitted by the native chat template.
+enum class ToolCallFormat : std::uint8_t { None, TaggedArguments, NamedJson };
 
 struct ModelRegistration {
     RuntimeModel model{};
@@ -233,7 +248,9 @@ struct ModelRegistration {
     std::unique_ptr<ModelExecutor> (*make)(){};
     // Whether the model's chat template renders `GenerationOptions::tools` and
     // assistant tool calls, and its output carries calls the server can parse.
-    bool accepts_tools{};
+    ToolCallFormat tool_format{ToolCallFormat::None};
+    // The model path is a GGUF file rather than a checkpoint directory.
+    bool model_path_is_gguf{};
 };
 
 // Registers a model. Call once per model, from that model's own translation

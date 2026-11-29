@@ -112,3 +112,22 @@ made-up-option = yes
     REQUIRE(joined.find("duplicate option 'temperature'") != std::string::npos);
     REQUIRE(joined.find("unknown option 'made-up-option'") != std::string::npos);
 }
+
+TEST_CASE("model catalog accepts a GGUF file for Inkling 2, not a directory") {
+    CatalogFixture fixture;
+    const auto gguf = fixture.root / "models" / "mini.gguf";
+    std::ofstream(gguf) << "path check only";
+    const auto file = fixture.write(R"(
+version = 1
+[inkling-mini]
+model = models/mini.gguf
+model-type = inkling2
+)");
+    const auto catalog = strata::load_model_catalog(file.string());
+    REQUIRE(catalog.ok());
+    REQUIRE(catalog.value.models.size() == 1);
+    REQUIRE(catalog.value.models.front().model_directory == gguf.string());
+    std::filesystem::remove(gguf);
+    std::filesystem::create_directory(gguf);
+    REQUIRE(!strata::load_model_catalog(file.string()).ok());
+}

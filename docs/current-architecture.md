@@ -14,8 +14,9 @@ strata_platform   result/types, safetensors and shard I/O, json, numerics,
                   diagnostics, the FlashAttention request contract
 strata_device     the CUDA backend, or its error-returning stub
 strata_kernels    CPU reference kernels (Q4, INT4 group-128, attention)
-strata_engine     placement solver and cache, residency, sampling, chat and
-                  session support, the model registry
+strata_engine     placement solver and cache, residency, the tiered
+                  routed-expert cache, sampling, chat and session support,
+                  the model registry
 strata_models     nine models, one directory each, plus the shared checkpoint
                   reader, tokenizer and placement inventories
 strata_app        RuntimeSession and the OpenAI protocol
@@ -120,10 +121,15 @@ token-at-a-time path and defaults off pending measurement.
 
 Flint performs token-serial prefill and decode with a BF16 resident spine and
 BF16 KV. Routed experts stream through bounded pinned-RAM and VRAM caches from
-the original Safetensors shards, using aligned direct reads where supported.
-Routing is exact by default; optional protected resident-expert substitution
-changes decode routes only, with the approximation and cache counters printed
-explicitly. See [operator controls](cli.md#flint-expert-offloading).
+the original Safetensors shards or the NVFP4 GGUF, using aligned direct reads
+where supported. Which expert lives in which tier is decided by the engine's
+model-neutral tiered expert cache (`strata/engine/expert_tiers.hpp`, see
+[expert-tiers.md](expert-tiers.md)), which supports per-layer expert counts,
+per-class record formats and layers that run several passes per token; Flint
+is its only consumer today. Routing is exact by default; optional protected
+resident-expert substitution changes decode routes only, with the
+approximation and cache counters printed explicitly. See
+[operator controls](cli.md#flint-expert-offloading).
 
 Each executor performs its own exact attention, router, shared-expert,
 routed-expert, residual and cache-state transitions. They share lifecycle,

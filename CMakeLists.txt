@@ -25,18 +25,43 @@ set(STRATA_NCCL_INCLUDE_DIR "" CACHE PATH
 set(STRATA_NCCL_LIBRARY "" CACHE FILEPATH
     "NCCL shared library used by the rank-local decode topology")
 
+# Inkling 2 can use Turing CUDA while leaving the shared SM86/SM120 backend off.
+option(STRATA_ENABLE_INKLING2_CUDA "Build the Inkling 2 CUDA kernels" ON)
+# Validation-only: admit a pre-SM75 device (Pascal GTX 1080, SM61) that the
+# shipping build rejects. Every CUDA kernel compiles for sm_61 unchanged, so
+# this turns a Pascal box into a way to run the CUDA unit tests and small
+# prompts; it is not a supported deployment target and is off by default.
+option(STRATA_CUDA_ALLOW_PRE_SM75 "Admit pre-SM75 CUDA devices for local validation" OFF)
+set(STRATA_INKLING2_CUDA_ARCHITECTURES "75" CACHE STRING
+    "CUDA architectures for the Inkling 2 kernels")
 include(CheckLanguage)
-if(STRATA_ENABLE_CUDA)
+if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_INKLING2_CUDA)
     check_language(CUDA)
 endif()
 
-if(STRATA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
+if(CMAKE_CUDA_COMPILER AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_INKLING2_CUDA))
     enable_language(CUDA)
+    set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cuda/ggml_quant_device.cu)
+else()
+    set(STRATA_GGML_QUANT_DEVICE_SOURCE kernels/cpu/ggml_quant_device.cpp)
+endif()
+if(STRATA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     set(STRATA_CUDA_SOURCE kernels/cuda/backend.cu)
     set(STRATA_HAS_CUDA ON)
 else()
     set(STRATA_CUDA_SOURCE src/platform/cuda_backend_stub.cpp)
     set(STRATA_HAS_CUDA OFF)
+endif()
+if(STRATA_ENABLE_INKLING2_CUDA AND CMAKE_CUDA_COMPILER)
+    set(STRATA_HAS_INKLING2_CUDA ON)
+    set(CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES "")
+    set(CMAKE_CUDA_IMPLICIT_LINK_LIBRARIES "")
+    find_package(Threads REQUIRED)
+else()
+    set(STRATA_HAS_INKLING2_CUDA OFF)
+endif()
+if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+    find_package(CUDAToolkit REQUIRED)
 endif()
 
 # Strata is an application, not a C++ SDK. The headers under include/strata
@@ -100,12 +125,40 @@ add_library(strata_kernels STATIC
     kernels/cpu/q4_reference.cpp
     kernels/cpu/glm_int4.cpp
     kernels/cpu/attention_reference.cpp
+    kernels/cpu/ggml_half.cpp
+    kernels/cpu/ggml_q8_0.cpp
+    kernels/cpu/ggml_q5_k.cpp
+    ${STRATA_GGML_QUANT_DEVICE_SOURCE}
 )
 target_include_directories(strata_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_kernels PUBLIC strata_device)
+# Q5_K decode uses the same separately rounded weight expression as ggml.
+set_source_files_properties(kernels/cpu/ggml_q5_k.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+    target_compile_definitions(strata_kernels PUBLIC STRATA_HAS_GGML_CUDA=1)
+    # Leave the shared backend and Marlin unchanged. The quantized GGML
+    # projections belong to strata_kernels in either CUDA profile.
+    set_target_properties(strata_kernels PROPERTIES CUDA_ARCHITECTURES 75 CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY None)
+    if(STRATA_CUDA_ALLOW_PRE_SM75)
+        # Validation-only: the shared quant kernels need SM61 code too, or a
+        # Pascal device fails with "no kernel image is available for execution".
+        set_property(TARGET strata_kernels PROPERTY CUDA_ARCHITECTURES 75 61)
+    endif()
+    if(STRATA_HAS_INKLING2_CUDA AND NOT STRATA_HAS_CUDA)
+        target_link_libraries(strata_kernels PUBLIC
+            "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    endif()
+else()
+    target_compile_definitions(strata_kernels PUBLIC STRATA_HAS_GGML_CUDA=0)
+endif()
 
 add_library(strata_engine STATIC
     src/engine/chat_protocol.cpp
+    src/engine/expert_record.cpp
+    src/engine/expert_substitution.cpp
+    src/engine/expert_frequency.cpp
+    src/engine/expert_tiers.cpp
     src/engine/load_report.cpp
     src/engine/placement.cpp
     src/engine/placement_cache.cpp
@@ -161,6 +214,15 @@ add_library(strata_models STATIC
     src/models/inkling/inkling_checkpoint.cpp
     src/models/inkling/inkling_device.cpp
     src/models/inkling/inkling_runtime.cpp
+    src/models/inkling2/inkling2_checkpoint.cpp
+    src/models/inkling2/inkling2_runtime.cpp
+    src/models/inkling2/inkling2_executor.cpp
+    src/models/inkling2/inkling2_tokenizer.cpp
+    src/models/inkling2/inkling2_chat.cpp
+    src/models/inkling2/inkling2_reference.cpp
+    src/models/inkling2/inkling2_cpu_experts.cpp
+    src/models/inkling2/inkling2_cpu_workers.cpp
+    src/models/inkling2/inkling2_prefill_span.cpp
     src/models/deepseek/deepseek_manifest.cpp
     src/models/deepseek/deepseek_kv_cache.cpp
     src/models/deepseek/deepseek_attention_kv.cpp
@@ -181,6 +243,8 @@ add_library(strata_models STATIC
     src/models/glm52/checkpoint.cpp
     kernels/cpu/deepseek_fp4_expert.cpp
 )
+set_source_files_properties(src/models/inkling2/inkling2_cpu_experts.cpp
+    PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 target_include_directories(strata_models PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_models PUBLIC strata_engine)
 
@@ -254,9 +318,83 @@ else()
     target_sources(strata_models PRIVATE src/models/flint/flint_device_stub.cpp)
 endif()
 
+if(STRATA_HAS_INKLING2_CUDA)
+    set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device.cu)
+    set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe.cu)
+    set(STRATA_INKLING2_MOE_GROUPED_SOURCE src/models/inkling2/inkling2_moe_grouped.cu)
+    set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention.cu)
+else()
+    set(STRATA_INKLING2_RUNTIME_SOURCE src/models/inkling2/inkling2_runtime_device_stub.cpp)
+    set(STRATA_INKLING2_MOE_SOURCE src/models/inkling2/inkling2_moe_stub.cpp)
+    set(STRATA_INKLING2_ATTENTION_SOURCE src/models/inkling2/inkling2_attention_stub.cpp)
+endif()
+add_library(strata_inkling2_device STATIC
+    ${STRATA_INKLING2_RUNTIME_SOURCE}
+    ${STRATA_INKLING2_MOE_SOURCE}
+    ${STRATA_INKLING2_MOE_GROUPED_SOURCE}
+    ${STRATA_INKLING2_ATTENTION_SOURCE}
+    # The four-bit KV format and its host oracle: the kernels that produce
+    # those bytes live here, so the format header is owned here too. Plain
+    # host C++, built in CUDA and CPU-only configurations alike.
+    src/models/inkling2/inkling2_kv4.cpp
+)
+target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(STRATA_HAS_INKLING2_CUDA)
+    set_target_properties(strata_inkling2_device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_RUNTIME_LIBRARY None
+        POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(strata_inkling2_device PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+    if(STRATA_CUDA_ALLOW_PRE_SM75)
+        target_compile_definitions(strata_inkling2_device PRIVATE STRATA_CUDA_ALLOW_PRE_SM75=1)
+        target_compile_definitions(strata_kernels PRIVATE STRATA_CUDA_ALLOW_PRE_SM75=1)
+    endif()
+    # The prefill tensor-core kernels (mma.sync m16n8k8) need SM75. A target
+    # without one compiles the FP32 CUDA-core prefill kernels instead, which is
+    # what makes the SM61 validation build (STRATA_CUDA_ALLOW_PRE_SM75) work.
+    set(STRATA_INKLING2_TENSOR_CORES OFF)
+    foreach(arch ${STRATA_INKLING2_CUDA_ARCHITECTURES})
+        if(arch GREATER_EQUAL 75)
+            set(STRATA_INKLING2_TENSOR_CORES ON)
+        endif()
+    endforeach()
+    if(STRATA_INKLING2_TENSOR_CORES)
+        target_compile_definitions(strata_inkling2_device PRIVATE STRATA_HAS_INKLING2_TENSOR_CORES=1)
+    endif()
+    target_link_libraries(strata_inkling2_device PUBLIC
+        "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata_inkling2_device INTERFACE "${CUDAToolkit_LIBRARY_DIR}")
+    target_link_libraries(strata_inkling2_device PUBLIC strata_kernels)
+    target_compile_definitions(strata_inkling2_device INTERFACE STRATA_HAS_INKLING2_ATTENTION_CUDA=1)
+endif()
+target_link_libraries(strata_models PUBLIC strata_inkling2_device)
+
+if(STRATA_HAS_INKLING2_CUDA)
+    # Standalone check of the opt-in four-bit KV format. It uses no tensor
+    # cores, so it is also runnable in an SM61 fallback build; the attention
+    # kernels themselves still require SM75 at run time.
+    add_executable(strata-inkling2-kv4-device
+        tests/cuda/inkling2_kv4_device.cu
+        src/models/inkling2/inkling2_kv4.cpp
+    )
+    target_include_directories(strata-inkling2-kv4-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(strata-inkling2-kv4-device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata-inkling2-kv4-device PRIVATE
+        strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata-inkling2-kv4-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
+    add_test(NAME strata-inkling2-kv4-device COMMAND strata-inkling2-kv4-device)
+endif()
+
 add_library(strata_app STATIC
     src/app/runtime.cpp
     src/app/openai_protocol.cpp
+    src/app/openai_named_json.cpp
     src/app/model_catalog.cpp
 )
 target_include_directories(strata_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -324,6 +462,7 @@ target_link_libraries(strata-glm53-attnbench PRIVATE strata_core)
 if(STRATA_HAS_CUDA)
     find_package(CUDAToolkit REQUIRED)
     target_link_libraries(strata_device PUBLIC CUDA::cublas)
+    target_link_libraries(strata_kernels PUBLIC CUDA::cudart)
 
     if(STRATA_ENABLE_NCCL)
         # NCCL is rarely installed system-wide. In practice it arrives with the
@@ -458,6 +597,8 @@ if(BUILD_TESTING)
         tests/test_compressed_tensors.cpp
         tests/test_cuda_backend.cpp
         tests/test_deepseek_expert_residency.cpp
+        tests/test_expert_frequency.cpp
+        tests/test_expert_tiers.cpp
         tests/test_fp4_decode.cpp
         tests/test_glm52_ops.cpp
         tests/test_load_report.cpp
@@ -480,7 +621,20 @@ if(BUILD_TESTING)
         tests/test_laguna_checkpoint.cpp
         tests/test_inkling_ops.cpp
         tests/test_inkling_checkpoint.cpp
+        tests/test_inkling2_checkpoint.cpp
+        tests/test_inkling2_moe.cpp
+        tests/test_inkling2_cpu_experts.cpp
+        tests/test_inkling2_moe_grouped.cpp
+        tests/test_inkling2_attention.cpp
+        tests/test_inkling2_kv4.cpp
+        tests/test_inkling2_runtime.cpp
+        tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp
+        tests/test_inkling2_tokenizer.cpp
+        tests/test_inkling2_reference.cpp
+        tests/test_inkling2_prefix.cpp
+        tests/test_inkling2_batch_host.cpp
+        tests/test_inkling2_batch.cpp
         tests/test_qwen4exp.cpp
         tests/test_flint_device.cpp
         tests/test_flint.cpp
@@ -488,6 +642,7 @@ if(BUILD_TESTING)
         tests/test_flint_cpu_experts.cpp
         tests/test_flint_gguf.cpp
         tests/test_gguf.cpp
+        tests/test_ggml_quant.cpp
         tests/test_deepseek_manifest.cpp
         tests/test_deepseek_rank_shard.cpp
         tests/test_deepseek_rank_local_topology.cpp
@@ -512,11 +667,30 @@ if(BUILD_TESTING)
         tests/test_tokenizer.cpp
         tests/test_worker_pool.cpp
     )
+    set_source_files_properties(tests/test_ggml_quant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+    if(STRATA_HAS_CUDA OR STRATA_HAS_INKLING2_CUDA)
+        target_include_directories(strata-tests SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    endif()
     target_link_libraries(strata-tests PRIVATE strata_core)
+    target_compile_definitions(strata-tests PRIVATE STRATA_HAS_INKLING2_CUDA=$<BOOL:${STRATA_HAS_INKLING2_CUDA}>)
     target_compile_definitions(strata-tests PRIVATE
         STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     add_test(NAME strata-tests COMMAND strata-tests)
+
+    add_executable(strata-inkling2-long-context tests/inkling2_long_context.cpp)
+    target_link_libraries(strata-inkling2-long-context PRIVATE strata_core)
+    foreach(mode gpu-3k gpu-10k gpu-32k fp32 llamacpp)
+        add_test(NAME strata-inkling2-long-${mode} COMMAND strata-inkling2-long-context ${mode})
+        if(mode MATCHES "^gpu-")
+            set(long_timeout 1800)
+        else()
+            set(long_timeout 43200)
+        endif()
+        set_tests_properties(strata-inkling2-long-${mode} PROPERTIES
+            LABELS "inkling2-long" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${long_timeout})
+    endforeach()
+
     add_executable(strata-router-test-child tests/router_test_child.cpp)
     add_test(
         NAME strata-router-smoke

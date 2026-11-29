@@ -1,7 +1,9 @@
 #include "test.hpp"
 
+#include "strata/engine/expert_record.hpp"
+#include "strata/engine/expert_substitution.hpp"
+#include "strata/engine/expert_tiers.hpp"
 #include "strata/models/common/tokenizer.hpp"
-#include "strata/models/flint/flint_cache.hpp"
 #include "strata/models/flint/flint_checkpoint.hpp"
 #include "strata/models/flint/flint_device.hpp"
 #include "strata/models/flint/flint_routing.hpp"
@@ -11,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -231,50 +234,90 @@ TEST_CASE("flint: substitution mode parsing and eligibility") {
     REQUIRE(strata::flint::parse_substitution_mode("vram").value == SubstitutionMode::Vram);
     REQUIRE(!strata::flint::parse_substitution_mode("SSD").ok());
     REQUIRE(!strata::flint::parse_substitution_mode("").ok());
-    REQUIRE(!strata::flint::substitution_eligible(SubstitutionMode::Off, ResidencyTier::Vram));
-    REQUIRE(strata::flint::substitution_eligible(SubstitutionMode::Ssd, ResidencyTier::Ram));
-    REQUIRE(strata::flint::substitution_eligible(SubstitutionMode::Ssd, ResidencyTier::Vram));
-    REQUIRE(!strata::flint::substitution_eligible(SubstitutionMode::Ssd, ResidencyTier::None));
-    REQUIRE(!strata::flint::substitution_eligible(SubstitutionMode::Vram, ResidencyTier::Ram));
-    REQUIRE(strata::flint::substitution_eligible(SubstitutionMode::Vram, ResidencyTier::Vram));
+    REQUIRE(!strata::expert_substitution_eligible(SubstitutionMode::Off, ResidencyTier::Vram));
+    REQUIRE(strata::expert_substitution_eligible(SubstitutionMode::Ssd, ResidencyTier::Ram));
+    REQUIRE(strata::expert_substitution_eligible(SubstitutionMode::Ssd, ResidencyTier::Vram));
+    REQUIRE(!strata::expert_substitution_eligible(SubstitutionMode::Ssd, ResidencyTier::None));
+    REQUIRE(!strata::expert_substitution_eligible(SubstitutionMode::Vram, ResidencyTier::Ram));
+    REQUIRE(strata::expert_substitution_eligible(SubstitutionMode::Vram, ResidencyTier::Vram));
 }
 
+// Flint's tier geometry on the engine cache: `count` layers, the listed ones
+// routed with 256 experts selecting six, one record class, one pass.
+namespace {
+
+std::vector<strata::ExpertLayerSpec> flint_tier_layers(std::size_t count,
+                                                       std::initializer_list<int> routed) {
+    std::vector<strata::ExpertLayerSpec> layers(count);
+    for (const int layer : routed)
+        layers[static_cast<std::size_t>(layer)] = strata::ExpertLayerSpec{
+            strata::flint::kFlintExpertLimit, strata::flint::kFlintTopK, 0U, 1U};
+    return layers;
+}
+
+std::vector<strata::ExpertLayerSpec> flint_moe_layers(std::size_t moe_layers) {
+    return std::vector<strata::ExpertLayerSpec>(
+        moe_layers, strata::ExpertLayerSpec{strata::flint::kFlintExpertLimit,
+                                            strata::flint::kFlintTopK, 0U, 1U});
+}
+
+void configure_flint_tiers(strata::ExpertTierCache& tiers, std::size_t vram_slots,
+                           std::size_t ram_slots,
+                           const std::vector<strata::ExpertLayerSpec>& layers) {
+    const strata::ExpertTierClassConfig config{vram_slots, ram_slots, {}};
+    REQUIRE(tiers.configure(layers, std::span<const strata::ExpertTierClassConfig>(&config, 1)).ok());
+}
+
+}  // namespace
+
 TEST_CASE("flint: expert cache plan reserves streaming slots and per-layer quotas") {
-    const auto small = strata::flint::FlintExpertCache::plan(16, 3, 6);
-    REQUIRE(small.resident_per_layer == 3U);
+    const auto small = strata::plan_expert_tier_layout(16, flint_moe_layers(3), 0);
+    REQUIRE(small.quota_of(0) == 3U);
     REQUIRE(small.stream_slots == 7U);
     REQUIRE(small.total_slots == 16U);
-    const auto real = strata::flint::FlintExpertCache::plan(195, 47, 6);
-    REQUIRE(real.resident_per_layer == 4U);
+    const auto real = strata::plan_expert_tier_layout(195, flint_moe_layers(47), 0);
+    REQUIRE(real.quota_of(0) == 4U);
     REQUIRE(real.stream_slots == 7U);
-    REQUIRE(real.resident_per_layer * 47U + real.stream_slots == 195U);
-    const auto no_resident = strata::flint::FlintExpertCache::plan(12, 47, 6);
-    REQUIRE(no_resident.resident_per_layer == 0U);
+    REQUIRE(real.resident_total() + real.stream_slots == 195U);
+    const auto no_resident = strata::plan_expert_tier_layout(12, flint_moe_layers(47), 0);
+    REQUIRE(no_resident.quota_of(0) == 0U);
     REQUIRE(no_resident.stream_slots == 12U);
 }
 
 TEST_CASE("flint: the ~2,400-slot NVFP4 arena keeps every selected rank resident") {
     // 2,400 slots of 1,769,472-byte NVFP4 records is ~4.05 GiB of the 8 GiB
-    // card next to the ~1.5 GiB spine.
-    const auto layout = strata::flint::FlintExpertCache::plan(2400, 47, 6);
-    REQUIRE(layout.resident_per_layer == 50U);
-    REQUIRE(layout.resident_per_layer * 47U + layout.stream_slots == 2400U);
+    // card next to the ~1.5 GiB spine. Planned over the checkpoint's own
+    // geometry: 49 layers, the first two dense.
+    const auto config = strata::flint::parse_flint_config_text(make_config_json());
+    REQUIRE(config.ok());
+    const auto layers = strata::flint::flint_expert_layers(config.value);
+    REQUIRE(layers.size() == 49U);
+    REQUIRE(!layers[0].routed());
+    REQUIRE(!layers[1].routed());
+    REQUIRE(layers[2].experts == 256U);
+    REQUIRE(layers[2].selected == strata::flint::kFlintTopK);
+    REQUIRE(layers[2].passes_per_token == 1U);
+    const auto layout = strata::plan_expert_tier_layout(2400, layers, 0);
+    REQUIRE(layout.quota_of(2) == 50U);
+    REQUIRE(layout.quota_of(0) == 0U);
+    REQUIRE(layout.resident_total() + layout.stream_slots == 2400U);
     REQUIRE(layout.stream_slots == 50U);
-    REQUIRE(layout.resident_per_layer >= strata::flint::kFlintTopK);
+    REQUIRE(layout.quota_of(48) >= strata::flint::kFlintTopK);
     // The quota is bounded by the 256 expert ids of a layer, never by top-k.
-    const auto capped = strata::flint::FlintExpertCache::plan(47U * 300U + 6U, 47, 6);
-    REQUIRE(capped.resident_per_layer == strata::flint::kFlintExpertLimit);
-    REQUIRE(capped.resident_per_layer * 47U + capped.stream_slots == 47U * 300U + 6U);
+    const auto capped = strata::plan_expert_tier_layout(47U * 300U + 6U, layers, 0);
+    REQUIRE(capped.quota_of(2) == strata::flint::kFlintExpertLimit);
+    REQUIRE(capped.resident_total() + capped.stream_slots == 47U * 300U + 6U);
 }
 
 TEST_CASE("flint: partitioned vram cache keeps resident experts across tokens") {
-    const auto layout = strata::flint::FlintExpertCache::plan(16, 3, 6);
-    strata::flint::FlintExpertCache cache;
-    cache.configure(layout, 3, {0, 1, 2});
+    const auto layers = flint_moe_layers(3);
+    const auto layout = strata::plan_expert_tier_layout(16, layers, 0);
+    strata::ExpertVramPartition cache;
+    cache.configure(layout, layers, strata::expert_key_space(layers));
     std::uint32_t hits = 0;
     for (int token = 0; token < 4; ++token) {
         for (int layer = 0; layer < 3; ++layer) {
-            cache.begin_layer(layer);
+            cache.begin_pass(layer);
             for (std::uint32_t rank = 0; rank < 6U; ++rank) {
                 const std::uint32_t base = static_cast<std::uint32_t>(layer * 10);
                 // Ranks 0..2 are stable per layer; 3..5 vary by token.
@@ -301,17 +344,18 @@ TEST_CASE("flint: partitioned vram cache keeps resident experts across tokens") 
 }
 
 TEST_CASE("flint: expert cache admission is rank-aware and protects selected residents") {
-    const auto layout = strata::flint::FlintExpertCache::plan(16, 3, 6);
-    strata::flint::FlintExpertCache cache;
-    cache.configure(layout, 3, {0, 1, 2});
-    cache.begin_layer(0);
+    const auto layers = flint_moe_layers(3);
+    const auto layout = strata::plan_expert_tier_layout(16, layers, 0);
+    strata::ExpertVramPartition cache;
+    cache.configure(layout, layers, strata::expert_key_space(layers));
+    cache.begin_pass(0);
     for (std::uint32_t rank = 0; rank < 6U; ++rank) {
         const std::uint32_t expert = 10U + rank;
         REQUIRE(cache.find_hit(0, expert).slot < 0);
         const auto admitted = cache.admit(0, expert, rank);
         REQUIRE(admitted.slot >= 0);
         // Three layers * three resident slots = 9; the stream starts there.
-        if (rank < layout.resident_per_layer) {
+        if (rank < layout.quota_of(0)) {
             REQUIRE(admitted.slot < 9);
             REQUIRE(admitted.quota);
         } else {
@@ -319,84 +363,55 @@ TEST_CASE("flint: expert cache admission is rank-aware and protects selected res
             REQUIRE(!admitted.quota);
         }
     }
-    cache.begin_layer(0);
-    for (std::uint32_t rank = 0; rank < layout.resident_per_layer; ++rank) {
+    cache.begin_pass(0);
+    for (std::uint32_t rank = 0; rank < layout.quota_of(0); ++rank) {
         REQUIRE(cache.find_hit(0, 10U + rank).slot >= 0);
         REQUIRE(cache.resident(0, 10U + rank));
     }
 }
 
 TEST_CASE("flint: expert cache reports quota victims in the global key space") {
-    const auto layout = strata::flint::FlintExpertCache::plan(10, 1, 6);
-    REQUIRE(layout.resident_per_layer == 4U);
-    strata::flint::FlintExpertCache cache;
     // Layer 2: a bare expert id and the RAM key (layer*256 + expert) differ,
     // which is exactly the bug that made every demotion unreachable in RAM.
     constexpr int layer = 2;
-    cache.configure(layout, 3, {layer});
-    cache.begin_layer(layer);
+    const auto layers = flint_tier_layers(3, {layer});
+    const auto layout = strata::plan_expert_tier_layout(10, layers, 0);
+    REQUIRE(layout.quota_of(layer) == 4U);
+    strata::ExpertVramPartition cache;
+    const auto keys = strata::expert_key_space(layers);
+    REQUIRE(keys.stride() == strata::flint::kFlintExpertLimit);
+    cache.configure(layout, layers, keys);
+    cache.begin_pass(layer);
     for (std::uint32_t rank = 0; rank < 4U; ++rank)
         REQUIRE(cache.admit(layer, rank, rank).slot >= 0);
-    cache.begin_layer(layer);
+    cache.begin_pass(layer);
     // A full quota reports the evicted expert for every admission.
     for (std::uint32_t rank = 0; rank < 4U; ++rank) {
         const auto admitted = cache.admit(layer, 100U + rank, rank);
         REQUIRE(admitted.quota);
         REQUIRE(admitted.victim_quota);
-        REQUIRE(admitted.victim ==
-                static_cast<std::int64_t>(layer) * strata::flint::kFlintCacheStreamStride +
-                    static_cast<std::int64_t>(rank));
+        REQUIRE(admitted.victim == static_cast<std::int64_t>(layer) * 256 +
+                                       static_cast<std::int64_t>(rank));
     }
     // Streaming evictions are transient: they are reported but not demoted.
-    cache.begin_layer(layer);
+    cache.begin_pass(layer);
     for (std::uint32_t rank = 4U; rank < 6U; ++rank) {
         REQUIRE(cache.admit(layer, 200U + rank, rank).slot >= 0);
-        cache.begin_layer(layer);
+        cache.begin_pass(layer);
     }
     const auto streamed = cache.admit(layer, 210U, 4U);
     REQUIRE(!streamed.quota);
     REQUIRE(!streamed.victim_quota);
 }
 
-TEST_CASE("flint: expert slot LRU erase frees a slot for streaming") {
-    strata::flint::ExpertSlotLru lru;
-    lru.reset(2);
-    const auto first = lru.acquire(10);
-    const auto second = lru.acquire(20);
-    REQUIRE(first.slot >= 0);
-    REQUIRE(second.slot >= 0);
-    REQUIRE(first.victim < 0);
-    REQUIRE(lru.find(10) >= 0);
-    REQUIRE(lru.erase(10));
-    REQUIRE(lru.find(10) < 0);
-    const auto third = lru.acquire(30);
-    REQUIRE(third.slot >= 0);
-    REQUIRE(lru.find(20) >= 0);
-    REQUIRE(lru.find(30) >= 0);
-}
-
-TEST_CASE("flint: expert slot LRU skips protected keys when evicting") {
-    strata::flint::ExpertSlotLru lru;
-    lru.reset(3);
-    REQUIRE(lru.acquire(1).slot >= 0);
-    REQUIRE(lru.acquire(2).slot >= 0);
-    REQUIRE(lru.acquire(3).slot >= 0);
-    // Key 1 is the LRU but it is a protected upload source.
-    const std::int64_t protected_keys[1] = {1};
-    const auto acquired = lru.acquire(4, protected_keys);
-    REQUIRE(acquired.slot >= 0);
-    REQUIRE(acquired.victim == 2);
-    REQUIRE(lru.find(1) >= 0);
-    REQUIRE(lru.find(4) >= 0);
-}
-
 TEST_CASE("flint: expert cache residency is visible before admission") {
-    const auto layout = strata::flint::FlintExpertCache::plan(16, 3, 6);
-    strata::flint::FlintExpertCache cache;
-    cache.configure(layout, 3, {0, 1, 2});
+    const auto layers = flint_moe_layers(3);
+    const auto layout = strata::plan_expert_tier_layout(16, layers, 0);
+    strata::ExpertVramPartition cache;
+    cache.configure(layout, layers, strata::expert_key_space(layers));
     REQUIRE(!cache.resident(0, 42U));
     REQUIRE(cache.slot_of(0, 42U) < 0);
-    cache.begin_layer(0);
+    cache.begin_pass(0);
     const auto admitted = cache.admit(0, 42U, 0U);
     REQUIRE(admitted.slot >= 0);
     REQUIRE(cache.resident(0, 42U));
@@ -415,17 +430,18 @@ namespace {
 constexpr int kTierLayer = 2;
 
 struct TierFixture {
-    strata::flint::FlintExpertTiers tiers;
-    TierFixture() { tiers.configure(10, 12, 3, 6, {kTierLayer}); }
+    strata::ExpertTierCache tiers;
+    strata::ExpertTierCache::Placement placement;
+    TierFixture() { configure_flint_tiers(tiers, 10, 12, flint_tier_layers(3, {kTierLayer})); }
 
-    strata::flint::FlintExpertTiers::Placement run(std::uint32_t base) {
+    const strata::ExpertTierCache::Placement& run(std::uint32_t base) {
         std::uint32_t selected[6]{};
         for (std::uint32_t index = 0; index < 6U; ++index) selected[index] = base + index;
-        strata::flint::FlintExpertTiers::Placement placement;
-        REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(selected, 6U), placement));
+        REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(selected, 6U),
+                                     placement));
         for (std::uint32_t rank = 0; rank < 6U; ++rank)
-            if (placement.ranks[rank].promote)
-                tiers.uploaded(kTierLayer, selected[rank], placement.ranks[rank].ram_slot);
+            if (placement.entries[rank].promote)
+                tiers.uploaded(kTierLayer, selected[rank], placement.entries[rank].ram_slot);
         return placement;
     }
 };
@@ -435,33 +451,33 @@ struct TierFixture {
 TEST_CASE("flint: exclusive tiers release the RAM slot when a resident is promoted") {
     TierFixture fixture;
     auto& tiers = fixture.tiers;
-    REQUIRE(tiers.layout().resident_per_layer == 4U);
+    REQUIRE(tiers.layout().quota_of(kTierLayer) == 4U);
     std::uint32_t selected[6] = {0U, 1U, 2U, 3U, 4U, 5U};
-    strata::flint::FlintExpertTiers::Placement placement;
-    REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(selected), placement));
+    auto& placement = fixture.placement;
+    REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(selected), placement));
     REQUIRE(placement.count == 6U);
-    REQUIRE(placement.demotion_count == 0U);
+    REQUIRE(placement.demotions.empty());
     for (std::uint32_t rank = 0; rank < 6U; ++rank) {
-        REQUIRE(!placement.ranks[rank].vram_hit);
-        REQUIRE(placement.ranks[rank].ssd);
-        REQUIRE(placement.ranks[rank].ram_slot >= 0);
-        REQUIRE(static_cast<std::uint32_t>(placement.ranks[rank].vram_slot) <
+        REQUIRE(!placement.entries[rank].vram_hit);
+        REQUIRE(placement.entries[rank].ssd);
+        REQUIRE(placement.entries[rank].ram_slot >= 0);
+        REQUIRE(static_cast<std::uint32_t>(placement.entries[rank].vram_slot) <
                 tiers.layout().total_slots);
     }
     for (std::uint32_t rank = 0; rank < 4U; ++rank) {
-        REQUIRE(placement.ranks[rank].promote);
+        REQUIRE(placement.entries[rank].promote);
         REQUIRE(tiers.quota_resident(kTierLayer, selected[rank]));
         // Staged in RAM for the upload, still mapped at this point.
         REQUIRE(tiers.ram_resident(kTierLayer, selected[rank]));
     }
     for (std::uint32_t rank = 4U; rank < 6U; ++rank) {
-        REQUIRE(!placement.ranks[rank].promote);
+        REQUIRE(!placement.entries[rank].promote);
         REQUIRE(tiers.ram_resident(kTierLayer, selected[rank]));
     }
     REQUIRE(tiers.ram_resident_count() == 6U);
     // Completing the uploads makes the experts exclusive to VRAM.
     for (std::uint32_t rank = 0; rank < 4U; ++rank)
-        tiers.uploaded(kTierLayer, selected[rank], placement.ranks[rank].ram_slot);
+        tiers.uploaded(kTierLayer, selected[rank], placement.entries[rank].ram_slot);
     REQUIRE(tiers.ram_resident_count() == 2U);
     for (std::uint32_t rank = 0; rank < 4U; ++rank) {
         REQUIRE(tiers.quota_resident(kTierLayer, selected[rank]));
@@ -482,14 +498,14 @@ TEST_CASE("flint: a quota eviction demotes the victim to RAM") {
     fixture.run(0U);
     // Replace the four resident experts: each admission evicts one.
     std::uint32_t selected[6] = {10U, 11U, 12U, 13U, 14U, 15U};
-    strata::flint::FlintExpertTiers::Placement placement;
-    REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(selected), placement));
-    REQUIRE(placement.demotion_count == 4U);
+    auto& placement = fixture.placement;
+    REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(selected), placement));
+    REQUIRE(placement.demotions.size() == 4U);
     for (std::uint32_t rank = 0; rank < 4U; ++rank) {
         const auto& demotion = placement.demotions[rank];
-        REQUIRE(demotion.from_vram == placement.ranks[rank].vram_slot);
+        REQUIRE(demotion.from_vram == placement.entries[rank].vram_slot);
         REQUIRE(demotion.to_ram >= 0);
-        REQUIRE(placement.ranks[rank].promote);
+        REQUIRE(placement.entries[rank].promote);
     }
     for (std::uint32_t expert = 0; expert < 4U; ++expert) {
         REQUIRE(!tiers.vram_resident(kTierLayer, expert));
@@ -513,10 +529,10 @@ TEST_CASE("flint: a demoted VMEM expert is served from RAM on its next selection
     fixture.run(0U);
     // Replace the quota residents: 0..3 are demoted into RAM.
     std::uint32_t replaced[6] = {10U, 11U, 12U, 13U, 14U, 15U};
-    strata::flint::FlintExpertTiers::Placement placement;
-    REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(replaced), placement));
+    auto& placement = fixture.placement;
+    REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(replaced), placement));
     for (std::uint32_t rank = 0; rank < 4U; ++rank)
-        tiers.uploaded(kTierLayer, replaced[rank], placement.ranks[rank].ram_slot);
+        tiers.uploaded(kTierLayer, replaced[rank], placement.entries[rank].ram_slot);
     for (std::uint32_t expert = 0; expert < 4U; ++expert)
         REQUIRE(tiers.ram_resident(kTierLayer, expert));
 
@@ -524,17 +540,17 @@ TEST_CASE("flint: a demoted VMEM expert is served from RAM on its next selection
     // ones. The demoted four must hit RAM (no NVMe read); only the new two
     // may be SSD misses.
     std::uint32_t again[6] = {0U, 1U, 2U, 3U, 20U, 21U};
-    strata::flint::FlintExpertTiers::Placement second;
-    REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(again), second));
+    strata::ExpertTierCache::Placement second;
+    REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(again), second));
     for (std::uint32_t rank = 0; rank < 4U; ++rank) {
-        REQUIRE(!second.ranks[rank].vram_hit);
-        REQUIRE(!second.ranks[rank].ssd);
-        REQUIRE(second.ranks[rank].ram_slot >= 0);
-        REQUIRE(second.ranks[rank].promote);
+        REQUIRE(!second.entries[rank].vram_hit);
+        REQUIRE(!second.entries[rank].ssd);
+        REQUIRE(second.entries[rank].ram_slot >= 0);
+        REQUIRE(second.entries[rank].promote);
     }
-    REQUIRE(second.ranks[4].ssd);
-    REQUIRE(second.ranks[5].ssd);
-    REQUIRE(second.demotion_count == 4U);
+    REQUIRE(second.entries[4].ssd);
+    REQUIRE(second.entries[5].ssd);
+    REQUIRE(second.demotions.size() == 4U);
 }
 
 TEST_CASE("flint: demotion evicts the RAM LRU when the RAM tier is full") {
@@ -562,18 +578,16 @@ TEST_CASE("flint: substitution eligibility follows the exclusive tier view") {
     fixture.run(0U);
     // Replace the residents: 0..3 are demoted to RAM, 10..13 are in VRAM.
     std::uint32_t selected[6] = {10U, 11U, 12U, 13U, 14U, 15U};
-    strata::flint::FlintExpertTiers::Placement placement;
-    REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(selected), placement));
+    auto& placement = fixture.placement;
+    REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(selected), placement));
     for (std::uint32_t rank = 0; rank < 4U; ++rank)
-        tiers.uploaded(kTierLayer, selected[rank], placement.ranks[rank].ram_slot);
+        tiers.uploaded(kTierLayer, selected[rank], placement.entries[rank].ram_slot);
 
     const auto residency = [&](std::uint32_t expert) { return tiers.tier(kTierLayer, expert); };
-    REQUIRE(strata::flint::substitution_eligible(SubstitutionMode::Vram,
-                                                 residency(11U)));
-    REQUIRE(!strata::flint::substitution_eligible(SubstitutionMode::Vram,
-                                                  residency(1U)));
-    REQUIRE(strata::flint::substitution_eligible(SubstitutionMode::Ssd, residency(1U)));
-    REQUIRE(!strata::flint::substitution_eligible(SubstitutionMode::Ssd, residency(200U)));
+    REQUIRE(strata::expert_substitution_eligible(SubstitutionMode::Vram, residency(11U)));
+    REQUIRE(!strata::expert_substitution_eligible(SubstitutionMode::Vram, residency(1U)));
+    REQUIRE(strata::expert_substitution_eligible(SubstitutionMode::Ssd, residency(1U)));
+    REQUIRE(!strata::expert_substitution_eligible(SubstitutionMode::Ssd, residency(200U)));
 
     // An expert is never reported as both a resident and a RAM entry once its
     // promotion completed.
@@ -588,8 +602,8 @@ TEST_CASE("flint: placement admits only the selected experts") {
     TierFixture fixture;
     auto& tiers = fixture.tiers;
     const std::uint32_t selected[3] = {7U, 8U, 9U};
-    strata::flint::FlintExpertTiers::Placement placement;
-    REQUIRE(tiers.place(kTierLayer, std::span<const std::uint32_t>(selected), placement));
+    auto& placement = fixture.placement;
+    REQUIRE(tiers.place_selected(kTierLayer, std::span<const std::uint32_t>(selected), placement));
     REQUIRE(placement.count == 3U);
     for (std::uint32_t expert = 0; expert < strata::flint::kFlintExpertLimit; ++expert) {
         const bool selected_expert = expert == 7U || expert == 8U || expert == 9U;
@@ -604,6 +618,52 @@ TEST_CASE("flint: placement admits only the selected experts") {
         REQUIRE(tiers.quota_resident(kTierLayer, expert));
         REQUIRE(tiers.vram_resident(kTierLayer, expert));
     }
+}
+
+TEST_CASE("flint: routed-expert records map onto the engine record layout") {
+    const auto config = strata::flint::parse_flint_config_text(make_config_json());
+    REQUIRE(config.ok());
+    strata::flint::FlintCheckpoint checkpoint;
+    checkpoint.config = config.value;
+    constexpr std::uint64_t kProjection = 512U * (2048U / 64U) * 36U;
+    checkpoint.experts.resize(49U * 256U);
+    for (int layer = 2; layer < 49; ++layer) {
+        for (int expert = 0; expert < 256; ++expert) {
+            auto& record = checkpoint.experts[static_cast<std::size_t>(layer) * 256U +
+                                              static_cast<std::size_t>(expert)];
+            for (auto& projection : record.projections) {
+                projection.shard = 0;
+                projection.bytes = kProjection;
+                projection.encoding = strata::flint::FlintTensorEncoding::Nvfp4;
+                projection.global_scale = 0.5F;
+            }
+        }
+    }
+    checkpoint.expert_record_bytes = 3U * kProjection;
+    const auto layout = strata::flint::flint_expert_record_layout(checkpoint);
+    REQUIRE(layout.ok());
+    REQUIRE(layout.value.validate().ok());
+    REQUIRE(layout.value.bytes() == 1769472U);
+    REQUIRE(layout.value.parts()[1].role == strata::ExpertTensorRole::Up);
+    REQUIRE(layout.value.parts()[1].offset == kProjection);
+    REQUIRE(layout.value.parts()[2].rows == 2048U);
+    REQUIRE(layout.value.parts()[2].columns == 512U);
+
+    // One record that drifts from the others, or a non-finite scale, is
+    // rejected rather than run with a wrong layout.
+    auto drifted = checkpoint;
+    drifted.experts[3U * 256U + 7U].projections[2].bytes = kProjection / 2U;
+    REQUIRE(!strata::flint::flint_expert_record_layout(drifted).ok());
+    auto bad_scale = checkpoint;
+    bad_scale.experts[4U * 256U].projections[0].global_scale =
+        std::numeric_limits<float>::infinity();
+    REQUIRE(!strata::flint::flint_expert_record_layout(bad_scale).ok());
+    auto bad_size = checkpoint;
+    for (auto& record : bad_size.experts)
+        if (record.projections[0].bytes != 0U) record.projections[0].bytes = kProjection + 36U;
+    bad_size.expert_record_bytes = 3U * kProjection + 36U;
+    REQUIRE(!strata::flint::flint_expert_record_layout(bad_size).ok());
+    REQUIRE(!strata::flint::flint_expert_record_layout(strata::flint::FlintCheckpoint{}).ok());
 }
 
 TEST_CASE("flint: config validation accepts the checkpoint contract") {
@@ -838,42 +898,44 @@ TEST_CASE("flint: the sliding KV ring holds a whole speculative draft") {
 // a wave never exceeds the slots one placement can map, and every wave after
 // the first streams (so its admissions cannot evict a quota resident).
 TEST_CASE("flint: prefill waves never reuse a slot a later wave needs") {
-    strata::flint::FlintExpertTiers tiers;
-    const std::vector<int> moe_layers{0, 1};
-    tiers.configure(8, 16, 2, 6, moe_layers);
+    strata::ExpertTierCache tiers;
+    configure_flint_tiers(tiers, 8, 16, flint_moe_layers(2));
     const auto& layout = tiers.layout();
-    REQUIRE(layout.resident_per_layer == 1U);
+    const std::size_t resident = layout.resident_admissions(0);
+    REQUIRE(resident == 1U);
     REQUIRE(layout.stream_slots == 6U);
 
-    std::vector<strata::flint::PrefillWave> waves;
-    strata::flint::plan_prefill_waves(20, layout.resident_per_layer, layout.stream_slots, waves);
+    std::vector<strata::ExpertWave> waves;
+    strata::plan_expert_waves(20, resident, layout.stream_slots, strata::flint::kFlintExpertLimit,
+                              waves);
     REQUIRE(!waves.empty());
     std::size_t covered = 0;
     for (const auto& wave : waves) {
         REQUIRE(wave.begin == covered);
         REQUIRE(wave.count > 0U);
-        REQUIRE(wave.count <= layout.resident_per_layer + layout.stream_slots);
-        if (wave.begin > 0U) REQUIRE(wave.first_rank >= layout.resident_per_layer);
+        REQUIRE(wave.count <= resident + layout.stream_slots);
+        if (wave.begin > 0U) REQUIRE(wave.first_rank >= resident);
         covered += wave.count;
     }
     REQUIRE(covered == 20U);
-    strata::flint::plan_prefill_waves(0, layout.resident_per_layer, layout.stream_slots, waves);
+    strata::plan_expert_waves(0, resident, layout.stream_slots, strata::flint::kFlintExpertLimit,
+                              waves);
     REQUIRE(waves.empty());
 
     // The first wave's quota resident keeps its slot when the next wave is
     // placed; only streaming slots may be recycled.
     const std::uint32_t first_wave[3] = {3U, 1U, 2U};
-    strata::flint::FlintExpertTiers::WavePlacement first_plan;
-    REQUIRE(tiers.place_wave(0, first_wave, 0, first_plan));
+    strata::ExpertTierCache::Placement first_plan;
+    REQUIRE(tiers.place(0, first_wave, 0, first_plan));
     REQUIRE(first_plan.entries[0].promote);
     const int quota_slot = first_plan.entries[0].vram_slot;
     REQUIRE(quota_slot >= 0);
     // Simulate executing the first wave, then placing the next one.
-    tiers.begin_layer(0);
+    tiers.begin_pass(0);
     const std::uint32_t second_wave[6] = {9U, 10U, 11U, 12U, 13U, 14U};
-    strata::flint::FlintExpertTiers::WavePlacement second_plan;
-    REQUIRE(tiers.place_wave(0, second_wave, layout.resident_per_layer, second_plan));
-    REQUIRE(second_plan.demotion_count == 0U);
+    strata::ExpertTierCache::Placement second_plan;
+    REQUIRE(tiers.place(0, second_wave, resident, second_plan));
+    REQUIRE(second_plan.demotions.empty());
     for (std::size_t index = 0; index < 6U; ++index) {
         REQUIRE(!second_plan.entries[index].promote);
         REQUIRE(!second_plan.entries[index].vram_hit);
@@ -887,6 +949,7 @@ TEST_CASE("flint: checkpoint index validates the real model when requested") {
     const char* directory = std::getenv("STRATA_FLINT_MODEL_DIR");
     if (directory == nullptr || *directory == '\0')
         SKIP("set STRATA_FLINT_MODEL_DIR to validate a Flint checkpoint");
+    if (!std::filesystem::is_directory(directory)) SKIP("STRATA_FLINT_MODEL_DIR does not exist: " + std::string(directory));
     const auto loaded = strata::flint::load_flint_checkpoint(directory);
     REQUIRE(loaded.ok());
     REQUIRE(loaded.value.moe_layers == 47);
@@ -912,6 +975,7 @@ TEST_CASE("flint: NVFP4 GGUF checkpoint matches the runtime contract") {
     const char* path = std::getenv("STRATA_FLINT_GGUF");
     if (path == nullptr || *path == '\0')
         SKIP("set STRATA_FLINT_GGUF to validate a Flint NVFP4 GGUF checkpoint");
+    if (!std::filesystem::exists(path)) SKIP("STRATA_FLINT_GGUF does not exist: " + std::string(path));
     const auto loaded = strata::flint::load_flint_checkpoint(path);
     REQUIRE(loaded.ok());
     const auto& checkpoint = loaded.value;
@@ -1048,6 +1112,7 @@ TEST_CASE("flint: chunked prefill matches the serial path on the NVFP4 model") {
     const char* path = std::getenv("STRATA_FLINT_GGUF");
     if (path == nullptr || *path == '\0')
         SKIP("set STRATA_FLINT_GGUF to compare the prefill paths");
+    if (!std::filesystem::exists(path)) SKIP("STRATA_FLINT_GGUF does not exist: " + std::string(path));
     if (!strata::flint::dev::available() || strata::flint::dev::device_count() <= 0)
         SKIP("Flint CUDA kernels or an SM75+ device are unavailable");
     std::string device_error;
@@ -1154,6 +1219,7 @@ TEST_CASE("flint: out-of-vocabulary ids are rejected without disturbing the sequ
     const char* directory = std::getenv("STRATA_FLINT_MODEL_DIR");
     if (directory == nullptr || *directory == '\0')
         SKIP("set STRATA_FLINT_MODEL_DIR to exercise the Flint runtime");
+    if (!std::filesystem::is_directory(directory)) SKIP("STRATA_FLINT_MODEL_DIR does not exist: " + std::string(directory));
     if (!strata::flint::dev::available() || strata::flint::dev::device_count() <= 0)
         SKIP("Flint CUDA kernels or an SM75+ device are unavailable");
     std::string device_error;

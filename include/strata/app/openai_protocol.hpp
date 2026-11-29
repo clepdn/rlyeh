@@ -11,10 +11,18 @@
 
 namespace strata {
 
+enum class OpenAiToolChoice : std::uint8_t { Auto, None, Required, Named };
+
 struct OpenAiChatRequest {
     std::string model;
     std::vector<ChatMessage> messages;
     GenerationOptions generation;
+    OpenAiToolChoice tool_choice{OpenAiToolChoice::Auto};
+    std::string chosen_tool;
+    [[nodiscard]] bool requires_tool_call() const noexcept {
+        return tool_choice == OpenAiToolChoice::Required ||
+               tool_choice == OpenAiToolChoice::Named;
+    }
     std::uint32_t n{1U};
     bool stream{};
     bool logprobs{};
@@ -91,7 +99,10 @@ private:
 // is not valid JSON. That is the exact inverse of how the chat template writes
 // a call back into a prompt.
 //
-// A value whose argument pair never closed is not a call. `whole_text` keeps
+// For native named-JSON frames, arguments are kept verbatim and deltas are
+// released per completed frame, so truncated calls never reach the wire.
+//
+// A Flint value whose argument pair never closed is not a call. `whole_text` keeps
 // such a call's raw text so `finish` can return it as content, which is what a
 // non-streaming response does; the streaming path leaves it off because its
 // deltas -- including the partial one -- are already on the wire.
@@ -103,8 +114,7 @@ public:
         std::string name;
     };
 
-    // One fragment of a call's arguments. Concatenated per `index` they form a
-    // compact JSON object.
+    // One fragment of a call's argument string, concatenated per `index`.
     struct ArgumentDelta {
         std::uint32_t index{};
         std::string text;
@@ -118,6 +128,7 @@ public:
         // `parallel_tool_calls: false` ends here, after the closing brace has
         // been delivered.
         std::size_t completed_calls{};
+        std::size_t invalid_arguments{};
 
         [[nodiscard]] bool empty() const noexcept {
             return content.empty() && starts.empty() && arguments.empty();
@@ -128,7 +139,8 @@ public:
     // typed. Every call id starts with `id_prefix`; the call index completes
     // it, so ids are unique within the request.
     ToolCallParser(std::span<const ChatTool> tools, std::string id_prefix,
-                   bool whole_text = false);
+                   bool whole_text = false,
+                   ToolCallFormat format = ToolCallFormat::TaggedArguments);
 
     [[nodiscard]] Delta consume(std::string_view piece);
     [[nodiscard]] Delta finish();
@@ -147,7 +159,13 @@ private:
         std::string parameters;
     };
 
+    enum class NamedState : std::uint8_t { Scan, Header, Body };
+
     void process(Delta& delta);
+    void process_named_json(Delta& delta);
+    [[nodiscard]] Delta finish_named_json();
+    void close_named_json(Delta& delta);
+    void append_raw_named_frame(std::string& content) const;
     void start_value(Delta& delta);
     void close_call(Delta& delta);
     void emit(Delta& delta, std::string_view text);
@@ -161,11 +179,15 @@ private:
     std::vector<Tool> tools_;
     std::string id_prefix_;
     bool whole_text_{};
+    ToolCallFormat format_;
+    NamedState named_state_{NamedState::Scan};
+    std::string frame_name_;
 
     State state_{State::Scan};
     std::string pending_;
     std::string value_;
-    // Raw text of the open call, from `<tool_call>` on. Only kept whole-text.
+    // Flint keeps the open call's exact text in whole-text mode. Named JSON
+    // always buffers one invocation so it can reject broken frames.
     std::string raw_;
 
     std::string key_;
@@ -180,6 +202,10 @@ private:
 
 [[nodiscard]] bool parse_openai_chat_request(
     std::string_view json, OpenAiChatRequest& request, std::string& error);
+// Admit tool controls for the loaded model and prepare any prompt-level
+// instruction/filter. A successful forced-choice response must contain a call.
+[[nodiscard]] bool prepare_openai_tools(
+    ToolCallFormat format, OpenAiChatRequest& request, std::string& error);
 [[nodiscard]] bool parse_openai_completion_request(
     std::string_view json, OpenAiChatRequest& request, std::string& error);
 [[nodiscard]] bool parse_openai_tokenize_request(

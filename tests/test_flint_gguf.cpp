@@ -1,5 +1,6 @@
 #include "test.hpp"
 
+#include "strata/engine/expert_record.hpp"
 #include "strata/models/common/tokenizer.hpp"
 #include "strata/models/flint/flint_checkpoint.hpp"
 #include "strata/platform/gguf.hpp"
@@ -131,6 +132,15 @@ TEST_CASE("Flint NVFP4 GGUF checkpoint matches the pinned export") {
             read_f32(path, gate_scale->absolute_offset + 5U * 4U));
     const auto& next = checkpoint.experts[2U * 256U + 6U];
     REQUIRE(next.projections[0].offset == record.projections[0].offset + 589824U);
+
+    // The record the expert tiers move: three back-to-back NVFP4 projections.
+    const auto layout = strata::flint::flint_expert_record_layout(checkpoint);
+    REQUIRE(layout.ok());
+    REQUIRE(layout.value.bytes() == kExpertRecordBytes);
+    REQUIRE(layout.value.parts().size() == 3U);
+    REQUIRE(!layout.value.fused_gate_up());
+    REQUIRE(layout.value.find(strata::ExpertTensorRole::Down)->offset == 2U * 589824U);
+    REQUIRE(layout.value.parts()[0].format == strata::ExpertWeightFormat::Nvfp4);
 }
 
 TEST_CASE("Flint GGUF tokenizer matches tokenizer.json on varied text") {

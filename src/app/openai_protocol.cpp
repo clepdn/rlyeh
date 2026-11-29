@@ -206,6 +206,56 @@ bool parse_content_part(detail::JsonCursor& cursor, ChatMessage& message,
     return true;
 }
 
+[[nodiscard]] bool parse_tool_choice(detail::JsonCursor& cursor,
+                                     OpenAiChatRequest& request,
+                                     std::string& error) {
+    request.tool_choice = OpenAiToolChoice::Auto;
+    request.chosen_tool.clear();
+    if (cursor.peek() == 'n') {
+        cursor.skip_value();
+        return true;
+    }
+    if (cursor.peek() == '"') {
+        const auto choice = cursor.parse_string();
+        if (choice == "none") request.tool_choice = OpenAiToolChoice::None;
+        else if (choice == "required") request.tool_choice = OpenAiToolChoice::Required;
+        else if (choice != "auto") {
+            error = "tool_choice must be auto, none, required, or a named function";
+            return false;
+        }
+        return true;
+    }
+    cursor.expect('{');
+    std::string type;
+    while (!cursor.consume('}')) {
+        const auto key = cursor.parse_string();
+        cursor.expect(':');
+        if (key == "type") {
+            type = cursor.parse_string();
+        } else if (key == "function") {
+            cursor.expect('{');
+            while (!cursor.consume('}')) {
+                const auto field = cursor.parse_string();
+                cursor.expect(':');
+                if (field == "name") request.chosen_tool = cursor.parse_string();
+                else cursor.skip_value();
+                if (cursor.consume('}')) break;
+                cursor.expect(',');
+            }
+        } else {
+            cursor.skip_value();
+        }
+        if (cursor.consume('}')) break;
+        cursor.expect(',');
+    }
+    if (type != "function" || request.chosen_tool.empty()) {
+        error = "named tool_choice requires type=function and a function name";
+        return false;
+    }
+    request.tool_choice = OpenAiToolChoice::Named;
+    return true;
+}
+
 // Assistant calls echo back the arguments the model produced, which the chat
 // template re-renders argument by argument. Accept both shapes an OpenAI
 // client sends -- the JSON string the API returns, or an already-decoded
@@ -552,7 +602,6 @@ bool parse_openai_chat_request(
     }
     bool has_model = false;
     bool has_messages = false;
-    bool tool_choice_none = false;
     try {
         detail::JsonCursor cursor(json);
         cursor.expect('{');
@@ -661,25 +710,7 @@ bool parse_openai_chat_request(
                     }
                 }
             } else if (key == "tool_choice") {
-                // Strata has no constrained decoding, so it cannot force a
-                // call into existence. It can still honour "auto" and "none".
-                if (cursor.peek() == 'n') {
-                    cursor.skip_value();
-                } else if (cursor.peek() == '"') {
-                    const auto choice = cursor.parse_string();
-                    if (choice == "none") {
-                        tool_choice_none = true;
-                    } else if (choice != "auto") {
-                        error = "tool_choice \"" + choice +
-                                "\" needs constrained decoding, which this "
-                                "server does not implement";
-                        return false;
-                    }
-                } else {
-                    error = "tool_choice by function needs constrained "
-                            "decoding, which this server does not implement";
-                    return false;
-                }
+                if (!parse_tool_choice(cursor, request, error)) return false;
             } else if (key == "parallel_tool_calls") {
                 if (cursor.peek() == 'n') cursor.skip_value();
                 else request.parallel_tool_calls = cursor.parse_bool();
@@ -707,7 +738,17 @@ bool parse_openai_chat_request(
         error = "model and messages are required";
         return false;
     }
-    if (tool_choice_none) request.generation.tools.clear();
+    if (request.tool_choice == OpenAiToolChoice::None) request.generation.tools.clear();
+    if (request.requires_tool_call() && request.generation.tools.empty()) {
+        error = "tool_choice requires at least one declared function";
+        return false;
+    }
+    if (request.tool_choice == OpenAiToolChoice::Named &&
+        std::none_of(request.generation.tools.begin(), request.generation.tools.end(),
+                     [&](const ChatTool& tool) { return tool.name == request.chosen_tool; })) {
+        error = "tool_choice names a function that is not declared in tools";
+        return false;
+    }
     if (request.json_object && !request.generation.tools.empty()) {
         // One turn cannot both answer with a JSON object and call a function:
         // the constrained answer and the call markup would compete for the
@@ -729,6 +770,37 @@ bool parse_openai_chat_request(
         request.messages.insert(request.messages.begin(),
             {ChatRole::System, "Return only one valid JSON object."});
     }
+    return true;
+}
+
+bool prepare_openai_tools(ToolCallFormat format, OpenAiChatRequest& request,
+                          std::string& error) {
+    error.clear();
+    const bool tool_history = std::any_of(request.messages.begin(), request.messages.end(),
+        [](const ChatMessage& message) {
+            return message.role == ChatRole::Tool || !message.tool_calls.empty();
+        });
+    if (format == ToolCallFormat::None &&
+        (!request.generation.tools.empty() || tool_history)) {
+        error = "tool calling is not supported by this loaded base model";
+        return false;
+    }
+    if (!request.requires_tool_call()) return true;
+    if (format != ToolCallFormat::NamedJson) {
+        error = "required and named tool_choice are not supported by this loaded model";
+        return false;
+    }
+    if (request.tool_choice == OpenAiToolChoice::Named) {
+        std::erase_if(request.generation.tools,
+            [&](const ChatTool& tool) { return tool.name != request.chosen_tool; });
+    }
+    // The template has no tool_choice field or constrained decoder. Give the
+    // model a system instruction and reject outputs that do not follow it.
+    const auto first_non_system = std::find_if(request.messages.begin(), request.messages.end(),
+        [](const ChatMessage& message) { return message.role != ChatRole::System; });
+    request.messages.insert(first_non_system, ChatMessage{ChatRole::System,
+        "For your next turn, call at least one of the declared tools. "
+        "Do not give a text answer instead of calling a tool."});
     return true;
 }
 
@@ -1151,8 +1223,9 @@ constexpr std::string_view kValueClose = "</arg_value>";
 }  // namespace
 
 ToolCallParser::ToolCallParser(std::span<const ChatTool> tools,
-                               std::string id_prefix, bool whole_text)
-    : id_prefix_(std::move(id_prefix)), whole_text_(whole_text) {
+                               std::string id_prefix, bool whole_text,
+                               ToolCallFormat format)
+    : id_prefix_(std::move(id_prefix)), whole_text_(whole_text), format_(format) {
     tools_.reserve(tools.size());
     for (const auto& tool : tools) {
         tools_.push_back({tool.name, tool.parameters});
@@ -1188,8 +1261,13 @@ bool ToolCallParser::string_argument(std::string_view tool,
 
 ToolCallParser::Delta ToolCallParser::consume(std::string_view piece) {
     Delta delta;
+    if (format_ == ToolCallFormat::None) {
+        delta.content = piece;
+        return delta;
+    }
     pending_.append(piece);
-    process(delta);
+    if (format_ == ToolCallFormat::NamedJson) process_named_json(delta);
+    else process(delta);
     return delta;
 }
 
@@ -1425,6 +1503,7 @@ void ToolCallParser::process(Delta& delta) {
 }
 
 ToolCallParser::Delta ToolCallParser::finish() {
+    if (format_ == ToolCallFormat::NamedJson) return finish_named_json();
     Delta delta;
     switch (state_) {
         case State::Scan:

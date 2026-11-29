@@ -11,13 +11,16 @@
 // Exact routing is the checkpoint's rule: take the first six candidates and
 // renormalize their original sigmoid scores (sum + 1e-20).
 //
-// Substitution is an explicitly approximate decode mode. The first
-// `protect_ranks` picks stay exact; a lower-ranked pick that is not already in
-// the eligible residency tier is replaced by the best-ranked candidate outside
-// the selected set that is in that tier. The replacement never duplicates an
-// id and the weights are the original sigmoid scores of the final selected
-// set, renormalized the same way. Prompt prefill never substitutes.
+// Substitution is the engine's opt-in approximate decode mode
+// (strata/engine/expert_substitution.hpp): the first `protect_ranks` picks
+// stay exact; a lower-ranked pick that is not already in the eligible
+// residency tier is replaced by the best-ranked candidate outside the
+// selected set that is in that tier. Flint's part is the weight rule: the
+// original sigmoid scores of the final selected set, renormalized the same
+// way. Prompt prefill never substitutes.
 
+#include "strata/engine/expert_substitution.hpp"
+#include "strata/engine/expert_tiers.hpp"
 #include "strata/platform/result.hpp"
 
 #include <cstdint>
@@ -31,19 +34,10 @@ inline constexpr std::uint32_t kFlintTopK = 6U;
 inline constexpr std::uint32_t kFlintExpertLimit = 256U;
 inline constexpr float kFlintRouteEpsilon = 1e-20F;
 
-enum class SubstitutionMode : std::uint8_t {
-    Off,
-    // A selected expert is eligible when its bytes are in pinned RAM or VRAM.
-    Ssd,
-    // Only VRAM residency counts; a RAM-resident expert still costs an upload.
-    Vram,
-};
-
-enum class ResidencyTier : std::uint8_t {
-    None,
-    Ram,
-    Vram,
-};
+// Flint's names for the engine vocabulary. The device constants kTier* and
+// kSubstitute* in flint_device.hpp mirror these enumerators.
+using SubstitutionMode = ExpertSubstitutionMode;
+using ResidencyTier = ExpertResidencyTier;
 
 struct RoutingCandidate {
     std::uint32_t expert{};
@@ -59,8 +53,6 @@ struct RoutingDecision {
 // Strict parse of STRATA_FLINT_SUBSTITUTE. Empty is not accepted; the caller
 // treats an unset variable as Off.
 [[nodiscard]] ParseResult<SubstitutionMode> parse_substitution_mode(std::string_view value);
-
-[[nodiscard]] bool substitution_eligible(SubstitutionMode mode, ResidencyTier tier) noexcept;
 
 // Exact top-k over `candidates` (which must be sorted descending, unique, and
 // at least kFlintTopK long). Weights are the candidates' original scores

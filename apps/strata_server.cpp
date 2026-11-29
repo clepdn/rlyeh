@@ -62,10 +62,16 @@ struct Options {
     bool rank_local_decode{};
     bool pin_resident_arena{};
     bool device_prefill{};
+    // Start every request from a fresh sequence instead of extending the live
+    // one when the prompt prefix matches (see docs/models/inkling2.md).
+    bool full_reprefill{};
     // Prompt rows per prefill page. The device-resident path executes a page
     // layer-major and groups its rows by expert, which is exact and faster;
     // 1 restores row-at-a-time prompt processing.
     std::uint32_t prefill_page_tokens{};
+    // Independent sequence slots: continuous-batching models advance one request
+    // per slot in a shared step. 1 keeps the single-sequence path.
+    std::uint32_t batch_slots{1U};
     std::string static_expert_plan;
     std::uint64_t static_expert_bytes{};
     std::string plan_cache;
@@ -96,10 +102,12 @@ void usage() {
         << "                     [--context-size N] [--max-new N]\n"
         << "                     [--devices 0,1,2] [--vram-fraction F]\n"
         << "                     [--flash-attention] [--block-kv-cache]\n"
+        << "                     [--full-reprefill]\n"
         << "                     [--pin-resident-arena]\n"
         << "                     [--device-resident-runtime]\n"
         << "                     [--decode-topology centralized|rank-local-tp2]\n"
         << "                     [--prefill-page-tokens N] [--device-prefill]\n"
+        << "                     [--batch-slots N]\n"
         << "                     [--static-expert-plan PATH]\n"
         << "                     [--static-expert-bytes BYTES]\n"
         << "                     [--dry-run] [--replan]\n"
@@ -134,6 +142,10 @@ bool parse_options(int argc, char** argv, Options& options) {
         }
         if (argument == "--flash-attention") {
             options.flash_attention = true;
+            continue;
+        }
+        if (argument == "--full-reprefill") {
+            options.full_reprefill = true;
             continue;
         }
         if (argument == "--block-kv-cache") {
@@ -213,6 +225,10 @@ bool parse_options(int argc, char** argv, Options& options) {
             std::uint64_t base = 0U;
             if (!strata::cli::parse_u64(value, base)) return false;
             options.static_expert_bytes = base * multiplier;
+        }
+        else if (argument == "--batch-slots") {
+            if (!strata::cli::parse_positive_u32(next(), options.batch_slots) ||
+                options.batch_slots > 8U) return false;
         }
         else if (argument == "--prefill-page-tokens") {
             if (!strata::cli::parse_positive_u32(
@@ -446,17 +462,30 @@ bool read_request(int socket, HttpRequest& request, std::string& error) {
     return true;
 }
 
-// A turn the budget cut is "length" even if a call completed inside it: the
-// client is told the answer is incomplete. Only a turn that ended on its own
-// reports the calls it finished.
+// A native framed invocation is committed at end_message, even when the budget
+// ends before the turn's EOS. Keep the existing length semantics for Flint.
 std::string finish_reason(const strata::GenerationResult& result,
                           const strata::GenerationOptions& options,
-                          bool tool_calls) {
+                          bool tool_calls, strata::ToolCallFormat tool_format) {
+    if (tool_calls && tool_format == strata::ToolCallFormat::NamedJson) return "tool_calls";
     if (result.generated_token_ids.size() >= options.maximum_new_tokens &&
         !result.stopped) {
         return "length";
     }
     return tool_calls ? "tool_calls" : "stop";
+}
+
+void log_invalid_tool_arguments(std::string_view id, std::uint32_t choice,
+                                std::size_t count) {
+    if (count != 0U) {
+        std::cerr << "[request] id=" << id << " phase=warning choice=" << choice
+                  << " invalid_tool_arguments=" << count << '\n';
+    }
+}
+
+void log_tool_choice_failure(std::string_view id, std::uint32_t choice) {
+    std::cerr << "[request] id=" << id << " phase=error choice=" << choice
+              << " error=required_tool_call_missing\n";
 }
 
 std::string token_logprobs_json(
@@ -501,10 +530,10 @@ std::string token_logprobs_json(
 class ApiServer {
 public:
     ApiServer(const Options& options, strata::RuntimeSession& runtime,
-              strata::ModelTokenizer tokenizer,
-              strata::ReasoningFormat reasoning, bool accepts_tools)
-        : options_(options), runtime_(runtime), tokenizer_(std::move(tokenizer)),
-          reasoning_(reasoning), accepts_tools_(accepts_tools) {}
+              const strata::ModelTokenizer& tokenizer,
+              strata::ReasoningFormat reasoning, strata::ToolCallFormat tool_format)
+        : options_(options), runtime_(runtime), tokenizer_(tokenizer),
+          reasoning_(reasoning), tool_format_(tool_format) {}
 
     void handle(int socket, const HttpRequest& http) {
         const auto query = http.target.find('?');
@@ -598,11 +627,10 @@ private:
                        "invalid_request_error", "model_not_found");
             return;
         }
-        if (!request.generation.tools.empty() && !accepts_tools_) {
+        if (chat && !strata::prepare_openai_tools(tool_format_, request, error)) {
             std::cerr << "[request] id=" << id
-                      << " phase=rejected status=400 error=unsupported_tools\n";
-            send_error(socket, 400, "Bad Request",
-                       "tool calling is not supported by this loaded base model",
+                      << " phase=rejected status=400 error=" << error << '\n';
+            send_error(socket, 400, "Bad Request", error,
                        "invalid_request_error", "unsupported_parameter");
             return;
         }
@@ -717,7 +745,8 @@ private:
             std::optional<strata::ToolCallParser> calls;
             if (parses_tools) {
                 calls.emplace(request.generation.tools,
-                              "call_" + id + '-' + std::to_string(index) + '-');
+                              "call_" + id + '-' + std::to_string(index) + '-',
+                              false, tool_format_);
             }
             // One delta object may carry both halves: the piece that completes
             // the closing tag ends the reasoning and opens the answer.
@@ -753,6 +782,7 @@ private:
             // OpenAI splits a streamed call into one chunk that names it and
             // one chunk per argument fragment, all keyed by `index`.
             const auto send_tools = [&](const strata::ToolCallParser::Delta& parsed) {
+                log_invalid_tool_arguments(id, index, parsed.invalid_arguments);
                 for (const auto& start : parsed.starts) {
                     std::ostringstream fields;
                     fields << "\"delta\":{\"tool_calls\":[{\"index\":"
@@ -912,6 +942,14 @@ private:
                       << "\"},\"logprobs\":null,\"finish_reason\":null}]}\n\n";
                 if (!send_all(socket, chunk.str())) return;
             }
+            const bool has_calls = calls && !calls->calls().empty();
+            if (request.requires_tool_call() && !has_calls) {
+                log_tool_choice_failure(id, index);
+                send_all(socket, "data: " + error_json(
+                    "model did not produce a required tool call", "server_error") + "\n\n");
+                send_all(socket, "data: [DONE]\n\n");
+                return;
+            }
             std::ostringstream final;
             final << "data: {\"id\":\"" << id << "\",\"object\":\""
                   << (chat ? "chat.completion.chunk" : "text_completion")
@@ -921,8 +959,7 @@ private:
             if (chat) final << "\"delta\":{}";
             else final << "\"text\":\"\"";
             final << ",\"logprobs\":null,\"finish_reason\":\""
-                  << finish_reason(result, options,
-                                   calls.has_value() && !calls->calls().empty())
+                  << finish_reason(result, options, has_calls, tool_format_)
                   << "\"}]";
             if (index + 1U == request.n) {
                 final << ",\"usage\":"
@@ -981,7 +1018,7 @@ private:
                 !request.parallel_tool_calls) {
                 early_parser.emplace(request.generation.tools,
                                      "call_" + id + '-' +
-                                         std::to_string(index) + '-');
+                                         std::to_string(index) + '-', false, tool_format_);
             }
             strata::TokenStreamCallback callback;
             if (early_parser) {
@@ -1028,11 +1065,19 @@ private:
                     strata::ToolCallParser parser(
                         request.generation.tools,
                         "call_" + id + '-' + std::to_string(index) + '-',
-                        true);
+                        true, tool_format_);
                     const auto head = parser.consume(choice.content);
                     const auto tail = parser.finish();
                     choice.content = head.content + tail.content;
                     choice.calls = parser.calls();
+                    log_invalid_tool_arguments(id, index,
+                                               head.invalid_arguments + tail.invalid_arguments);
+                }
+                if (request.requires_tool_call() && choice.calls.empty()) {
+                    log_tool_choice_failure(id, index);
+                    send_error(socket, 500, "Internal Server Error",
+                               "model did not produce a required tool call", "server_error");
+                    return;
                 }
             }
             results.push_back(std::move(result));
@@ -1113,7 +1158,7 @@ private:
             else response << "null";
             response << ",\"finish_reason\":\""
                      << finish_reason(result, request.generation,
-                                      chat && !parsed[index].calls.empty())
+                                      chat && !parsed[index].calls.empty(), tool_format_)
                      << "\"}";
         }
         const auto prompt_tokens = aggregated.prompt_tokens;
@@ -1157,9 +1202,9 @@ private:
 
     const Options& options_;
     strata::RuntimeSession& runtime_;
-    strata::ModelTokenizer tokenizer_;
+    const strata::ModelTokenizer& tokenizer_;
     strata::ReasoningFormat reasoning_{};
-    bool accepts_tools_{};
+    strata::ToolCallFormat tool_format_{};
     std::atomic<std::uint64_t> request_id_{};
 };
 
@@ -1745,11 +1790,13 @@ int main(int argc, char** argv) {
     config.deepseek_block_kv_cache = options.block_kv_cache;
     config.deepseek_device_resident_runtime = options.device_resident_runtime;
     config.prefill_page_tokens = options.prefill_page_tokens;
+    config.batch_slots = options.batch_slots;
     config.deepseek_rank_local_decode = options.rank_local_decode;
     config.deepseek_static_expert_plan = options.static_expert_plan;
     config.deepseek_static_expert_bytes = options.static_expert_bytes;
     config.pin_resident_arena = options.pin_resident_arena;
     config.device_prefill = options.device_prefill;
+    config.enable_incremental_kv_continuation = !options.full_reprefill;
     config.verbose = registration->verbose_by_default;
     config.load_progress = registration->progress_by_default;
     config.placement_cache_directory = options.plan_cache;
@@ -1773,17 +1820,27 @@ int main(int argc, char** argv) {
         return resolved.value.plan.fits ? 0 : 1;
     }
 
-    auto tokenizer = strata::ModelTokenizer::load(
-        (std::filesystem::path(options.model) / "tokenizer.json").string());
-    if (!tokenizer.ok()) {
-        for (const auto& error : tokenizer.errors) std::cerr << "error: " << error << '\n';
-        return 1;
+    std::optional<strata::ModelTokenizer> json_tokenizer;
+    if (!registration->model_path_is_gguf) {
+        auto tokenizer = strata::ModelTokenizer::load(
+            (std::filesystem::path(options.model) / "tokenizer.json").string());
+        if (!tokenizer.ok()) {
+            for (const auto& error : tokenizer.errors) std::cerr << "error: " << error << '\n';
+            return 1;
+        }
+        json_tokenizer = std::move(tokenizer.value);
     }
     strata::RuntimeSession runtime;
     std::cerr << "[startup] loading " << options.model_id << "...\n";
     const auto initialized = runtime.initialize(options.model, config);
     if (!initialized.ok()) {
         for (const auto& error : initialized.errors) std::cerr << "error: " << error << '\n';
+        return 1;
+    }
+    const auto* tokenizer = runtime.transport_tokenizer();
+    if (tokenizer == nullptr && json_tokenizer) tokenizer = &*json_tokenizer;
+    if (tokenizer == nullptr) {
+        std::cerr << "error: loaded model does not provide a transport tokenizer\n";
         return 1;
     }
     listening_socket = bind_server(options);
@@ -1796,10 +1853,13 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, stop_server);
     std::signal(SIGPIPE, SIG_IGN);
     std::cerr << "[ready] http://" << options.host << ':' << options.port << "\n";
-    ApiServer server(options, runtime, std::move(tokenizer.value),
-                     registration->reasoning, registration->accepts_tools);
+    ApiServer server(options, runtime, *tokenizer,
+                     registration->reasoning, registration->tool_format);
+    // A model whose runtime advances several requests in one step must not have
+    // its HTTP front end serialize independently arriving streams.
     const bool concurrent_requests =
-        registration->model == strata::RuntimeModel::Glm53;
+        registration->model == strata::RuntimeModel::Glm53 ||
+        registration->model == strata::RuntimeModel::Inkling2;
     // The GLM scheduler multiplexes generation iterations, so its HTTP front
     // end must not serialize independently arriving streams. Bound detached
     // connection workers from the CPUs the host actually exposes instead of

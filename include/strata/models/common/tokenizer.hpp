@@ -24,6 +24,7 @@ enum class TokenizerContract : std::uint8_t {
     Inkling,
     Qwen4Exp,
     Flint,
+    Inkling2,
 };
 
 [[nodiscard]] ParseResult<std::vector<std::string>> pretokenize(
@@ -44,13 +45,17 @@ public:
     // Reconstructs the byte-level BPE tokenizer of a GGUF file whose
     // `tokenizer.ggml.model` is `gpt2`: the tokens array is the vocabulary
     // (index = id), `token_type` separates normal pieces from control/user
-    // defined specials, and `merges` is the ordered pair list. The Flint
-    // contract is enforced (pre-tokenizer `flint`, 150,144 tokens, 149,744
-    // merges).
+    // defined specials, and `merges` is the ordered pair list. The pre
+    // tokenizer name and array sizes come from the caller's contract so each
+    // consumer pins its own model (Flint, Inkling 2).
+    [[nodiscard]] static ParseResult<ModelTokenizer> load_gguf_bpe(
+        const GgufMetadata& metadata, TokenizerContract contract,
+        std::string_view expected_pre, std::uint64_t expected_tokens,
+        std::uint64_t expected_merges);
     [[nodiscard]] static ParseResult<ModelTokenizer> load_gguf_gpt2(
         const GgufMetadata& metadata);
     [[nodiscard]] ParseResult<std::vector<std::uint32_t>> encode(
-        std::string_view text) const;
+        std::string_view text, bool parse_special = true) const;
     [[nodiscard]] ParseResult<std::string> decode(
         std::span<const std::uint32_t> tokens) const;
     [[nodiscard]] ParseResult<std::string> decode_token(std::uint32_t token) const;
@@ -64,6 +69,8 @@ private:
     struct AddedToken {
         std::string content;
         std::uint32_t id{};
+        // GGUF USER_DEFINED tokens remain active even with parse_special=false.
+        bool always_match{};
     };
 
     [[nodiscard]] ParseResult<std::vector<std::uint32_t>> encode_plain_chunk(

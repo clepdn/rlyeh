@@ -58,6 +58,24 @@ constexpr std::uint64_t kMaximumDims = 8;
     return 8;
 }
 
+// Sizes the tensor payload: `block_bytes` for a type laid out as fixed-size
+// records of `block` values, `checked_scale` for one record per value.
+[[nodiscard]] std::optional<std::uint64_t> block_bytes(std::uint64_t count,
+                                                       std::uint64_t bytes,
+                                                       std::uint64_t block) noexcept {
+    if (block == 0U || count % block != 0U) return std::nullopt;
+    std::uint64_t blocks = 0;
+    if (!checked_multiply(count / block, bytes, blocks)) return std::nullopt;
+    return blocks;
+}
+
+[[nodiscard]] std::optional<std::uint64_t> checked_scale(std::uint64_t count,
+                                                         std::uint64_t bytes) noexcept {
+    std::uint64_t total = 0;
+    if (!checked_multiply(count, bytes, total)) return std::nullopt;
+    return total;
+}
+
 [[nodiscard]] bool is_known_type(std::uint32_t type) noexcept {
     return type <= static_cast<std::uint32_t>(GgufValueType::F64);
 }
@@ -336,24 +354,78 @@ std::optional<std::uint64_t> gguf_tensor_bytes(
             return std::nullopt;
         }
     }
-    std::uint64_t bytes_per_element = 0;
+    // Block sizes follow ggml's type table (ggml-common.h), the wire format
+    // GGUF tensor payloads use. Types the runtime does not decode still have
+    // to be SIZED here so a metadata-only pass over a mixed checkpoint can
+    // describe every tensor and fail later, with names, not now.
+    constexpr std::uint64_t kQk32 = 32U;
+    constexpr std::uint64_t kQkK = 256U;
     switch (type) {
         case 0:  // F32
-            bytes_per_element = 4;
-            break;
+            return checked_scale(count, 4U);
         case 1:   // F16
         case 30:  // BF16
-            bytes_per_element = 2;
-            break;
+            return checked_scale(count, 2U);
+        case 2:  // Q4_0: 18 B per 32
+            return block_bytes(count, 18U, kQk32);
+        case 3:  // Q4_1: 20 B per 32
+            return block_bytes(count, 20U, kQk32);
+        case 6:  // Q5_0: 22 B per 32
+            return block_bytes(count, 22U, kQk32);
+        case 7:  // Q5_1: 24 B per 32
+            return block_bytes(count, 24U, kQk32);
+        case 8:  // Q8_0: 34 B per 32
+            return block_bytes(count, 34U, kQk32);
+        case 9:  // Q8_1: 36 B per 32
+            return block_bytes(count, 36U, kQk32);
+        case 10:  // Q2_K: 84 B per 256
+            return block_bytes(count, 84U, kQkK);
+        case 11:  // Q3_K: 110 B per 256
+            return block_bytes(count, 110U, kQkK);
+        case 12:  // Q4_K: 144 B per 256
+            return block_bytes(count, 144U, kQkK);
+        case 13:  // Q5_K: 176 B per 256
+            return block_bytes(count, 176U, kQkK);
+        case 14:  // Q6_K: 210 B per 256
+            return block_bytes(count, 210U, kQkK);
+        case 15:  // Q8_K: 292 B per 256
+            return block_bytes(count, 292U, kQkK);
+        case 16:  // IQ2_XXS: 66 B per 256
+            return block_bytes(count, 66U, kQkK);
+        case 17:  // IQ2_XS: 74 B per 256
+            return block_bytes(count, 74U, kQkK);
+        case 18:  // IQ3_XXS: 110 B per 256
+            return block_bytes(count, 110U, kQkK);
+        case 19:  // IQ1_S: 50 B per 256
+            return block_bytes(count, 50U, kQkK);
+        case 20:  // IQ4_NL: 18 B per 32
+            return block_bytes(count, 18U, kQk32);
+        case 21:  // IQ3_S: 110 B per 256
+            return block_bytes(count, 110U, kQkK);
+        case 22:  // IQ2_S: 82 B per 256
+            return block_bytes(count, 82U, kQkK);
+        case 23:  // IQ4_XS: 136 B per 256
+            return block_bytes(count, 136U, kQkK);
+        case 24:  // I8
+            return checked_scale(count, 1U);
+        case 25:  // I16
+            return checked_scale(count, 2U);
+        case 26:  // I32
+            return checked_scale(count, 4U);
+        case 27:  // I64
+            return checked_scale(count, 8U);
+        case 28:  // F64
+            return checked_scale(count, 8U);
+        case 29:  // IQ1_M: 56 B per 256
+            return block_bytes(count, 56U, kQkK);
+        case 39:  // MXFP4: 32 values (17 B) per block
+            return block_bytes(count, 17U, kQk32);
         case 40:  // NVFP4: 64 values (36 B) per block
             if (count % 64U != 0U) return std::nullopt;
             return (count / 64U) * 36U;
         default:
             return std::nullopt;
     }
-    std::uint64_t bytes = 0;
-    if (!checked_multiply(count, bytes_per_element, bytes)) return std::nullopt;
-    return bytes;
 }
 
 std::string_view gguf_value_type_name(GgufValueType type) noexcept {
