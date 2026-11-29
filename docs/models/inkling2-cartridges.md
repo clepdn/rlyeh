@@ -295,6 +295,8 @@ the rest are 16 teacher-forced decode steps on the same inputs.
 | the same prompt, cartridge cut from the prompt's own prefix | 2433 tok at 3009 | 32.4 s -> 19.0 s | 2.68 | 0.061 | 0.0109 (prefill row 0.000112) | 17/17 |
 | `qa` on that prompt: "72 bytes, one scale per 4 groups" | 2433 tok | - | - | - | - | both answer `72 bytes, 4 groups` |
 | agent re-read over `src/` (8948-token prompt, 5 cartridges, rows only) | 5033 tok at 2565 | 52.5 s -> 24.1 s (2.2x) | 6.19 | 0.14 | 0.021 (prefill row 0.017) | 17/17 |
+| 32k re-read, 31229-token prompt, 17866-token span, question after | 17866 tok at 13342 | 188.5 s -> 81.9 s (2.3x) | 11.9 | 0.26 | 0.723 (prefill row 0.129) | 15/17 |
+| the same prompt, cartridge cut from the prompt's own prefix | 17866 tok at 13342 | 188.5 s -> 81.9 s | 0.713 | 0.0118 | 0.000162 (prefill row 5.2e-8) | 17/17 |
 
 `verify` is the machinery gate: a cartridge mounted at the position it was cut
 from produces the *bit-identical* next token, which is the only state that
@@ -313,6 +315,15 @@ of which only the first has 1024 tokens after it, so the multi-file collapse
 applies exactly as designed — 5033 of 8948 prompt tokens came from disk
 (157 MiB) in 24.1 s instead of 52.5 s of forward, and every teacher-forced
 position kept its argmax.
+
+The 32k pair is the same experiment at the size the feature is worth most, and
+it says the thing the size table hides: the approximation scales with the
+**span**, not with the prompt. 17,866 rows were packed behind a 21-token frame,
+so 0.129 of KL at the prompt position is the price of the missing prefix over
+that many rows (against 0.037 for 2,433 rows), while the mount's own share stays
+where it was — 5e-8 at the prompt position when the cartridge is cut from the
+prompt's own prefix. Time to first token scales with the prompt instead, which
+is why the same run is 2.3x.
 
 `qa` is the check that is not a logit metric: both paths answer the question —
 `72 bytes, 4 groups` — while their greedy continuations agree for only 6 of 48
