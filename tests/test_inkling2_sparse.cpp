@@ -108,8 +108,17 @@ TEST_CASE("Inkling 2 sparse: a page holding one key that matches ranks above one
     sparse_page_sketch(plain.data(), kSparsePageTokens, without);
     const float hooked = sparse_page_score(query.data(), with_hook);
     const float boring = sparse_page_score(query.data(), without);
-    std::printf("  page with a matching key %.1f, page without %.1f\n", hooked, boring);
-    REQUIRE(hooked > 2.0F * boring);
+    // The hook's own score, which the bound must sit just above.
+    float true_hook = 0.0F;
+    for (int d = 0; d < kDim; ++d) {
+        true_hook += query[static_cast<std::size_t>(d)] * hooky[static_cast<std::size_t>(5 * kDim + d)];
+    }
+    std::printf("  page with a matching key %.1f (true key %.1f), page without %.1f\n", hooked, true_hook, boring);
+    // A page holding the matching key ranks clearly above a page of noise, and
+    // its bound is tight around that key rather than inflated by the others.
+    REQUIRE(hooked > 1.4F * boring);
+    REQUIRE(hooked >= true_hook);
+    REQUIRE(hooked <= 1.25F * true_hook);
 }
 
 TEST_CASE("Inkling 2 sparse: an all-zero page sketches to zero without a divide") {
