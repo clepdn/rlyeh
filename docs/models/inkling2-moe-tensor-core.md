@@ -5,11 +5,12 @@ grouped kernel's `tc_gate_up`/`tc_down` in
 kernels/cuda/detail/inkling2_moe_tc.inc.cuh pass both the well-formed and the
 synthetic skewed schedule of tests/test_inkling2_moe_grouped.cpp at the FP16
 envelope (rel-L2 3e-4..8e-4), and the real checkpoint's logits stay inside the
-published golden caps. The flag stays off by default because whether it pays
-depends on where the expert records live: 3-5x faster than the CUDA-core path
-when they are in VRAM, at best parity when they are streamed from mapped host
-RAM (both measured below). Routing, group bookkeeping and the combine order are
-untouched; only the arithmetic inside one expert's two products differs.
+published golden caps, and the 3k long-context gate passes with the flag on. The
+flag stays off by default because whether it pays depends on where the expert
+records live: 5-6x faster than the CUDA-core path when they are in VRAM, 0.6-0.8x
+when they are streamed from mapped host RAM (both measured below). Routing, group
+bookkeeping and the combine order are untouched; only the arithmetic inside one
+expert's two products differs.
 
 ## Measured motivation
 
@@ -102,40 +103,41 @@ runtime does for every expert the VRAM cache has not promoted.
 
 | routes | weights | CUDA-core | tensor cores | speedup |
 | --- | --- | --- | --- | --- |
-| 2048 (256 tok) | VRAM | 14.3 ms | 4.2 ms | 3.4x |
-| 8192 (1024 tok) | VRAM | 60.3 ms | 12.7 ms | 4.7x |
-| 2048 (256 tok) | mapped | 15.4 ms | 253 ms | 0.06x |
-| 8192 (1024 tok) | mapped | 61.1 ms | 831 ms | 0.07x |
-| 2048 (256 tok) | VRAM, NVFP4 | 19.6 ms | 2.7 ms | 7.3x |
+| 2048 (256 tok) | VRAM | 15.9 ms | 3.1 ms | 5.2x |
+| 2048 (256 tok) | VRAM, NVFP4 | 19.2 ms | 3.0 ms | 6.3x |
+| 2048 (256 tok) | mapped | 15.5 ms | 24.8 ms | 0.62x |
+| 8192 (1024 tok) | mapped | 60.9 ms | 75.9 ms | 0.80x |
 
-Those are for the kernel as it stood when the defect was fixed (128-route tiles,
-per-value global decode). The last row is the same measurement with NVFP4
-weights: smaller blocks, so the scattered decode is less punishing.
-
-The staged-byte copy described above is in the tree but **not measured yet**: this
-box's GPU was held by other sessions whenever the kernel was ready to time. It
-exists because the mapped rows above are an access-pattern artifact, not an
-arithmetic one — 4-byte loads spread over 64 rows 1584 bytes apart, against the
-CUDA-core path's coalesced row copy.
+The two staging revisions are visible here: reading the source per value cost
+253 ms at 2048 routes (0.06x), staging one K tile at a time 55 ms (0.28x), and
+staging a 256-value block's header once and its 32-byte `qs` window once per two
+tiles 24.8 ms (0.62x). The last column is what is left of the streaming deficit
+once the reads are coalesced and not repeated: at 1024 tokens each expert's
+matrix is read `ceil(574/128) = 5` times, but the bytes mostly hit L2, so the
+loss is 1.25x rather than 5x.
 
 Real checkpoint, 128-token prefill in 64-token chunks (48 visits, `chunk=64`),
 same sequence with the flag off and on:
 
 | | CUDA-core | tensor cores |
 | --- | --- | --- |
-| `projection_ms` | 821 ms | 3361 ms |
+| `projection_ms` | 810 ms | 1343 ms |
 | logits vs CUDA-core | — | rel-L2 6.7e-3, max abs 0.23, same argmax |
 | non-finite logits | 0 | 0 |
 
 Before the fix the same run produced all 200058 logits non-finite and 2293 ms of
-projection time; the flag's answer was `!!!!`.
+projection time; the flag's answer was `!!!!`. The 3k long-context gate
+(`strata-inkling2-long-context gpu-3k` with the flag on) passes: prefill max
+|delta| 0.807, logits rel-L2 0.0077, decode max |delta| 3.01, worst residual
+rel-L2 0.134 against a 0.15 cap, top-1 17/17, 0 failures; chunk invariance
+(chunk 127 vs 1024) stays at 0.070.
 
 The real checkpoint is the mapped case: 128 experts x 48 layers x ~10 MB of
 records is far more than the card holds, and the runtime's cache covers ~800 of
-6144 slots. That is why the flag stays off by default even though the arithmetic
-is 3-7x faster: the grouped expert step here is bandwidth-bound, and the
-tensor-core kernel currently reads the same bytes less efficiently than the
-CUDA-core one.
+6144 slots. So the grouped expert step is bandwidth-bound, and the tensor-core
+kernel still reads the same bytes a little less efficiently than the CUDA-core
+kernel, which is why the flag stays off by default: it is 5-6x faster only once
+the working set is resident.
 
 ## Accuracy
 
@@ -168,20 +170,26 @@ implemented; the plain-FP16 products are inside every cap that exists today.
 `STRATA_INKLING2_TC_EXPERTS` (default off) plus
 `RuntimeOptions::tensor_core_experts`, so the A/B is one environment variable.
 
-The kernel is 3-5x the CUDA-core path when an expert's records are in VRAM, and
+The kernel is 5-6x the CUDA-core path when an expert's records are in VRAM, and
 the whole question for this box is residency: 128 experts x 48 layers x ~10 MB
 does not fit in 8 GB, and the runtime's expert cache holds a fixed number of
-slots. Two consequences worth knowing before turning the flag on:
+slots. Measured at the other end, with every record in mapped pinned RAM: 0.62x
+at 2048 routes and 0.80x at 8192 (24.8 ms and 75.9 ms against 15.5 and 60.9). The
+real checkpoint sits at 1.66x the CUDA-core path's projection time for a 64-token
+chunk. Two reasons, in order of size:
 
-- Streaming from pinned host RAM, the tensor-core path reads one group's weight
-  tile once per route tile while the CUDA-core kernel reads it once per group;
-  the CUDA-core kernel is also the better streaming kernel (a full row slice
-  copied coalesced into shared, reused across every route of the group). Expect
-  parity at small pages and a loss proportional to `ceil(R/128)` at large ones.
-- When the cache covers the working set, the grouped projection is compute-bound
-  and the tensor cores win by the margin in the table above.
+- The CUDA-core kernel is the better streaming kernel. One CTA owns four stored
+  rows and the group's whole route list, so each byte of an expert is read once
+  and with a fully coalesced row copy; this kernel re-reads a group's weight tile
+  once per route tile (`ceil(R/128)`) and copies it K tile by K tile, so its
+  transactions are 80-byte row segments rather than 1584-byte rows.
+- At 64-token chunks that re-read factor is 1, so the remaining 1.66x is the
+  decode's instruction cost and the four-CTA-wide shared-memory staging, not
+  traffic.
 
-A follow-up that would change the streaming column: one CTA per (group,
-column tile) that keeps its weight tile in shared and loops over the group's
-route tiles, at the cost of spilling each route tile's accumulators to the
-workspace between passes. Not attempted here.
+Turning the flag on therefore makes sense when the expert cache covers the
+working set — a bigger card, a smaller model, or a shorter residency window —
+where the arithmetic advantage is what remains. What would change the streaming
+column: one CTA per (group, column tile) that keeps its weight tile in shared
+while it walks the group's route tiles, spilling each route tile's accumulators
+to the workspace between passes. Not attempted here.
