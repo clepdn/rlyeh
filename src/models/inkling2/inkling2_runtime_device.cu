@@ -753,7 +753,7 @@ std::size_t RuntimeDevice::sequence_state_bytes() const noexcept {
 
 std::size_t RuntimeDevice::sequence_state_bytes(int position) const noexcept {
     if (!state_ || !state_->attention) return 0U;
-    return state_->attention->state_bytes(position) + ffn_history_bytes();
+    return state_->attention->state_bytes(0, position) + ffn_history_bytes();
 }
 
 bool RuntimeDevice::save_sequence(std::span<std::byte> out, std::string& error) {
@@ -767,8 +767,8 @@ bool RuntimeDevice::save_sequence(std::span<std::byte> out, std::string& error) 
     }
     auto& s = *state_;
     if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
-    const auto attention_bytes = s.attention->state_bytes(static_cast<int>(s.position_in_use));
-    if (!s.attention->save_state(out.first(attention_bytes),
+    const auto attention_bytes = s.attention->state_bytes(0, static_cast<int>(s.position_in_use));
+    if (!s.attention->save_state(out.first(attention_bytes), 0,
                                  static_cast<int>(s.position_in_use), error)) return false;
     if (!ok(cudaMemcpyAsync(out.data() + attention_bytes, s.ffn_history, ffn_history_bytes(),
                             cudaMemcpyDeviceToHost, s.stream), "copy FFN conv history to host", error) ||
@@ -790,8 +790,8 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position
     }
     auto& s = *state_;
     if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
-    const auto attention_bytes = s.attention->state_bytes(position);
-    if (!s.attention->restore_state(in.first(attention_bytes), position, error)) return false;
+    const auto attention_bytes = s.attention->state_bytes(0, position);
+    if (!s.attention->restore_state(in.first(attention_bytes), 0, position, error)) return false;
     if (!ok(cudaMemcpyAsync(s.ffn_history, in.data() + attention_bytes, ffn_history_bytes(),
                             cudaMemcpyHostToDevice, s.stream), "copy FFN conv history back", error) ||
         !ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) {
