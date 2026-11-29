@@ -3,7 +3,11 @@
 #include "strata/platform/safetensors.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+
+#include "strata/kernels/ggml_half.hpp"
+#include "strata/kernels/ggml_q8_0.hpp"
 #include <string>
 #include <utility>
 
@@ -131,6 +135,43 @@ bool geometry_from_shapes(MtpGeometry& g, std::string& error) {
 }  // namespace
 
 std::span<const MtpTensorSpec> mtp_tensor_census() noexcept { return kCensus; }
+
+std::vector<std::byte> mtp_quantize_q8_0(const std::vector<std::byte>& bf16, int rows, int k) {
+    // llama.cpp's block layout: one binary16 scale plus 32 int8 codes per 32
+    // values, the codes the nearest integer of value / scale in [-127, 127]. The
+    // scale is the block's largest magnitude over 127, so decoding reproduces the
+    // row to about half a step per value.
+    const int blocks = k / kGgmlQ8_0BlockValues;
+    std::vector<std::byte> out(static_cast<std::size_t>(rows) * static_cast<std::size_t>(blocks) *
+                               kGgmlQ8_0BlockBytes);
+    const auto* source = reinterpret_cast<const std::uint16_t*>(bf16.data());
+    for (std::size_t row = 0; row < static_cast<std::size_t>(rows); ++row) {
+        for (int block = 0; block < blocks; ++block) {
+            float values[kGgmlQ8_0BlockValues];
+            float largest = 0.0F;
+            for (int i = 0; i < kGgmlQ8_0BlockValues; ++i) {
+                std::uint16_t word{};
+                std::memcpy(&word, source + row * static_cast<std::size_t>(k) +
+                                       static_cast<std::size_t>(block) * kGgmlQ8_0BlockValues + i,
+                            sizeof(word));
+                const std::uint32_t bits = static_cast<std::uint32_t>(word) << 16;
+                std::memcpy(&values[i], &bits, sizeof(float));
+                largest = std::max(largest, std::fabs(values[i]));
+            }
+            GgmlBlockQ8_0 packed{};
+            const float scale = largest / 127.0F;
+            packed.d = ggml_f32_to_fp16(scale);
+            const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+            for (int i = 0; i < kGgmlQ8_0BlockValues; ++i) {
+                const long rounded = std::lround(values[i] * inverse);
+                packed.qs[i] = static_cast<std::int8_t>(std::clamp(rounded, -127L, 127L));
+            }
+            std::memcpy(out.data() + (row * static_cast<std::size_t>(blocks) + block) * kGgmlQ8_0BlockBytes,
+                        &packed, sizeof(packed));
+        }
+    }
+    return out;
+}
 
 MtpFloatWeights mtp_float_weights(const MtpCheckpoint& checkpoint, const float* head, int vocab) {
     MtpFloatWeights weights;

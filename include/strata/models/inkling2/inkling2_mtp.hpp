@@ -125,6 +125,12 @@ struct MtpFloatWeights {
     std::vector<float> head;
 };
 
+// One BF16 matrix of a loaded checkpoint as Q8_0 rows ([rows][k], k % 32 == 0):
+// the drafter's 27 projections ship quantized to save VRAM out of the expert
+// arena, which is what Unsloth's drafter GGUF does too.
+[[nodiscard]] std::vector<std::byte> mtp_quantize_q8_0(const std::vector<std::byte>& bf16, int rows,
+                                                     int k);
+
 // Host FP32 copy of a loaded checkpoint's weights: the FP32 reference's input.
 // `head` is the target's output head, [vocab][hidden] FP32 rows. Every BF16
 // payload is widened as it stands (no requantization), and `vocab` also fixes

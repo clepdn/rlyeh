@@ -369,10 +369,33 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
         !state->device.initialize(state->options, spine_bytes(checkpoint.value), error) ||
-        !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
-        !state->device.configure_experts(state->weights, state->options, slots, error)) {
+        !load_weights(state->device, checkpoint.value, map, state->weights, error)) {
         return failure(std::move(error));
     }
+    if (state->options.speculation) {
+        const char* env = std::getenv("STRATA_INKLING2_MTP");
+        if (state->options.mtp_path.empty() && env != nullptr && *env != '\0') state->options.mtp_path = env;
+        if (state->options.mtp_path.empty()) {
+            return failure("Inkling 2: speculation needs the drafter file (STRATA_INKLING2_MTP)");
+        }
+        auto drafter_file = load_mtp_checkpoint(state->options.mtp_path);
+        if (!drafter_file.ok()) return {drafter_file.errors};
+        state->drafter = std::make_unique<MtpDevice>();
+        std::string drafter_error;
+        if (!state->drafter->initialize(drafter_file.value, state->weights.output, state->weights.vocab,
+                                        static_cast<int>(state->options.context), state->device.stream(),
+                                        drafter_error)) {
+            return failure("Inkling 2 drafter: " + drafter_error);
+        }
+    }
+
+    // The expert arena is whatever VRAM is left once everything the runtime
+    // must keep is allocated, so the drafter above has to exist before the arena
+    // is sized: its weights come out of the arena, not out of the reserve.
+    if (!state->device.configure_experts(state->weights, state->options, slots, error)) {
+        return failure(std::move(error));
+    }
+
     // The VRAM budget may have shrunk the chunk, so the page is re-derived from
     // the chunk the device actually admitted. Halving keeps a whole number of
     // chunks whole; a span that no longer divides is clamped down rather than
@@ -409,22 +432,6 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
             return failure(std::move(error));
         }
         state->cache.clear_stats();
-    }
-    if (state->options.speculation) {
-        const char* env = std::getenv("STRATA_INKLING2_MTP");
-        if (state->options.mtp_path.empty() && env != nullptr && *env != '\0') state->options.mtp_path = env;
-        if (state->options.mtp_path.empty()) {
-            return failure("Inkling 2: speculation needs the drafter file (STRATA_INKLING2_MTP)");
-        }
-        auto drafter_file = load_mtp_checkpoint(state->options.mtp_path);
-        if (!drafter_file.ok()) return {drafter_file.errors};
-        state->drafter = std::make_unique<MtpDevice>();
-        std::string drafter_error;
-        if (!state->drafter->initialize(drafter_file.value, state->weights.output, state->weights.vocab,
-                                        static_cast<int>(state->options.context), state->device.stream(),
-                                        drafter_error)) {
-            return failure("Inkling 2 drafter: " + drafter_error);
-        }
     }
     if (state->options.cpu_threads > 0) {
         std::vector<MoeExpertFormat> formats;

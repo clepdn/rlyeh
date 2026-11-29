@@ -8,6 +8,10 @@
 // env: STRATA_INKLING2_GGUF (required)
 
 #include "strata/models/inkling2/inkling2_runtime.hpp"
+#include "../src/models/inkling2/inkling2_sequence.hpp"
+#include "strata/engine/model_executor.hpp"
+
+#include <string_view>
 
 #include <algorithm>
 #include <charconv>
@@ -87,6 +91,83 @@ void summarize(const std::string& label, std::vector<double> values, double refe
               << " vs_decode=" << (reference_median > 0.0 ? median / reference_median : 0.0) << '\n';
 }
 
+
+// A second mode: the gate and the number together. `spec <prompt.ids> <prefill>
+// <decode tokens>` runs the prompt greedily twice -- once one token per step
+// and once through the DSpark drafter -- compares the emitted token ids and
+// prints both rates plus the acceptance. Needs STRATA_INKLING2_MTP and
+// STRATA_INKLING2_SPEC=1.
+int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uint32_t decode_tokens) {
+    auto ids = read_ids(ids_path);
+    if (ids.size() < prefill_tokens) throw std::runtime_error("prompt.ids is too short");
+    RuntimeOptions options;
+    options.context = prefill_tokens + decode_tokens + 16;
+    options.chunk = 1024;
+    options.speculation = true;
+    options.snapshot_gib = 0.0;
+    Inkling2Runtime runtime;
+    check(runtime.initialize(std::getenv("STRATA_INKLING2_GGUF"), options));
+    auto profile = runtime.profile();
+    std::cout << "context=" << runtime.options().context << " chunk=" << runtime.options().chunk
+              << " arena=" << profile.expert_cache_bytes / (1ULL << 20) << "MiB slots="
+              << profile.expert_cache_slots << " drafter=" << (runtime.drafter() != nullptr ? "on" : "off") << '\n';
+    const auto prompt = std::span(ids).first(prefill_tokens);
+
+    // 1. plain greedy
+    auto started = Clock::now();
+    check(runtime.append(prompt));
+    const double prefill_seconds = seconds_since(started);
+    std::vector<std::uint32_t> plain;
+    started = Clock::now();
+    for (std::uint32_t i = 0; i < decode_tokens; ++i) {
+        const auto logits = runtime.logits();
+        std::uint32_t best = 0;
+        for (std::uint32_t v = 1; v < logits.size(); ++v) {
+            if (logits[v] > logits[best]) best = v;
+        }
+        plain.push_back(best);
+        check(runtime.append(std::span<const std::uint32_t>(&best, 1)));
+    }
+    const double plain_seconds = seconds_since(started);
+
+    // 2. the same through the drafter
+    SequenceLedger ledger;
+    PromptSnapshot snapshot(0);
+    SequencePresentation presentation;
+    presentation.vocabulary = static_cast<std::uint32_t>(runtime.logits().size());
+    presentation.keep_frames = true;
+    presentation.decode = [](std::uint32_t token) {
+        strata::ParseResult<std::string> piece;
+        piece.value = std::to_string(token);
+        return piece;
+    };
+    strata::GenerationOptions gen;
+    gen.maximum_new_tokens = decode_tokens;
+    gen.sampling = strata::greedy_sampling();
+    started = Clock::now();
+    const auto result = generate_sequence_speculative(runtime, ledger, snapshot, prompt, gen,
+                                                     presentation, false, {});
+    const double spec_seconds = seconds_since(started);
+    if (!result.ok()) throw std::runtime_error(result.errors.front());
+    const auto& spec = result.generated_token_ids;
+    std::size_t matching = 0;
+    for (std::size_t i = 0; i < std::min(plain.size(), spec.size()); ++i) matching += plain[i] == spec[i] ? 1U : 0U;
+    std::cout.precision(4);
+    std::cout << "plain  tokens=" << plain.size() << " seconds=" << plain_seconds
+              << " tok/s=" << static_cast<double>(plain.size()) / plain_seconds << '\n';
+    std::cout << "spec   tokens=" << spec.size() << " seconds=" << spec_seconds
+              << " tok/s=" << static_cast<double>(spec.size()) / spec_seconds
+              << " blocks=" << result.metrics.verify_blocks.value_or(0)
+              << " accepted/block=" << result.metrics.accepted_per_block.value_or(0.0) << '\n';
+    std::cout << "identity " << matching << "/" << std::min(plain.size(), spec.size()) << " tokens match";
+    if (matching != std::min(plain.size(), spec.size())) {
+        for (std::size_t i = 0; i < matching; ++i) std::cout << ' ';
+        std::cout << "(first difference at index " << matching << ")";
+    }
+    std::cout << "   prefill " << prefill_seconds << " s\n";
+    return matching == std::min(plain.size(), spec.size()) ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -99,6 +180,13 @@ int main(int argc, char** argv) {
     if (gguf == nullptr || *gguf == '\0') {
         std::cerr << "set STRATA_INKLING2_GGUF\n";
         return 77;
+    }
+    if (std::string_view(argv[1]) == "spec") {
+        if (argc < 5) {
+            std::cerr << "usage: " << argv[0] << " spec <prompt.ids> <prefill tokens> <decode tokens>\n";
+            return 2;
+        }
+        return run_speculation(argv[2], number(argv[3]), number(argv[4]));
     }
     const auto prompt_tokens = number(argv[2]);
     const auto single_steps = number(argv[3]);

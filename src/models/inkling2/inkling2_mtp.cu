@@ -62,27 +62,6 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
-// y[r][n] = sum_k W[n][k] * x[r][k] for BF16 W [rows][k] and FP32 x [m][k].
-// One warp per output row; the weight row is read once and reused across the
-// m activation rows, which is the shape a verify's basis needs.
-__global__ void matvec_bf16(const std::uint16_t* w, int rows, int k, const float* x, int m,
-                            float* y) {
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    if (row >= rows) return;
-    const std::uint16_t* wr = w + static_cast<std::size_t>(row) * k;
-    float acc[kMaxRows];
-    for (int r = 0; r < m; ++r) acc[r] = 0.0F;
-    for (int i = lane; i < k; i += 32) {
-        const float weight = bf16_to_float(wr[i]);
-        for (int r = 0; r < m; ++r) acc[r] = fmaf(weight, x[static_cast<std::size_t>(r) * k + i], acc[r]);
-    }
-    for (int r = 0; r < m; ++r) {
-        const float total = warp_sum(acc[r]);
-        if (lane == 0) y[static_cast<std::size_t>(r) * rows + row] = total;
-    }
-}
-
 // RMSNorm over `width` values per row; `weight` may be null (plain normalize).
 __global__ void rms_norm(const float* x, const float* weight, float* out, int width, int rows,
                          float epsilon) {
@@ -531,7 +510,13 @@ struct MtpDevice::State {
     bool alloc(T*& out, std::size_t count, std::string& error) {
         vram.push_back(nullptr);
         if (!cudaMalloc(&vram.back(), count * sizeof(T))) {
-            error = "Inkling 2 drafter: out of device memory";
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+            error = "Inkling 2 drafter: out of device memory (wanted " +
+                    std::to_string(count * sizeof(T) >> 20) + " MiB, " +
+                    std::to_string(free_bytes >> 20) + " MiB free of " + std::to_string(total_bytes >> 20) +
+                    " MiB)";
             vram.pop_back();
             return false;
         }
@@ -603,8 +588,20 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         static const std::vector<std::byte> empty;
         return tensor == nullptr ? empty : tensor->bytes;
     };
-    // A BF16 matrix goes to the device as it stands.
-    const auto matrix = [&](const char* name, const void*& out) {
+    // The 27 attention and MLP projections ship as Q8_0: at the checkpoint's
+    // BF16 they are 490 MiB, and every one of those bytes comes out of the
+    // expert arena. Unsloth ships the same choice (worst relative row error
+    // 0.62%, the same accept rate in their measurements).
+    const auto matrix = [&](const char* name, int rows, int k, const void*& out) {
+        std::byte* raw{};
+        const auto packed = mtp_quantize_q8_0(payload(name), rows, k);
+        if (!s->upload(raw, packed.data(), packed.size(), error)) return false;
+        out = raw;
+        return true;
+    };
+    // A BF16 tensor that stays BF16 (the Markov head keeps the checkpoint's
+    // precision, as it does in the reference).
+    const auto bf16_matrix = [&](const char* name, const void*& out) {
         std::byte* raw{};
         if (!s->upload(raw, payload(name).data(), payload(name).size(), error)) return false;
         out = raw;
@@ -673,15 +670,15 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
             !norm((prefix + "k_norm_ctx.weight").c_str(), w.k_norm_ctx, kHeadDim)) {
             return false;
         }
-        if (!matrix((prefix + "q_proj.weight").c_str(), w.q) ||
-            !matrix((prefix + "k_proj.weight").c_str(), w.k) ||
-            !matrix((prefix + "v_proj.weight").c_str(), w.v) ||
-            !matrix((prefix + "o_proj.weight").c_str(), w.o) ||
-            !matrix((prefix + "k_proj_ctx.weight").c_str(), w.k_ctx) ||
-            !matrix((prefix + "v_proj_ctx.weight").c_str(), w.v_ctx) ||
-            !matrix((base + "mlp.gate_proj.weight").c_str(), w.gate) ||
-            !matrix((base + "mlp.up_proj.weight").c_str(), w.up) ||
-            !matrix((base + "mlp.down_proj.weight").c_str(), w.down)) {
+        if (!matrix((prefix + "q_proj.weight").c_str(), kQ, kHidden, w.q) ||
+            !matrix((prefix + "k_proj.weight").c_str(), kKv, kHidden, w.k) ||
+            !matrix((prefix + "v_proj.weight").c_str(), kKv, kHidden, w.v) ||
+            !matrix((prefix + "o_proj.weight").c_str(), kHidden, kQ, w.o) ||
+            !matrix((prefix + "k_proj_ctx.weight").c_str(), kKv, kHidden, w.k_ctx) ||
+            !matrix((prefix + "v_proj_ctx.weight").c_str(), kKv, kHidden, w.v_ctx) ||
+            !matrix((base + "mlp.gate_proj.weight").c_str(), kIntermediate, kHidden, w.gate) ||
+            !matrix((base + "mlp.up_proj.weight").c_str(), kIntermediate, kHidden, w.up) ||
+            !matrix((base + "mlp.down_proj.weight").c_str(), kHidden, kIntermediate, w.down)) {
             return false;
         }
         s->local[static_cast<std::size_t>(layer)] = g.local(layer);
@@ -691,8 +688,8 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         !norm("markov_head.hidden_out.bias", s->markov.hidden_out_bias, kHidden)) {
         return false;
     }
-    if (!matrix("markov_head.markov_w1.weight", s->markov.w1) ||
-        !matrix("markov_head.hidden_out.weight", s->markov.hidden_out)) {
+    if (!bf16_matrix("markov_head.markov_w1.weight", s->markov.w1) ||
+        !bf16_matrix("markov_head.hidden_out.weight", s->markov.hidden_out)) {
         return false;
     }
     // The fold: rank rows of the target head's columns, one batched matvec call
@@ -792,13 +789,12 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
 
 namespace {
 
-// One BF16 matrix-vector product on the drafter's stream.
+// One Q8_0 matrix-vector product on the drafter's stream: the same batched
+// matvec the target's projections use, so a row of the drafter keeps that
+// kernel's arithmetic.
 bool matvec(const void* weights, int rows, int k, const float* x, int m, float* y, cudaStream_t stream,
             std::string& error) {
-    const int warps = kThreads / 32;
-    matvec_bf16<<<(rows + warps - 1) / warps, kThreads, 0, stream>>>(
-        static_cast<const std::uint16_t*>(weights), rows, k, x, m, y);
-    return ok(cudaGetLastError(), "matvec", error);
+    return ggml_q8_0_matvec_device(weights, rows, k, x, m, y, stream, error);
 }
 
 }  // namespace

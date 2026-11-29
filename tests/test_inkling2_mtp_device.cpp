@@ -187,9 +187,10 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     for (std::size_t i = 0; i < drafts.size(); ++i) matching += drafts[i] == drafts_reference[i] ? 1U : 0U;
     std::cout << "  drafter device vs reference: hidden " << hidden_error << ", step logits "
               << logits_error << ", drafts " << matching << "/" << drafts.size() << '\n';
-    // A layout, mask or RoPE error is O(1) here; the tolerance only has to cover
-    // BF16 weights and the BF16 fold.
-    REQUIRE(hidden_error < 2e-3);
-    REQUIRE(logits_error < 3e-2);
+    // A layout, mask or RoPE error is O(1) here. What the tolerance has to cover
+    // is the device's Q8_0 projections (about 0.6% per row), its BF16 fold and
+    // its BF16 context K/V.
+    REQUIRE(hidden_error < 3e-2);
+    REQUIRE(logits_error < 1.5e-1);
     REQUIRE(matching >= drafts.size() - 1U);
 }
