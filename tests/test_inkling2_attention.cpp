@@ -1285,6 +1285,76 @@ void check_sparse_batched(bool kv4) {
                 position[1]);
 }
 
+
+// The prompt-boundary snapshot with paging on. A snapshot carries no sketch
+// bytes, so a restore rebuilds every complete page's sketch from the ring it
+// just copied back; if that rebuild disagreed with the incremental sketches,
+// the pruned run after the restore would pick different pages and its output
+// would stop matching the uninterrupted run. kSparseTopPages is lowered to 8 so
+// ten pages of context already prune (three always-on pages plus five of the
+// seven candidates), which a 640-token prefix reaches cheaply.
+void check_sparse_snapshot() {
+    constexpr int context = 768;
+    constexpr int batch = 64;
+    constexpr int cut = 640;  // ten complete pages, so selection has candidates
+    constexpr int after = 6;
+    const Stream stream;
+    RandomWeights random(0x5a05a9ULL, false);
+    const auto w = random.block(true);  // a full visit: only those page
+    DeviceBytes input(static_cast<std::size_t>(batch * emb) * sizeof(float));
+    DeviceBytes output(static_cast<std::size_t>(batch * emb) * sizeof(float));
+    std::string error;
+    Inkling2Attention attn;
+    require_ok(attn.initialize(context, batch, stream.handle, error, false, {true, 8}), error);
+
+    const auto step = [&](int pos, int n, std::vector<float>* collected, int* pages) {
+        std::vector<float> x(static_cast<std::size_t>(emb * n));
+        for (int j = 0; j < n; ++j) {
+            for (int c = 0; c < emb; ++c) {
+                const float t = static_cast<float>(pos + j);
+                const float d = static_cast<float>(c);
+                x[static_cast<std::size_t>(j * emb + c)] = std::sin(0.017F * t + 0.071F * d) +
+                    0.3F * std::cos(0.043F * t + 0.009F * d);
+            }
+        }
+        gpu(cudaMemcpyAsync(input.floats(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice,
+                            stream.handle));
+        AttentionTrace trace;
+        require_ok(attn.forward(5, pos, n, w, {input.floats(), input.floats(), input.floats()},
+                                output.floats(), error, &trace),
+                   error);
+        if (pages != nullptr) *pages = trace.page_count;
+        if (collected != nullptr && n == 1) {
+            const auto part = download(output.floats(), emb, stream.handle);
+            collected->insert(collected->end(), part.begin(), part.end());
+        }
+    };
+
+    for (int pos = 0; pos < cut; pos += batch) step(pos, batch, nullptr, nullptr);
+    std::vector<std::byte> snapshot(attn.state_bytes(0, cut));
+    require_ok(attn.save_state(snapshot, 0, cut, error), error);
+    // The snapshot is exactly the dense format: paging adds no bytes to it.
+    REQUIRE(snapshot.size() ==
+            static_cast<std::size_t>(8) * static_cast<std::size_t>(cut) * kv_width * 2U * sizeof(std::uint16_t) +
+                static_cast<std::size_t>(40) * (1024 + batch - 1) * kv_width * 2U * sizeof(std::uint16_t) +
+                sizeof(float) * 3U * (2 * kv_width + emb) * kAttentionVisits +
+                2U * sizeof(int) * kAttentionVisits);
+
+    std::vector<float> uninterrupted;
+    int pages_seen = 0;
+    for (int i = 0; i < after; ++i) step(cut + i, 1, &uninterrupted, &pages_seen);
+    REQUIRE(pages_seen == 8);  // pruning: ten pages exist, eight are attended
+    require_ok(attn.restore_state(snapshot, 0, cut, error), error);
+    std::vector<float> restored;
+    for (int i = 0; i < after; ++i) step(cut + i, 1, &restored, nullptr);
+    REQUIRE(restored.size() == uninterrupted.size());
+    for (std::size_t i = 0; i < restored.size(); ++i) {
+        if (restored[i] != uninterrupted[i]) {
+            throw std::runtime_error("restored paged attention output differs at " + std::to_string(i));
+        }
+    }
+}
+
 TEST_CASE("Inkling 2 CUDA attention: chunked tensor-core prefill matches the one-token path") {
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
@@ -1471,6 +1541,15 @@ TEST_CASE("Inkling 2 CUDA attention: sparse paging on the four-bit cache equals 
 #if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
     if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
     check_sparse_paging(true);
+#else
+    SKIP("Inkling 2 CUDA device target was not built");
+#endif
+}
+
+TEST_CASE("Inkling 2 CUDA attention: a sparse snapshot restores the same paged prefix") {
+#if defined(STRATA_HAS_INKLING2_ATTENTION_CUDA)
+    if (!Inkling2Attention::cuda_available()) SKIP("no SM75+ CUDA device");
+    check_sparse_snapshot();
 #else
     SKIP("Inkling 2 CUDA device target was not built");
 #endif
