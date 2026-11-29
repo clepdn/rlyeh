@@ -162,6 +162,24 @@ every admitted prefill chunk and a selected page is exactly one split.
 
 ## Validation
 
+Everything below is measured on the RTX 2080 SUPER (SM75, 8 GiB) in this box,
+one GPU job at a time, with the four-bit cache on where the row says so.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| device sketch vs host summary | `strata-inkling2-sparse-device` | (filled in below) |
+| device page list vs host rule | `strata-inkling2-sparse-device` | |
+| paged attention vs host oracle | `strata-inkling2-sparse-device` | |
+| every page selected = dense (bit-identical) | `strata-tests 'CUDA attention: sparse'` | |
+| pruning vs scalar oracle at 9000 tokens | `strata-tests 'CUDA attention: sparse'` | |
+| batched rows = one-token steps | `strata-tests 'CUDA attention: sparse'` | |
+| flag off: synthetic CUDA attention suite | `strata-tests 'Inkling 2 CUDA attention'` | 13/13 pass |
+| long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | |
+| long gates 10k/32k, flag on | same with `STRATA_INKLING2_SPARSE=1` | |
+| needle 32k/100k, exact vs sparse | `strata-inkling2-sparse-bench needle-*` | |
+| decode tok/s 32k/64k/128k, kv4 | `strata-inkling2-sparse-bench bench-*` | |
+
+
 * `tests/test_inkling2_sparse.cpp` (host, no GPU): the WHT round trip, the
   sketch's quantization error bound, the selection rule against a brute-force
   sort, and a host oracle of paged attention against dense attention over a

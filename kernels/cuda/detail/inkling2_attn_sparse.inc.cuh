@@ -274,11 +274,17 @@ __global__ void sparse_select_pages(const float* q_rotated, const SparseSubSketc
         marks[page] = (keys[page] > threshold || (tied && rank < remaining)) ? 1U : 0U;
     }
     __syncthreads();
-    sparse_prefix(marks, pages, warps);
+    // The prefix sums run in `keys` (the page keys are settled by now) so that
+    // `marks` keeps the 0/1 selection: after a prefix every page past the first
+    // selected one has a nonzero running sum, so reading the flags back out of
+    // the summed array would have every page claim a slot.
+    for (int page = threadIdx.x; page < pages; page += blockDim.x) keys[page] = marks[page];
+    __syncthreads();
+    sparse_prefix(keys, pages, warps);
     int* list = lists + (static_cast<std::size_t>(row) * kKvHeads + head) * kMaxSplits;
     for (int page = threadIdx.x; page < pages; page += blockDim.x) {
-        if (marks[page] != 0U && marks[page] - 1U < static_cast<unsigned>(need)) {
-            list[marks[page] - 1U] = page;
+        if (marks[page] != 0U && keys[page] - 1U < static_cast<unsigned>(need)) {
+            list[keys[page] - 1U] = page;
         }
     }
 }
