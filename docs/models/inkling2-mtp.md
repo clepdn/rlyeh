@@ -333,3 +333,29 @@ agents, so one filtered test per `modelrun` invocation (a retry wrapper is neede
 because `modelrun` refuses under 20 GiB of host RAM); and a speculative block
 must never straddle an 8192-position boundary of the full-attention split shape
 (the driver shrinks the block there).
+
+### Handoff notes (in addition to the above)
+
+The 0.088 hidden-row error is not Q8_0 noise: the *drafts* agree 7/7 but the
+post-norm hidden rows differ per coordinate already in the anchor row (device
+-0.574 vs reference -0.533, 0.836 vs 0.366, -0.5625 vs -0.415, -0.0176 vs
+-0.184 on row 0's first four coordinates). Since `compute_f_rnn` (the tap mix)
+is exact, look next at, in this order: the context K/V path
+(`write_context` projection, `ctx_store`'s ring slot and its BF16 store, and
+whether the block's attention sees exactly the reference's key set), then the
+block rows' own K/V (norm_rope_heads) - a per-coordinate pattern like that is
+what a wrong key or value row looks like, not a scaling error. A tolerance of
+3e-2 on the hidden rows is what the test wants; the drafts already pass.
+
+The vocabulary-200058 heap corruption: `MtpDevice::initialize` completes and the
+next host allocation in `Inkling2Runtime::initialize` (configure_experts) trips
+glibc, so the corrupting write is inside the drafter's load-time code. The only
+vocabulary-sized host objects there are the fold staging (`hidden_out`, the Q8_0
+quantization buffers); everything else vocabulary-sized is device memory. A
+CUDA-enabled ASan build is the right tool and `build-asan` here was configured
+without CUDA (`STRATA_ENABLE_CUDA=OFF` and no CUDAToolkit language), so
+reconfigure it with the same flags as `build-sm75` plus
+`-DCMAKE_CXX_FLAGS=-fsanitize=address -fno-omit-frame-pointer` and
+`-DCMAKE_CUDA_FLAGS=-Xcompiler -fsanitize=address -Xcompiler -fno-omit-frame-pointer`
+(the test to run is "shipping vocabulary"; with CUDA off it skips, which is
+exactly what happened here).
