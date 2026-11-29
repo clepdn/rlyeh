@@ -264,10 +264,23 @@ its kernel and the merge's split stride (now up to 256 splits, strided over a
 128-thread block) moved.
 
 What this branch does **not** yet have is a measurement of the new ranking on the
-real model: the desktop had to be handed back before the 3k identity gate and the
-10k/32k gates could run against it (scripts/gate3k.sh and scripts/gates.sh are
-ready). Until they do, treat the bounds format as unmeasured on real weights and
-the mean-key numbers above as the only real-model evidence.
+real model, and it has not been compiled: the desktop had to be handed back
+before either could happen. Treat the bounds format as unbuilt and unmeasured on
+real weights; the mean-key numbers above remain the only real-model evidence.
+
+In order, when a host is free:
+
+1. build `strata-tests` and `strata-inkling2-sparse-device`, run
+   `strata-tests 'Inkling 2 sparse'` and the device test (the format swap has
+   never seen a compiler, so expect to fix something small first);
+2. `scripts/gate3k.sh`: 3,137 tokens is 50 pages, fewer than `kSparseTopPages`,
+   so every page is selected and the paged path must reproduce dense attention
+   exactly. A pass here clears the plumbing of the new format;
+3. `scripts/gates.sh`: the 10k and 32k gates, both arms, to compare the drift
+   against the mean-key sketch's 0.93 / 0.97 rel-L2;
+4. a 256-page arm, e.g. `STRATA_INKLING2_SPARSE=1 STRATA_INKLING2_SPARSE_TOPK=256`
+   on `gpu-10k`, against the 125-page arm, for the quality/speed curve; the
+   attention cost of the paged visits doubles, so also re-run `bench-32k`.
 
 The needle harness is the second quality probe, and it is also inconclusive as
 it stands: at 32,768 tokens both arms quote the needle sentence in their
