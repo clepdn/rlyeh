@@ -147,6 +147,54 @@ must also roll the pass-1 capture away. The two features are mutually
 exclusive; when the speculative path lands it must refuse `loopcd != Off`
 explicitly rather than silently drop the guidance.
 
+## Validation
+
+| Gate | Where | Result |
+| --- | --- | --- |
+| `LoopCD` host cases (spec parser, the paper's weight, the combine, zero-weight identity) | megatron SM75 build and homura CPU build | pass |
+| whole model-free suite with a home that holds no fixtures | megatron `build-sm75` | 538/685, 143 skipped, and the four failures are the pre-existing unrelated ones (Gemma 4 image decoder, two Kimi disk cases, placement block device) |
+| SM61 compile of every kernel and the test binary | homura `build-cu61` (`-DSTRATA_CUDA_ALLOW_PRE_SM75=ON`) | builds and links |
+| real checkpoint, `z1` against the in-tree F32 CPU reference (same 6-token prompt, one prefill row) | homura GTX 1080 (SM61) | relative L2 **2.1e-5**, max abs **5.1e-4**, for both the adaptive and the fixed run |
+| the same, guided logits | homura GTX 1080 | fixed weight: 3e-3 or better; adaptive: dominated by the weight itself, see below |
+| device bit-identity cases (`tests/test_inkling2_loopcd.cpp`) | megatron SM75 | pending: the box went to the user, homura went offline mid-run |
+| decode tok/s and the ARC-Challenge comparison | - | pending for the same reason |
+
+The reference logits are reproduced an order of magnitude more tightly than the
+final logits are (2.1e-5 against the CPU reference here, while
+`docs/models/inkling2.md` measures 3e-4 for z3): the pass-1 state is shallower
+and its depth mix has one stream fewer, so the two sides' arithmetic order
+matters less.
+
+The *guided* logits on that prompt are another matter, and it is a property of
+the method rather than of this implementation. The adaptive weight is the top-2
+margin of z3, and after six tokens the two leaders are within a few percent of
+each other; a device-vs-reference logit difference of ~1e-3 then moves the
+margin from 0.469 to 0.5 (the clamp). That difference multiplies `z3 - z1`,
+which is large by construction, so the guided logits differ by ~3% relative on
+that row. With a fixed weight - the same number on both sides - the guided
+logits agree to 3e-3. `tests/test_inkling2_loopcd.cpp` pins the exact
+composition of z3, z1 and w bit for bit, so this is a statement about how
+sensitive the *adaptive rule* is, not about a divergence in the guided path.
+
+## Running the measurements
+
+Two scripts in this worktree's notes directory do the two measurements the
+design asks for, and neither nests the wrappers (builds go through `quiet`,
+model runs through `modelrun`):
+
+```sh
+# decode tok/s: off, fixed:0 (the plumbing without guidance) and adaptive, at a
+# 1k and a 10k token prompt; six loads of the model, one process
+modelrun python3 decode_bench.py 1
+
+# ARC-Challenge, 400 test items, 1 generated token each, the letter scored by the
+# highest model log probability among A/B/C/D (the protocol the paper uses for
+# ARC), one setting per server load
+modelrun python3 run_arc.py --loopcd 0       --limit 400 --out arc-off.jsonl      --tag off
+modelrun python3 run_arc.py --loopcd adaptive --limit 400 --out arc-adaptive.jsonl --tag adaptive
+modelrun python3 run_arc.py --loopcd fixed:0.5 --limit 400 --out arc-fixed.jsonl   --tag fixed
+```
+
 ## Files
 
 | Path | Role |
