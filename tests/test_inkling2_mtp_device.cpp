@@ -210,6 +210,10 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     for (std::size_t i = 0; i < drafts.size(); ++i) matching += drafts[i] == drafts_reference[i] ? 1U : 0U;
     std::cout << "  drafter device vs reference: hidden " << hidden_error << ", step logits "
               << logits_error << ", drafts " << matching << "/" << drafts.size() << '\n';
+    std::cout << "  hidden[0..3] device " << hidden_f32[0] << ' ' << hidden_f32[1] << ' ' << hidden_f32[2] << ' '
+              << hidden_f32[3] << " reference " << hidden_reference[0] << ' ' << hidden_reference[1] << ' '
+              << hidden_reference[2] << ' ' << hidden_reference[3] << "  draft0 device " << drafts[0]
+              << " reference " << drafts_reference[0] << '\n';
     // A layout, mask or RoPE error is O(1) here. What the tolerance has to cover
     // is the device's Q8_0 projections (about 0.6% per row), its BF16 fold and
     // its BF16 context K/V.

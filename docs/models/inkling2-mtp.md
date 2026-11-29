@@ -267,3 +267,61 @@ drafts shorter than the block still pay for themselves.
    `1`, prose and code, 1k and 10k context; identical token ids required.
 4. Existing goldens and long-context gates unchanged with the flag off.
 5. Acceptance length and decode tok/s with a time breakdown, 1k/10k/32k.
+
+## Implementation state (2026-11-29)
+
+What is in place, on branch `inkling2/mtp`:
+
+| Piece | State | Checking |
+| --- | --- | --- |
+| Design and math above | done | this document |
+| Tensor census + `load_mtp_checkpoint` (54 BF16 tensors, exact set, shapes, payload sizes) | done | `tests/test_inkling2_mtp.cpp` (real `mtp.safetensors`) |
+| FP32 CPU reference (`MtpReference`) | done | `tests/test_inkling2_mtp_reference.cpp`, 6 cases; cross-checked against an independent Python implementation (<=3e-7 on fuse_alpha/fold/f_rnn/hidden) |
+| Position-addressed conv histories (rollback without a snapshot) | done | attention bit-identity, snapshot restore, batched decode, batched hybrid, grouped MoE suites |
+| Verify step (`Inkling2Runtime::verify`, per-row logits, row-exact attention partition) + `rewind` | done, **bit-exact** | `tests/test_inkling2_spec.cpp`: verify rows vs one-token logits differ by exactly 0 at 1200 tokens; the accepted prefix continues on the plain-decode trajectory |
+| Hybrid multi-token MoE (CPU workers for misses, grouped residents) | done | measured below |
+| Drafter device path (`MtpDevice`, Q8_0 projections, BF16 Markov tensors) | **broken** | `tests/test_inkling2_mtp_device.cpp` |
+| Speculation driver + `--speculative` / `STRATA_INKLING2_SPEC` | written, gated on the drafter | `strata-inkling2-spec-bench spec` |
+
+Measured verify cost (RTX 2080 SUPER, desktop holding 2 GiB so the expert arena
+is 3100 MiB / 700 slots, 1024-token alice prefill, one run each):
+
+| Step | ms/step | ms/token | attention/token | moe/token | VRAM hit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| one token | 31.5 | 31.5 | 6.0 | 21.5 | 61.8% |
+| 2 tokens | 52.8 | 26.7 | 4.3 | 17.9 | 85.0% |
+| 4 tokens | 88.6 | 19.7 | 3.3 | 15.8 | 75.8% |
+| 8 tokens | 139 | 17.2 | 2.5 | 12.8 | 77.9% |
+
+So a verify costs 1.53x / 2.57x / 4.03x a decode step for 2 / 4 / 8 candidates:
+speculation pays only if the drafter lands about 55% of three drafts or 43% of
+seven. Before the hybrid path the same 8-token step cost 305 ms (8.6x), because
+every non-resident expert record was read over PCIe.
+
+### What is broken, exactly
+
+`MtpDevice::draft_block` produces the wrong block. Against the FP32 reference on
+the real checkpoint with a synthetic 512-row Q8_0 head:
+
+- `compute_f_rnn` agrees to 4.8e-7 (the taps, the mix and the Markov dflash
+  weight are right);
+- the block's post-norm hidden rows come back **all zero**, so the step logits
+  are wrong and 0 of 7 drafts match.
+- At the shipping vocabulary (200058) `MtpDevice::initialize` aborts with
+  `free(): invalid size` (host heap corruption) in its load-time allocation; the
+  512-row head does not reach it.
+
+Next steps, in the order that costs least: ASan the 200058 init (the drafter's
+`initialize` is host code in `inkling2_mtp.cu`, so an ASan build of the test
+binary pinpoints it); then instrument `draft_block` to compare each layer's
+hidden rows against `MtpReference` (which is exact) - a zero output points at the
+first norm/projection chain, i.e. `rms_norm` feeding the q8 matvec and
+`norm_rope_heads`; then the acceptance measurement on prose, code and tool-call
+prompts at 1k and 10k, with the token-identity diff
+(`strata-inkling2-spec-bench spec <prompt.ids> <prefill> <tokens>`).
+
+Two rules the harness taught the hard way: the GPU lock is shared with four
+agents, so one filtered test per `modelrun` invocation and a retry wrapper for
+`modelrun`'s 20 GiB host-RAM gate; and a speculative block must never straddle an
+8192-position boundary of the full-attention split shape (the driver shrinks the
+block there).

@@ -588,6 +588,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         return false;
     }
     auto s = std::make_unique<State>();
+    std::fprintf(stderr, "[mtp] begin vocab=%d context=%d\n", vocab, context);
     s->stream = static_cast<cudaStream_t>(stream);
     s->vocab = vocab;
     s->context = context;
@@ -655,6 +656,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         s->markov.rnn_state = state_half;
         s->markov.rnn_hidden = hidden_half;
     }
+    std::fprintf(stderr, "[mtp] rnn halves uploaded\n");
     // fuse_alpha = softmax over the taps of every fuse row.
     {
         const auto& bytes = payload("fuse_weight");
@@ -677,6 +679,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         std::vector<std::byte> staging = bytes;
         if (!s->upload(s->mask_embed, staging.data(), kHidden, error)) return false;
     }
+    std::fprintf(stderr, "[mtp] fuse and mask uploaded\n");
     if (!norm("norm.weight", s->norm, kHidden)) return false;
     for (int layer = 0; layer < kLayers; ++layer) {
         auto& w = s->layer[static_cast<std::size_t>(layer)];
@@ -702,6 +705,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
             return false;
         }
         s->local[static_cast<std::size_t>(layer)] = g.local(layer);
+        std::fprintf(stderr, "[mtp] layer %d uploaded\n", layer);
     }
     if (!norm("markov_head.dflare_norm.weight", s->markov.dflare_norm, kHidden) ||
         !norm("markov_head.rnn_proj.bias", s->markov.rnn_bias, 3U * kRank) ||
@@ -712,6 +716,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         !bf16_matrix("markov_head.hidden_out.weight", s->markov.hidden_out)) {
         return false;
     }
+    std::fprintf(stderr, "[mtp] markov uploaded\n");
     // The fold: rank rows of the target head's columns, one batched matvec call
     // per eight rank rows (the matvec's decode width), converted to BF16.
     {
@@ -766,6 +771,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
             }
         }
     }
+    std::fprintf(stderr, "[mtp] fold built\n");
     // Context K/V rings: the local layers keep the window, the full layer the
     // whole context.
     {
@@ -785,6 +791,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
             return false;
         }
     }
+    std::fprintf(stderr, "[mtp] context rings allocated\n");
     // scratch
     if (!s->alloc(s->x, static_cast<std::size_t>(kBlock) * kHidden, error) ||
         !s->alloc(s->normed, static_cast<std::size_t>(kBlock) * kHidden, error) ||
@@ -812,6 +819,7 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
         !s->alloc(s->token, 1U, error)) {
         return false;
     }
+    std::fprintf(stderr, "[mtp] scratch allocated\n");
     s->position_host.assign(kBlock, 0);
     s->token_host.assign(1, 0);
     if (!ok(cudaStreamSynchronize(s->stream), "wait for the drafter upload", error)) return false;
