@@ -85,7 +85,23 @@ A reused request therefore runs its suffix through whatever chunking that suffix
 implies rather than through the chunking of a full prefill, so its logits can
 differ from a fresh prefill's in the last bits, exactly as changing
 `--prefill-page-tokens` does. Selection, arithmetic and combine order are
-untouched. `strata-server --full-reprefill` (or
+untouched.
+
+The reused prefix is everything the sequence consumed, i.e. the previous prompt
+*plus* the tokens the model generated for it, and the next prompt has to
+reproduce those bytes exactly. Three normalizations break that in practice, all
+of them on the client's side of the wire:
+
+- reasoning. The template renders an assistant turn's reasoning only when the
+  client sends it back in `reasoning_content` (which this server returns by
+  default). A client that replays only `content` loses the thinking block, so
+  the re-render is no longer an extension and nothing is reused.
+- tool calls. Call arguments re-render with sorted keys and compact separators,
+  so a turn whose generated argument JSON was not already canonical stops
+  matching.
+- text. The prompt is tokenized from bytes, and the byte-level BPE of the
+  concatenated pieces is not guaranteed to return the model's own piece
+  sequence, so even a faithful echo can differ from what the model emitted. `strata-server --full-reprefill` (or
 `RuntimeConfig::enable_incremental_kv_continuation = false`) restores a fresh
 sequence per request; `strata-chat` spells the same switch `--full-reprefill`.
 
