@@ -167,10 +167,23 @@ attention from the compressed cache against FP16 attention on synthetic data;
 device store and the packed read path, and runs on any SM61+ card because it
 uses no tensor cores.
 
-This path has not been measured or compared against a real-model golden on
-SM75: the card available during bring-up is SM61, where the attention kernels
-refuse to run. Its accuracy cost is therefore characterized on synthetic
-distributions only.
+Measured on the real checkpoint with the 3k-token long-context gate
+(`strata-inkling2-long-context gpu-3k`, RTX 2080 SUPER, 1024-token chunks,
+`STRATA_INKLING2_KV4=1` against `0`: logits at the final prompt positions and
+16 decode steps):
+
+| Observation | exact FP16 KV | `STRATA_INKLING2_KV4=1` |
+| --- | ---: | ---: |
+| prefill logit max abs / rel-L2 vs the llama.cpp golden | 0.745 / 0.0075 | 0.896 / 0.0092 |
+| decode logit max abs / rel-L2 vs the llama.cpp golden | 3.077 / 0.063 | 3.325 / 0.120 |
+| prefill logit max abs / rel-L2 vs the default CUDA path | 0.220 / 0.0020 | 0.693 / 0.0072 |
+| greedy top-1 agreement with the golden trajectory | 17/17 | 17/17 |
+
+The gate's own caps still pass with the compressed cache, so its errors stay
+inside the envelope the runtime already ships. A multi-token full visit stages
+each dequantized row into the tensor-core tile's binary16, which is a further
+~5e-4 relative on top of the format's ~12% per-vector error; the decode and
+FP32 split paths read the dequantized value in F32.
 
 Measured on an RTX 2080 SUPER (8 GiB, SM75) and Ryzen 7 7800X3D;
 1,024-token chunks, one sequence, greedy decode, load time excluded. Each
