@@ -125,8 +125,9 @@ struct Arguments {
             "  inspect  <file.cart>\n"
             "  plan     --dir D --prompt-file F [--min-tokens N] [--context C] [--kv4]\n"
             "  pack     --model M --file F --out D [--max-tokens N] [--context C]\n"
-            "           [--kv4] [--rings] [--chunk N]\n"
+            "           [--kv4] [--rings] [--chunk N] [--seam S] [--sink-prefix none]\n"
             "  pack-repo --model M --repo P --out D [--reads N] [--context C] [--rings]\n"
+            "  verify   --model M [--tokens N] [--rows-only] [--split K]\n"
             "  compare  --model M --prompt-file F --dir D [--decode N] [--condition]\n"
             "  qa       --model M --prompt-file F --dir D --expect WORD [--new-tokens N]\n"
             "  bench    --model M --dir D --repo P --context C [--reads N]\n"
@@ -222,6 +223,12 @@ Delta delta(std::span<const float> actual, std::span<const float> reference) {
         result.kl += p[i] * std::log(std::max(p[i], 1e-12) / std::max(q[i], 1e-12));
     }
     return result;
+}
+
+std::size_t differing_bytes(std::span<const std::byte> a, std::span<const std::byte> b) {
+    std::size_t count = 0U;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) count += a[i] != b[i];
+    return count + (a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
 }
 
 struct Report {
@@ -363,7 +370,7 @@ int command_plan(const Arguments& args) {
                       << segment.tokens() << " tok\n";
             continue;
         }
-        const auto& record = index.record(segment.cartridge);
+        const auto& record = prefiller.index().record(segment.cartridge);
         std::cout << "  mount  [" << segment.begin << ", " << segment.end << ") "
                   << segment.tokens() << " tok from " << record.header.source_name() << " id "
                   << cartridge_id(record.tokens) << " ("
@@ -423,14 +430,26 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
     auto body = encode_text(model, read_file(file));
     const auto maximum = static_cast<std::size_t>(args.number("max-tokens", 0));
     if (maximum != 0U && body.size() > maximum) body.resize(maximum);
+    // --seam S builds the cartridge S tokens short: the server prefills the
+    // last S tokens live, which is the only way those rows can be exact.
+    const auto seam = static_cast<std::size_t>(args.number("seam", 0));
+    if (seam != 0U) {
+        if (seam + 1U >= body.size()) fail("--seam must leave at least one token in the cartridge");
+        body.resize(body.size() - seam);
+    }
     if (body.empty()) fail("the file tokenizes to nothing");
-    const auto prefix = encode_text(model, std::string(kSystemFrame) + kToolFrame);
+    // The frame a file follows in a tool result, so the file's own tokens start
+    // a fresh tokenizer segment; `--sink-prefix none` drops it.
+    const auto prefix = args.get("sink-prefix") == "none"
+                            ? std::vector<std::uint32_t>{}
+                            : encode_text(model, std::string(kSystemFrame) + kToolFrame);
     if (body.size() + prefix.size() > model.options.context) {
         fail("the file does not fit the context the model was loaded with (--context)");
     }
     const bool kv4 = model.options.kv4;
     CartridgeHeader header;
-    header.flags = (kv4 ? kCartridgeKv4 : 0U) | (rings ? kCartridgeRings : 0U) | kCartridgeSinkPrefix;
+    header.flags = (kv4 ? kCartridgeKv4 : 0U) | (rings ? kCartridgeRings : 0U) |
+                   (prefix.empty() ? 0U : kCartridgeSinkPrefix);
     header.tokens = static_cast<std::uint32_t>(body.size());
     header.token_hash = cartridge_token_hash(body);
     header.build_chunk = model.options.chunk;
@@ -445,7 +464,7 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
     }
     check(model.runtime.reset());
     const auto started = Clock::now();
-    check(model.runtime.append(prefix));
+    if (!prefix.empty()) check(model.runtime.append(prefix));
     check(model.runtime.append(body));
     const double prefilled = std::chrono::duration<double>(Clock::now() - started).count();
     if (verbose) std::cerr << "[pack] prefilled in " << prefilled << " s; saving " << mib(header.state_bytes) << '\n';
@@ -459,6 +478,82 @@ int pack_one(Model& model, const Arguments& args, const std::string& file, const
     std::printf("packed %s: %u tokens, %s, %s in %.2f s -> %s\n", name.c_str(), header.tokens,
                 (kv4 ? "kv4" : "fp16"), (rings ? "with rings" : "rows only"), prefilled, path.c_str());
     return 0;
+}
+
+// Pure machinery check, no prefix divergence and no partition difference: a
+// cartridge saved from a prefill and mounted at the same position must leave
+// byte-identical state, and the next token must produce bit-identical logits.
+int command_verify(const Arguments& args) {
+    Model model;
+    load_model(model, args);
+    const auto count = static_cast<std::uint32_t>(args.number("tokens", 900));
+    if (count == 0U || count + 2U > model.options.context) fail("--tokens does not fit the context");
+    std::vector<std::uint32_t> tokens(count);
+    std::uint64_t state = 0x243F6A8885A308D3ULL;
+    for (auto& token : tokens) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        token = static_cast<std::uint32_t>((state >> 33) % (model.tokenizer.vocabulary_size() - 8U));
+    }
+    const bool rings = !args.has("rows-only");
+    check(model.runtime.reset());
+    check(model.runtime.append(tokens));
+    auto reference_state = std::vector<std::byte>(model.runtime.sequence_state_bytes());
+    check(model.runtime.save_sequence(0, reference_state));
+    std::vector<std::byte> cartridge(static_cast<std::size_t>(model.runtime.cartridge_bytes(count, rings)));
+    check(model.runtime.save_cartridge(cartridge, 0U, count, rings));
+    const auto next_token = static_cast<std::uint32_t>(top1(model.runtime.logits()));
+    check(model.runtime.append(std::span(&next_token, 1)));
+    const std::vector<float> reference_logits(model.runtime.logits().begin(), model.runtime.logits().end());
+
+    check(model.runtime.reset());
+    check(model.runtime.mount_cartridge(0, cartridge, count, 0U));
+    auto mounted_state = std::vector<std::byte>(model.runtime.sequence_state_bytes());
+    check(model.runtime.save_sequence(0, mounted_state));
+    check(model.runtime.append(std::span(&next_token, 1)));
+    const std::vector<float> mounted_logits(model.runtime.logits().begin(), model.runtime.logits().end());
+
+    std::size_t differing = 0U, first = std::string::npos;
+    for (std::size_t i = 0; i < std::min(reference_state.size(), mounted_state.size()); ++i) {
+        if (reference_state[i] == mounted_state[i]) continue;
+        differing += 1U;
+        if (first == std::string::npos) first = i;
+    }
+    const auto attention_bytes = model.runtime.sequence_state_bytes() - 48U * 2304U * 3U * sizeof(float);
+    std::string region = "beyond the state";
+    if (first != std::string::npos) {
+        region = first < attention_bytes ? "attention state" : "FFN conv history";
+    }
+    std::printf("verify: %u tokens, %s, cartridge %s\n", count, (rings ? "with rings" : "rows only"),
+                mib(cartridge.size()).c_str());
+    std::printf("  state: %zu bytes, %zu differing, first at %s (%s)\n", reference_state.size(), differing,
+                first == std::string::npos ? "-" : std::to_string(first).c_str(), region.c_str());
+    const auto row = delta(mounted_logits, reference_logits);
+    std::printf("  next token after the mount: max|d| %.3g rel-L2 %.3g KL %.3g top-1 %s\n", row.max_abs,
+                row.rel_l2, row.kl, row.top1 ? "same" : "DIFFERENT");
+
+    // Control: the same tokens prefilled as two appends instead of one. No
+    // cartridge is involved, so this is the prompt partition's own noise floor
+    // (the pages before the split are the same; the one spanning it is not).
+    const auto cut = static_cast<std::uint32_t>(args.number("split", 0));
+    if (cut != 0U && cut < count) {
+        check(model.runtime.reset());
+        check(model.runtime.append(std::span(tokens).first(cut)));
+        check(model.runtime.append(std::span(tokens).subspan(cut)));
+        auto split_state = std::vector<std::byte>(model.runtime.sequence_state_bytes());
+        check(model.runtime.save_sequence(0, split_state));
+        check(model.runtime.append(std::span(&next_token, 1)));
+        const std::vector<float> split_logits(model.runtime.logits().begin(), model.runtime.logits().end());
+        std::size_t split_differing = 0U;
+        for (std::size_t i = 0; i < std::min(reference_state.size(), split_state.size()); ++i) {
+            if (reference_state[i] != split_state[i]) split_differing += 1U;
+        }
+        const auto split_row = delta(split_logits, reference_logits);
+        std::printf("  control, split at %u (no cartridge): state %zu differing, "
+                    "next token max|d| %.3g rel-L2 %.3g KL %.3g top-1 %s\n",
+                    cut, split_differing, split_row.max_abs, split_row.rel_l2, split_row.kl,
+                    split_row.top1 ? "same" : "DIFFERENT");
+    }
+    return (differing == 0U && row.max_abs == 0.0) ? 0 : 1;
 }
 
 int command_compare(const Arguments& args) {
@@ -497,6 +592,10 @@ int command_compare(const Arguments& args) {
         check(model.runtime.reset());
         check(model.runtime.append(std::span(prompt).first(mount->end)));
         check(model.runtime.save_cartridge(state, at, length, rings));
+        // The state this cartridge was cut from, at the boundary it will be
+        // mounted at: the mount has to reproduce it byte for byte.
+        auto reference_state = std::vector<std::byte>(model.runtime.sequence_state_bytes());
+        check(model.runtime.save_sequence(0, reference_state));
         const auto span = std::span(prompt).subspan(mount->begin, mount->tokens());
         CartridgeHeader header = source.header;
         header.token_hash = cartridge_token_hash(span);
@@ -515,6 +614,10 @@ int command_compare(const Arguments& args) {
         CartridgePrefiller conditioned_prefiller(std::move(conditioned_index), prefiller.minimum_tokens());
         const auto conditioned_run = run_mounts(model, prompt, conditioned_prefiller, reference.teacher);
         print_report("prefix-conditioned pack", reference, conditioned_run);
+        auto mounted_state = std::vector<std::byte>(model.runtime.sequence_state_bytes());
+        check(model.runtime.save_sequence(0, mounted_state));
+        std::printf("  state at the mount boundary: %zu bytes, %zu differ from the prefill it was cut from\n",
+                    reference_state.size(), differing_bytes(reference_state, mounted_state));
         fs::remove_all(directory);
     }
     return 0;
@@ -621,6 +724,7 @@ int main(int argc, char** argv) {
     if (command == "plan") return command_plan(args);
     if (command == "pack") return command_pack(args);
     if (command == "pack-repo") return command_pack_repo(args);
+    if (command == "verify") return command_verify(args);
     if (command == "compare") return command_compare(args);
     if (command == "qa") return command_qa(args);
     if (command == "bench") return command_bench(args);

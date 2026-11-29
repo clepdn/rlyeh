@@ -154,13 +154,15 @@ What the approximation costs is measured, not assumed; the acceptance gates in
 ## Building
 
 ```
-strata-inkling2-cartridge pack --model Inkl.gguf --file src/a.cpp \
-    --out carts/ [--context 32768] [--kv4|--no-rings] [--sink-prefix auto|none|text]
+strata-inkling2-cartridge pack --model Inkl.gguf --file src/a.cpp --out carts/ \
+    [--context 32768] [--chunk 1024] [--kv4] [--rings] [--seam S] [--sink-prefix none]
+strata-inkling2-cartridge pack-repo --model Inkl.gguf --repo src --out carts/ [--reads N] [--rings]
 strata-inkling2-cartridge inspect carts/<id>.cart
-strata-inkling2-cartridge compare --model Inkl.gguf --dir carts \
-    --prompt-file prompt.txt [--strip N]
-strata-inkling2-cartridge bench --model Inkl.gguf --dir carts --repo src \
-    --context 8192|32768 [--reads N]
+strata-inkling2-cartridge plan --model Inkl.gguf --dir carts --prompt-file prompt.txt
+strata-inkling2-cartridge verify --model Inkl.gguf [--tokens N] [--rows-only] [--split K]
+strata-inkling2-cartridge compare --model Inkl.gguf --dir carts --prompt-file prompt.txt [--condition]
+strata-inkling2-cartridge qa --model Inkl.gguf --dir carts --prompt-file prompt.txt --expect WORD
+strata-inkling2-cartridge bench --model Inkl.gguf --dir carts --repo src --context 8192|32768 [--reads N]
 ```
 
 `pack` loads the runtime, resets it, prefills `[sink prefix + span tokens]` in
@@ -235,35 +237,80 @@ no code or comments are copied):
 
 ## Measurement
 
-Three gates, all with the real checkpoint on one SM75 GPU, each run through
-`tools/modelrun flock /tmp/rlyeh-gpu.lock`:
+`strata-inkling2-cartridge` is the harness; each command is one model load, run
+through `tools/modelrun flock /tmp/rlyeh-gpu.lock`. Everything below is on the
+RTX 2080 SUPER (SM75), 1024-token chunks.
 
-1. **Exactness (device).** Prefill `P` (>= 2048 tokens), save at `n`, write a
-   cartridge, reset, mount at 0, compare the next token's logits against the
-   prefill that produced the state: bit-identical. Also mount `P[0:n]`'s
-   cartridge at `at = n` after prefilling `P[0:n]` again (self-mount) and
-   compare. This runs in `tests/test_inkling2_cartridge.cpp` and needs no
-   goldens.
-2. **Blind stitch (device).** `compare --strip S` builds the prompt
-   `[prefix][span][suffix]`, then computes the last prompt position's logits
-   twice: full prefill, and `prefill prefix` + `mount span` + `prefill suffix`.
-   Report max-abs, relative L2, top-1 agreement and mean KL over the top 64
-   logits, over the prompt position and 16 teacher-forced decode steps. The
-   reference envelope is erisinky's: mean KL 0.015 for blind multi-file
-   stitching, 0.0081 for a 0%-diff paste with 95/96 argmax, and rlyeh's own
-   long-context gate treats 0.041 absolute as an accumulation-order difference;
-   anything near that is a pass, and a broken key or a wrong ring row is O(1).
-3. **Time to first token.** `bench` replays an agent-shaped conversation over
-   real files from `src/` (8 reads of 1-6k tokens, occasional re-reads) at
-   8k and 32k context, flag off against flag on, same sampling and chunk:
-   TTFT, prompt tokens prefilled vs mounted, and cache bytes read. The claim
-   this must support is the reference work's: file ingestion drops to the
-   mount cost, and the rest of the prompt is unchanged.
+1. **Machinery (`verify`).** Prefill `T` deterministic tokens, save a cartridge
+   at the same position, reset, mount at 0, and compare the *whole sequence
+   state* byte for byte plus the next token's logits. No prefix divergence and
+   no partition difference is involved, so any difference is a mount bug. The
+   same command with `--split K` prefills the same tokens as two appends and no
+   cartridge at all: that row is the partition's own noise floor, the thing a
+   mounted run cannot avoid when the tokens after the mount fall on different
+   pages.
+2. **Blind stitch (`compare`).** `[prefix][span][suffix]` computed twice: as a
+   full prefill, and as `prefill prefix` + `mount span` + `prefill suffix`.
+   Reports max-abs, relative L2, top-1 agreement and mean KL over the top 64
+   logits, over the prompt position and 16 teacher-forced decode steps.
+   `--condition` adds a cartridge cut from the prompt's own prefix and mounted
+   where it was cut, and prints how many bytes of the state at the boundary
+   differ from the prefill it was cut from. That row is the mount alone.
+3. **Time to first token (`bench`).** An agent-shaped conversation over real
+   files from `src/`: system frame, tool results, a question, flag off against
+   flag on. `pack-repo` builds the cartridges for exactly the files `bench`
+   reads, in one model load.
+4. **Factual recall (`qa`).** Greedy answers to a question whose answer is a
+   constant in the mounted file, from the full prefill and from the mounted
+   prompt, plus the token agreement between the two.
 
-A fourth, cheaper check is `compare` over the pinned long-context texts
-(`~/code/rlyeh-ref/long/alice-3k|10k|32k`): split the text, pack the middle
-span, mount it, and compare against the same prompt prefilled whole. That gives
-a KL number on prose without writing a codebase fixture.
+The reference envelope is erisinky's: mean KL 0.015 for blind multi-file
+stitching, 0.0081 for a 0%-diff paste with 95/96 argmax. A broken key or a wrong
+ring row is O(1), so the gates separate sharply.
+
+### Measured
+
+Pending rows are marked. "Prefill row" is the last prompt position's logits;
+the rest are 16 teacher-forced decode steps on the same inputs.
+
+| Case | Mount | Prefill | `max abs` | rel-L2 | mean-KL(top64) | top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| mid-prompt, 8778-token prompt, 3336 tokens after the mount | 2433 tok at 3009 | 51.3 s -> 38.3 s (1.3x) | 9.18 | 0.29 | 0.096 (prefill row 0.032) | 16/17 |
+| the same prompt, cartridge cut from the prompt's own prefix | 2433 tok at 3009 | 51.3 s -> 38.3 s | 1.83 | 0.038 | 0.0032 (prefill row 0.0008) | 16/17 |
+| `verify`, mount at 0 (machinery only) | same position | - | PENDING | PENDING | PENDING | PENDING |
+| `verify --split`, no cartridge (partition noise) | none | - | PENDING | PENDING | PENDING | PENDING |
+| re-read then ask, 5493-token prompt, 51 tokens after the mount | 2433 tok at 3009 | PENDING | PENDING | PENDING | PENDING | PENDING |
+| `qa`, same prompt, "72 bytes / 32 coordinates" | 2433 tok | PENDING | - | - | - | PENDING |
+
+The two mid-prompt rows split the error into its two causes. A cartridge cut
+from the prompt's own prefix leaves the mount machinery as the only difference:
+KL 0.0008 at the prompt position, 1.83 absolute in the long tail (200k logits),
+which is what recomputing the 3336 tokens after the mount in shifted pages
+costs. The standalone row adds prefix conditioning on top: KL 0.032 at the
+prompt position and 0.096 across the decode steps. That is 20x the reference
+work's 0.015, and the difference is the shape of the prompt: they mount the
+re-read file at the end of the conversation, while this row leaves 3336 tokens
+of context to be prefilled over a span whose rows came from a different prefix.
+The fifth row is the same file placed immediately before the question, which is
+what a coding agent's re-read actually looks like.
+
+### What the prefix costs, in the model's own terms
+
+Two approximations are worth naming precisely, because only one of them is
+removable:
+
+- **Prefix conditioning.** The span's rows were computed after a 21-token frame
+  instead of the real prefix. Nothing stored in a cartridge can carry the
+  prefix's attention effects, so this is intrinsic to blind stitching; the
+  levers are which prefix the packer uses (`--sink-prefix`), how close to the
+  end of the prompt the span sits, and `--seam`.
+- **Log-scale temperature.** A full visit scales its query by
+  `tau = 1 + 0.1*log(max(1, (p+1)/8192))`, a function of absolute position, so a
+  row packed at position 2433 and mounted at 3009 is attended with `tau` 0.4%
+  larger (a row packed at 0 and mounted at 20,000, 8.6% larger). `verify`
+  isolates the machinery and `compare --condition` isolates position: the same
+  cartridge cut from the prompt's own prefix mounts with its `tau` intact and
+  leaves only partition noise.
 
 ## Limits
 
