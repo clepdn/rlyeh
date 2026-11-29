@@ -73,13 +73,16 @@ appended to a conversation renders the previous prompt unchanged, a coding
 agent's second and later turns are the case this covers, and `usage.cache_n`
 in the HTTP response reports how many prompt tokens were reused.
 
-Only extension, never a rewind, is sound here. One sequence holds 4 KiB of FP16
-K/V per token per visit over 48 visits, so 192 KiB per token of context (1.5 GiB
-at 8k tokens): snapshotting whole sequence states the way GLM-5.3's prefix ring
-does is not affordable next to the expert arena, and the sliding-window visits --
-two of every three -- keep a 1024-slot ring that cannot be rewound into even if
-the memory were free. An identical repeat of the same prompt is also recomputed,
-because the runtime only ever holds logits for the position it just consumed.
+Only extension, never a rewind, is sound here: the sliding-window visits -- two
+of every three -- keep a 1024-slot ring, so the runtime cannot be handed a
+mid-conversation rewind point at all. One sequence also holds 4 KiB of FP16 K/V
+per token per visit over 48 visits, 192 KiB per token of context, so keeping a
+second *live* sequence in VRAM (the way GLM-5.3's prefix ring keeps several) is
+not affordable next to this model's expert arena. An identical repeat of the same
+prompt is recomputed too, because the runtime only holds logits for the position
+it just consumed. `strata-server --full-reprefill` (or
+`RuntimeConfig::enable_incremental_kv_continuation = false`) restores a fresh
+sequence per request; `strata-chat` spells the same switch `--full-reprefill`.
 
 A reused request therefore runs its suffix through whatever chunking that suffix
 implies rather than through the chunking of a full prefill, so its logits can
@@ -101,9 +104,13 @@ of them on the client's side of the wire:
   matching.
 - text. The prompt is tokenized from bytes, and the byte-level BPE of the
   concatenated pieces is not guaranteed to return the model's own piece
-  sequence, so even a faithful echo can differ from what the model emitted. `strata-server --full-reprefill` (or
-`RuntimeConfig::enable_incremental_kv_continuation = false`) restores a fresh
-sequence per request; `strata-chat` spells the same switch `--full-reprefill`.
+  sequence, so even a faithful echo can differ from what the model emitted.
+
+  A host snapshot of the state at the end of the request's own prompt (about
+  385 MiB, and tens of milliseconds to copy, at a 2048-token prompt) would
+  remove that dependence on the client's echo, because the suffix would then be
+  prefilled from the client's version rather than matched against the model's.
+  It is not implemented.
 
 The expert cache survives between requests either way. Context capacity and
 prefill scratch are fixed at load. The generic
