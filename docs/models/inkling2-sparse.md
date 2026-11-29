@@ -8,6 +8,16 @@ everywhere, so prefill logits and the KV the prompt writes are unchanged.
 Default off; with the flag off nothing below runs and every existing golden,
 long gate and bit-identity test is unchanged.
 
+**Status: the mechanism works and makes decode much faster, but the selection
+is not good enough to turn on for a real prompt yet.** At 128k with the
+four-bit cache it lifts decode from 19.50 to 28.98 tok/s (attention 26.10 to
+8.58 ms/token) and leaves prefill byte-identical; on the 10k and 32k
+long-context gates, however, the 125-page selection moves the decode logits by
+rel-L2 0.93-0.97 (top-1 9/17 and 8/17), which is far beyond "some drift". The
+synthetic gates are green and the mechanism is exact when every page is
+selected, so the open question is the sketch's ranking quality on a real
+checkpoint's keys (see [Quality](#quality)).
+
 ## Why the full visits, and why only at decode
 
 A full visit keeps a context-sized ring and attends to every key before it, so
@@ -175,8 +185,8 @@ one GPU job at a time, with the four-bit cache on where the row says so.
 | pruning vs scalar oracle at 9000 tokens | same | pass: 125 of 141 pages, mix within 2e-5 of the oracle over those pages, drift vs dense nrms 0.019 (FP16) / 0.044 (kv4) |
 | batched rows = one-token steps | same | pass, bit-identical, both arms |
 | flag off: synthetic CUDA attention suite | `strata-tests 'Inkling 2 CUDA attention'` | 13/13 pass |
-| long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | |
-| long gates 10k/32k, flag on | same with `STRATA_INKLING2_SPARSE=1` | |
+| long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | pass, 0 failures, top-1 17/17 both |
+| long gates 10k/32k, flag on | same with `STRATA_INKLING2_SPARSE=1` | prefill deltas bit-identical to the flag-off arm; decode fails: logit rel-L2 0.93 / 0.97, top-1 9/17 and 8/17 |
 | needle 32k/100k, exact vs sparse | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench needle-32k\|needle-100k` | |
 | decode tok/s 32k/64k/128k, kv4 | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench bench-32k\|64k\|128k` | |
 
@@ -190,6 +200,51 @@ attention equal to dense with every page selected, and a page that is kept or
 dropped changing the mix. `tests/cuda/inkling2_sparse_device.cu` compares the
 device against that oracle: the sketch byte for byte, the page lists, every
 split's own max and sum, and the paged mix.
+
+## Quality
+
+The long-context gates are the sharpest evidence and they are **not**
+encouraging for the default selection at these ratios:
+
+| Gate | Arm | prefill max abs / rel-L2 | decode max abs / rel-L2 | top-1 |
+| --- | --- | --- | --- | --- |
+| 10,273 tok | flag off | 0.925 / 0.0301 | 2.091 / 0.0731 | 17/17, 0 failures |
+| 10,273 tok | `SPARSE=1` | 0.925 / 0.0301 (identical) | 25.57 / 0.928 | 9/17, 45 failures |
+| 32,801 tok | flag off | 1.054 / 0.0414 | 2.111 / 0.0800 | 17/17, 0 failures |
+| 32,801 tok | `SPARSE=1` | 1.054 / 0.0414 (identical) | 27.77 / 0.966 | 8/17, 48 failures |
+
+Prefill is byte-for-byte identical between the arms (the same max-abs and
+rel-L2 against the llama.cpp golden), which isolates the effect to decode
+attention. The worst residuals are at the two full visits the traces sample
+(`ffn_inp-17` and `ffn_inp-47`/`l_out-47`, rel-L2 0.7 to 1.45) while the sliding
+visits stay at their usual 0.005 to 0.01, i.e. the paged attention output itself
+is far from the dense one on the real weights, not a downstream effect. Top-1
+still agrees at most steps, so the pruned attention keeps the winning token but
+moves the scores by far too much to be called "some drift".
+
+Two things remain to be separated, and the desktop had to be handed back before
+the runs could finish:
+
+* a plumbing fault that only shows on the real checkpoint (the synthetic gates
+  pass: every-page selection is bit-identical to dense, and a pruned selection
+  matches the scalar oracle over the pages it reports);
+* selection quality: the sketch is the two-bit quantization of a 16-token
+  *mean* key with one scale for all 128 coordinates, and a real checkpoint's K
+  rows have outlier channels that shrink every other coordinate to a near-zero
+  digit, which would make the ranking close to arbitrary.
+
+The decisive cheap experiment is already scripted: `scripts/gate3k.sh` runs the
+3,137-token gate with the flag on, where the 50 pages that exist are fewer than
+`kSparseTopPages`, so every page is selected and the paged path must reproduce
+dense attention exactly. A pass there points at selection quality, a failure at
+plumbing.
+
+The needle harness is the second quality probe, and it is also inconclusive as
+it stands: at 32,768 tokens both arms quote the needle sentence in their
+reasoning ("I see: \"The secret pas...") but stop inside the quote, so a
+24-token budget could not separate retrieval from the budget (the harness now
+decodes 64); at 98,304 tokens the **exact** arm fails to retrieve the needle
+too, so that row measures the checkpoint and the harness rather than paging.
 
 ## Measurements
 
