@@ -67,8 +67,65 @@ validation procedure, and it defaults off pending a measurement on SM75+.
 Both paths preserve selection, FP32 expert arithmetic and combine order.
 There is no expert substitution or reduced-precision activation mode.
 
-Each request starts a fresh sequence; the expert cache survives between
-requests. Context capacity and prefill scratch are fixed at load. The generic
+### Cross-request prefix reuse
+
+The one sequence a runtime owns survives between requests. A request whose
+prompt is an **exact token extension** of what that sequence already consumed
+prefills only its suffix; anything else resets first. Since a turn that is
+appended to a conversation renders the previous prompt unchanged, a coding
+agent's second and later turns are the case this covers, and `usage.cache_n`
+in the HTTP response reports how many prompt tokens were reused.
+
+Only extension, never a rewind, is sound here: the sliding-window visits -- two
+of every three -- keep a 1024-slot ring, so the runtime cannot be handed a
+mid-conversation rewind point at all. One sequence also holds 4 KiB of FP16 K/V
+per token per visit over 48 visits, 192 KiB per token of context, so keeping a
+second *live* sequence in VRAM (the way GLM-5.3's prefix ring keeps several) is
+not affordable next to this model's expert arena. An identical repeat of the same
+prompt is recomputed too, because the runtime only holds logits for the position
+it just consumed. `strata-server --full-reprefill` (or
+`RuntimeConfig::enable_incremental_kv_continuation = false`) restores a fresh
+sequence per request; `strata-chat` spells the same switch `--full-reprefill`.
+
+A reused request therefore runs its suffix through whatever chunking that suffix
+implies rather than through the chunking of a full prefill, so its logits can
+differ from a fresh prefill's in the last bits, exactly as changing
+`--prefill-page-tokens` does. Selection, arithmetic and combine order are
+untouched.
+
+The reused prefix is everything the sequence consumed, i.e. the previous prompt
+*plus* the tokens the model generated for it, and the next prompt has to
+reproduce those bytes exactly. Three normalizations break that in practice, all
+of them on the client's side of the wire:
+
+- reasoning. The template renders an assistant turn's reasoning only when the
+  client sends it back in `reasoning_content` (which this server returns by
+  default). A client that replays only `content` loses the thinking block, so
+  the re-render is no longer an extension and nothing is reused.
+- tool calls. Call arguments re-render with sorted keys and compact separators,
+  so a turn whose generated argument JSON was not already canonical stops
+  matching.
+- text. The prompt is tokenized from bytes, and the byte-level BPE of the
+  concatenated pieces is not guaranteed to return the model's own piece
+  sequence, so even a faithful echo can differ from what the model emitted.
+
+  So the end of the request's own prompt -- the one boundary a client cannot
+  rewrite -- is kept as well: a host snapshot of the sequence state taken right
+  after prefill. It holds the consumed rows of the eight full-attention visits
+  (32 KiB per token), the 40 sliding rings whole (~320 MiB at a 1024-token prefill
+  chunk), and the short-conv and FFN post-conv histories: ~400 MiB at a 2k-token
+  prompt, ~2 GiB at 50k. When the next prompt extends that prompt but
+  not the tokens generated after it, the snapshot is restored and the client's
+  own version of the suffix is prefilled. That is what covers an agent that
+  replays `content` only or re-renders its tool calls, and it costs one
+  restore plus a suffix prefill instead of the whole prompt. Extension reuse
+  still wins when it applies, because it prefills less. One snapshot is kept, and
+  `STRATA_INKLING2_SNAPSHOT_GIB` (`0` disables, `2` default) bounds it: a state
+  larger than the budget is not snapshotted, and the request then only reuses the
+  live sequence by exact extension.
+
+The expert cache survives between requests either way. Context capacity and
+prefill scratch are fixed at load. The generic
 placement planner does not model these allocations; verbose load output reports
 reserved device memory and pinned expert weights.
 
@@ -81,6 +138,7 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_PROMOTE_DECODE` | `8` | Maximum new resident records per one-token forward. `0` disables these promotions. |
 | `STRATA_INKLING2_PROMOTE_PREFILL` | `96` | Maximum new resident records per multi-token chunk. `0` disables these promotions. |
 | `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
+| `STRATA_INKLING2_SNAPSHOT_GIB` | `2` | Host budget for one prompt-boundary snapshot of the live sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies); a prompt whose state exceeds it is prefilled in full. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
@@ -128,3 +186,92 @@ and verifies that reset followed by partitioned prefill preserves the sequence.
 A separate test compares all 48 residual streams plus the prefill and first
 decode logits against the in-tree FP32 CPU reference with matching FP16 KV,
 without llama.cpp's activation rounding.
+
+## Long context and the VRAM budget
+
+`--context-size` fixes the exact FP16 KV capacity: the 8 full-attention visits
+cost 32 KiB per token (4.0 GiB at 131,072 tokens); the 40 sliding-window
+visits use fixed 1,024-token rings. Load reserves memory in this order: KV and
+attention scratch, the remaining workspace, the spine weights (1.24 GiB) and
+`STRATA_INKLING2_VRAM_HEADROOM_GIB`. The expert arena gets what is left.
+If the requested `--prefill-page-tokens` does not fit, only the page is halved
+until it does; context and KV precision never change. If even a one-token page
+does not fit, load fails and names the sizes. Verbose load output reports the
+breakdown. At 131,072 tokens on an 8 GiB card (page 1,024): spine 1.24 GiB,
+attention+KV 4.53 GiB, workspace 0.21 GiB, expert arena 0.78 GiB (180 slots),
+0.5 GiB free. Most routed experts are therefore computed by the CPU workers.
+
+Hybrid decode CPU workers are memory-bandwidth bound: at 128K with the small
+arena (about 210 CPU routes per token, ~1 GB of expert weights) 4, 6, 8 and 12
+workers decoded 18.1, 20.8, 21.9 and 21.5 tok/s (synthetic history, see
+below), and 16 workers collapsed to 4.4 tok/s because the spinning workers
+oversubscribe the 16 hardware threads. Keep the default of 8 (one per physical
+core). Reading some misses over PCIe from the GPU instead of on the CPU
+(probe only, not shipped) changed decode from 21.9 to 22.1 tok/s, within noise.
+
+Synthetic long-decode check (8 GiB RTX 2080 SUPER, Ryzen 7 7800X3D, one real
+1,024-token prefill whose KV is repeated to fill the context; decode of 48
+tokens after 16 burn-in; not a real long-prompt measurement): 64K context
+decoded at 33.9 tok/s (attention 10.2 ms/token, MoE 12.6 ms/token, 80% arena
+hits) and 128K at 21.9 tok/s (attention 15.2 ms/token, MoE 25.1 ms/token, 45%
+arena hits, 210 CPU routes/token).
+
+For long prompts, set `STRATA_INKLING2_LONG_GOLDENS` to the pinned
+`rlyeh-ref/long` directory as well. The `strata-inkling2-long-gpu-*` CTests
+compare default prefill chunks with 127-token chunks, which wrap the SWA
+ring at different positions. They compare 17 logits rows (prefill plus 16
+teacher-forced decode steps) and sampled attention/FFN residuals at the SWA
+and log-scale transitions and near the end of each prompt.
+
+```sh
+export STRATA_INKLING2_GGUF="$M"
+export STRATA_INKLING2_LONG_GOLDENS="$HOME/code/rlyeh-ref/long"
+flock /tmp/rlyeh-gpu.lock ctest --test-dir build-inkling2 -R 'strata-inkling2-long-gpu-' --output-on-failure
+```
+
+Both programs need the NVIDIA driver library on the loader path; a build with
+`STRATA_ENABLE_CUDA=OFF` links the CUDA runtime statically but still opens
+`libcuda.so.1` at run time, and without it `Inkling2Runtime::device_count()`
+returns 0 and every CUDA case skips. On NixOS that is
+`LD_LIBRARY_PATH=/run/opengl-driver/lib`.
+
+At 3,137 prompt tokens the KV cache is 0.41 GiB, at 10,273 it is 0.63 GiB and
+at 32,801 it is 1.31 GiB; at 128k it is 4.31 GiB, because the eight full
+visits keep every position. On an 8 GiB card that leaves too little for the
+expert arena, so the long-context gates run with
+`STRATA_INKLING2_EXPERT_CACHE_GIB=0`. Residency never changes which experts a
+token uses; it only changes where their weights are read from.
+
+Measured margins against the CPU goldens (SM75, one sequence, cache disabled,
+default 1024-token chunks and 127-token chunks, 17 teacher-forced logits rows):
+
+| Prompt | prefill max abs | decode max abs | residual max rel-L2 | top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| `alice-3k` | 0.69 | 2.18 | 0.118 | 17/17 |
+| `alice-10k` | 0.92 | 1.63 | 0.118 | 17/17 |
+| `alice-32k` | 0.93 | 3.65 | 0.118 | 17/17 |
+
+The 0.118 outlier is `ffn_inp-17` at position 1023, and it is the oracle that
+is the outlier. The in-tree reference reproduces it in both numeric modes
+(0.1180 `LlamaCppCpu`, 0.1184 `Fp32`) against the device's 0.1182, and llama.cpp
+disagrees with *itself* by 0.120 at that node when only its ubatch size changes
+from 128 to 1 (visit 0 still matches to 1e-6), so the spread belongs to the
+oracle's own accumulation, not to this path or to activation rounding.
+Partitions of the same prompt are not always bit-identical once the
+sliding-window ring wraps: positions 1023, 1024, 8191 and 8192 stay exactly
+equal, 3k is bit-identical throughout, and the 10k and 32k runs differ by at
+most 1.6e-3 relative (0.041 absolute in the logits, at 10k in the third loop
+pass, visits 29/46/47) and 9.1e-5 relative at 32k, with the same argmax
+everywhere. That is FP32 accumulation order, not a different set of keys; a
+wrong key or a premature eviction is O(0.1).
+
+The in-tree CPU reference runs one token at a time regardless of the prefill
+partition and takes substantially longer: measured 1.4 s/token with four
+threads and other work on the machine, so the 3k+10k history is about four
+hours per numeric mode. That is why both modes are opt-in. To run its two numeric modes on
+the same 3k and 10k histories, set `STRATA_INKLING2_LONG_CPU=1` and run:
+
+```sh
+STRATA_INKLING2_LONG_CPU=1 nice -n 19 ctest --test-dir build-inkling2 \
+  -R 'strata-inkling2-long-(fp32|llamacpp)$' --output-on-failure
+```

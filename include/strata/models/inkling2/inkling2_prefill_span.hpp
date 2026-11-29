@@ -82,10 +82,11 @@ struct PrefillSpanStep {
     friend bool operator==(const PrefillSpanStep&, const PrefillSpanStep&) = default;
 };
 
-// The issue order of one forward for `tokens` tokens starting at `position`,
-// which must be a whole number of tiles (a chunked page: all 48 visits per
-// chunk, attention then experts; a span page: per visit, every tile's
-// attention and then the experts for the whole page).
+// The issue order of one forward for `tokens` tokens starting at `position`
+// (a chunked page: all 48 visits per chunk, attention then experts; a span
+// page: per visit, every tile's attention and then the experts for the whole
+// page). Any start position is fine: both paths step by chunk from it, so a
+// prefix-reuse suffix or a restored snapshot keeps the chunked partition.
 [[nodiscard]] ParseResult<std::vector<PrefillSpanStep>> prefill_span_steps(
     const PrefillSpanPlan& plan, int position, int tokens);
 

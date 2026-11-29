@@ -116,9 +116,8 @@ ParseResult<std::vector<PrefillSpanStep>> prefill_span_steps(const PrefillSpanPl
     if (tokens <= 0 || tokens > plan.page()) {
         return fail("Inkling 2 prefill span: forward length is not a page");
     }
-    if (position < 0 || position % plan.chunk != 0 || tokens > plan.context - position) {
-        return fail("Inkling 2 prefill span: forward position is not on a chunk boundary "
-                    "or exceeds the context");
+    if (position < 0 || tokens > plan.context - position) {
+        return fail("Inkling 2 prefill span: forward position exceeds the context");
     }
     auto& steps = result.value;
     if (!plan.visit_major()) {

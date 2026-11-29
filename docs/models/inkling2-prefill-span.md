@@ -49,6 +49,15 @@ controllers, the controller ranks, the attention output and the attention
 object's own scratch. The router, the expert projection, the combine and the
 final logits work on the page.
 
+The page's fixed buffers are part of the device's `workspace()` inventory, so
+they go through the same exact VRAM admission as the rest of the scratch
+(`inkling2_runtime_device.cu`): a page is admitted only when the attention
+object's real allocation plus this workspace, the spine weights and the
+configured reserve fit, and otherwise the prefill chunk halves until they do.
+Halving keeps a page a whole number of chunks, and the runtime re-derives its
+plan from the chunk that was actually admitted, so a smaller chunk costs more
+tiles per page rather than a moved partition.
+
 Buffer footprint (context 32,768, chunk 1024, MiB; `prefill_span_footprint`, which keeps the
 page buffers in every row; the shipped chunked path does not allocate the
 FFN-input and attention-output buffers, 18.8 MiB of the 1,847.1 below):
@@ -147,8 +156,11 @@ property of the device code, so the CUDA runtime test is what exercises it:
   that combination too and treat any difference as the variant question. The
   router, `combine_conv` and the per-route expert dots are per token and do not
   depend on the page length.
-- **Chunk-aligned pages.** A page must start on a chunk boundary, so a short
-  tail page keeps the chunked path's boundaries instead of shifting them.
+- **Any start position.** Both paths step by chunk from whatever position the
+  sequence is at, so the tile partition is the chunked one even when a page
+  starts mid-conversation — which is what prefix reuse and snapshot restore do
+  when they hand the runtime a suffix to prefill (S11). A page does not need to
+  be chunk-aligned, only to start where the chunked path would have started.
 
 The paths differ only in the order of independent work, so the logits are
 bit-identical, not merely close. That is also why the option can default off

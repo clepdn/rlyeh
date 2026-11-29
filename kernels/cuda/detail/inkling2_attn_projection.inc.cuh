@@ -65,67 +65,106 @@ __global__ void decode_input_project(Q8Job q, Q8Job k, Q8Job v, Q8Job rel, Q8Job
     if (lane == 0) job.output[row] = value;
 }
 
-__global__ void decode_output_project(const void* weights, const float* input, float* output) {
+// Each projection row owns its convolution channel. Keep the original four
+// fmaf operations and FP32 rounding, but avoid a scratch round-trip and launch.
+__global__ void decode_output_project(const void* weights, const float* input, float* history,
+                                      const float* taps, float* output, int* position) {
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * kDecodeRowsPerBlock + threadIdx.x / 32;
     const float value = decode_q8_row<kQ>(weights, input, row, lane);
-    if (lane == 0) output[row] = value;
+    if (lane != 0) return;
+    float* state = history + 6 * kKv + 3 * row;
+    float convolution = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) convolution = fmaf(state[i], taps[4 * row + i], convolution);
+    convolution = fmaf(value, taps[4 * row + 3], convolution);
+    output[row] = (value + convolution) * 0.4472135954999579F;
+    shift_history(state, value);
+    // No other block in this kernel reads position. The following visit is
+    // ordered after every channel finishes by the caller's stream.
+    if (row == 0) ++*position;
 }
 
-// Wider prefill uses a tiled GEMM; weights remain in their native Q8_0
-// format and are dequantized into FP32 shared memory for each K tile. No
-// extra rounding of the FP32 activations, or persistent widened weights.
-__global__ void prefill_q8(const GgmlBlockQ8_0* weights, int rows, int columns,
-                           const float* input, int tokens, float* out) {
-    constexpr int m = 32; // tokens per block
-    constexpr int n = 64; // output channels per block
-    constexpr int k = 32; // a whole Q8_0 block along the reduction axis
-    constexpr int threads = 128;
-    __shared__ float a[k][n], b[k][m];
-    const int thread = threadIdx.x;
-    const int row = blockIdx.x * n;
-    const int token = blockIdx.y * m;
-    const int col_lane = thread % 16;
-    const int tok_lane = thread / 16;
-    const int blocks = columns / k;
-    float accum[4][4]{};
+// Tensor-core prefill projection on SM75 mma.sync m16n8k8. Q8_0 codes are
+// small integers, exact in FP16. FP32 activations are split into an FP16 high
+// part and residual (two MMAs). The eight MMAs of one 32-wide Q8_0 block start
+// from zero; the block sum is then scaled by its FP16 scale with an FP32 fmaf,
+// so in-MMA truncation never sees the running sum. No widened weight copy.
+__device__ __forceinline__ void q8_mma(float (&c)[4], unsigned a0, unsigned a1, unsigned b) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
+}
+
+constexpr int kQ8MmaTile = 64;          // tokens and output rows per CTA
+constexpr int kQ8MmaStride = 32 + 8;    // halves per staged row
+
+__global__ __launch_bounds__(128) void prefill_q8_mma(const GgmlBlockQ8_0* weights, int rows, int columns,
+                                                      const float* input, int tokens, float* out) {
+    __shared__ __align__(16) __half xh[kQ8MmaTile * kQ8MmaStride];
+    __shared__ __align__(16) __half xl[kQ8MmaTile * kQ8MmaStride];
+    __shared__ __align__(16) __half wq[kQ8MmaTile * kQ8MmaStride];
+    __shared__ float wd[kQ8MmaTile];
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int group = lane / 4, quad = lane % 4;
+    const int token0 = blockIdx.y * kQ8MmaTile, row0 = blockIdx.x * kQ8MmaTile;
+    const int wm = (warp % 2) * 32, wn = (warp / 2) * 32;
+    const int blocks = columns / 32;
+    float acc[2][4][4]{};
     for (int block = 0; block < blocks; ++block) {
-        for (int i = thread; i < n * k; i += threads) {
-            const int r = i / k;
-            const int d = i % k;
-            const auto& wb = weights[static_cast<std::size_t>(row + r) * blocks + block];
-            const float scale = __half2float(__ushort_as_half(wb.d));
-            a[d][r] = scale * static_cast<float>(wb.qs[d]);
+        for (int i = tid; i < kQ8MmaTile * 32; i += 128) {
+            const int t = i / 32, k = i % 32;
+            const float v = token0 + t < tokens ? input[static_cast<std::size_t>(token0 + t) * columns + block * 32 + k] : 0.0F;
+            const __half hi = __float2half_rn(v);
+            xh[t * kQ8MmaStride + k] = hi;
+            xl[t * kQ8MmaStride + k] = __float2half_rn(v - __half2float(hi));
         }
-        for (int i = thread; i < m * k; i += threads) {
-            const int t = i / k;
-            const int d = i % k;
-            b[d][t] = token + t < tokens ? input[static_cast<std::size_t>(token + t) * columns + block * k + d]
-                                         : 0.0F;
+        for (int i = tid; i < kQ8MmaTile * 16; i += 128) {
+            const int r = i / 16, k = 2 * (i % 16);
+            const auto& wb = weights[static_cast<std::size_t>(row0 + r) * blocks + block];
+            const unsigned pair = *reinterpret_cast<const std::uint16_t*>(wb.qs + k);
+            *reinterpret_cast<__half2*>(&wq[r * kQ8MmaStride + k]) =
+                __halves2half2(__int2half_rn(static_cast<std::int8_t>(pair)), __int2half_rn(static_cast<std::int8_t>(pair >> 8)));
+            if (k == 0) wd[r] = __half2float(__ushort_as_half(wb.d));
         }
         __syncthreads();
-        for (int d = 0; d < k; ++d) {
-            float x[4], w[4];
+        float part[2][4][4]{};
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                x[i] = b[d][tok_lane + 8 * i];
-                w[i] = a[d][col_lane + 16 * i];
+        for (int ks = 0; ks < 4; ++ks) {
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int r = (wm + m * 16 + group) * kQ8MmaStride + ks * 8 + 2 * quad;
+                const unsigned h0 = *reinterpret_cast<const unsigned*>(&xh[r]);
+                const unsigned h1 = *reinterpret_cast<const unsigned*>(&xh[r + 8 * kQ8MmaStride]);
+                const unsigned l0 = *reinterpret_cast<const unsigned*>(&xl[r]);
+                const unsigned l1 = *reinterpret_cast<const unsigned*>(&xl[r + 8 * kQ8MmaStride]);
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    const unsigned b = *reinterpret_cast<const unsigned*>(&wq[(wn + n * 8 + group) * kQ8MmaStride + ks * 8 + 2 * quad]);
+                    q8_mma(part[m][n], h0, h1, b);
+                    q8_mma(part[m][n], l0, l1, b);
+                }
             }
+        }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+        for (int m = 0; m < 2; ++m) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) accum[i][j] = fmaf(x[i], w[j], accum[i][j]);
+            for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[m][n][j] = fmaf(part[m][n][j], wd[wn + n * 8 + 2 * quad + (j & 1)], acc[m][n][j]);
+                }
             }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int t = token + tok_lane + 8 * i;
-        if (t >= tokens) continue;
+    for (int m = 0; m < 2; ++m) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            out[static_cast<std::size_t>(t) * rows + row + col_lane + 16 * j] = accum[i][j];
+            const int t = token0 + wm + m * 16 + group + (j / 2) * 8;
+            if (t >= tokens) continue;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) out[static_cast<std::size_t>(t) * rows + row0 + wn + n * 8 + 2 * quad + (j & 1)] = acc[m][n][j];
         }
     }
 }

@@ -1,3 +1,5 @@
+#include "inkling2_sequence.hpp"
+
 #include "strata/engine/model_executor.hpp"
 #include "strata/engine/runtime_support.hpp"
 #include "strata/models/inkling2/inkling2_chat.hpp"
@@ -13,7 +15,6 @@
 namespace strata {
 namespace {
 
-using Clock = std::chrono::steady_clock;
 constexpr char kThinking[] = "<|content_thinking|>";
 constexpr char kEndMessage[] = "<|end_message|>";
 constexpr char kModelMessage[] = "<|message_model|>";
@@ -47,14 +48,28 @@ public:
         if (!loaded.ok()) return loaded;
         if (cfg.verbose || cfg.load_progress) {
             const auto mem = runtime_.profile();
-            std::cerr << "[inkling2] VRAM allocations " << format_bytes(mem.vram_bytes)
-                      << " (expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
-                      << mem.expert_cache_slots << " slots), pinned host experts "
-                      << format_bytes(mem.pinned_expert_bytes) << ", embeddings "
-                      << format_bytes(mem.pinned_other_bytes) << '\n';
+            std::cerr << "[inkling2] context " << options.context << ", prefill page " << mem.prefill_chunk_tokens
+                      << " tokens; device allocations " << format_bytes(mem.vram_bytes)
+                      << " (spine " << format_bytes(mem.spine_bytes)
+                      << ", attention+KV " << format_bytes(mem.attention_bytes) << " (full-attention KV "
+                      << format_bytes(mem.full_kv_bytes) << ", FP16)"
+                      << ", workspace " << format_bytes(mem.workspace_bytes)
+                      << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
+                      << mem.expert_cache_slots << " slots); device free " << format_bytes(mem.free_vram_bytes)
+                      << "; pinned host experts " << format_bytes(mem.pinned_expert_bytes)
+                      << ", embeddings " << format_bytes(mem.pinned_other_bytes) << '\n';
         }
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;
+        // One prompt-boundary snapshot, if the sequence state fits the host
+        // budget (STRATA_INKLING2_SNAPSHOT_GIB; 0 disables it). The state size
+        // grows with the consumed positions, so the budget is checked at each
+        // capture rather than here.
+        snapshot_ = inkling2::PromptSnapshot(static_cast<std::size_t>(
+            options.snapshot_gib * 1024.0 * 1024.0 * 1024.0));
+        // A fresh runtime holds no history, whatever the previous executor did.
+        ledger_.invalidate();
+        continuation_ = cfg.enable_incremental_kv_continuation;
         return {};
     }
 
@@ -92,80 +107,41 @@ public:
             result.errors.emplace_back("Inkling 2 does not support future-entropy lookahead");
             return result;
         }
-        result.prompt_token_ids = std::move(encoded.value);
-        result.metrics.prompt_tokens = result.prompt_token_ids.size();
-        if (options.maximum_new_tokens == 0) return result;
-        // This facade starts a fresh sequence per chat request. The low-level
-        // runtime supports contiguous appends, not arbitrary prefix rewind.
-        const auto prefill = Clock::now();
-        auto checked = runtime_.reset();
-        if (checked.ok()) checked = runtime_.append(result.prompt_token_ids);
-        if (!checked.ok()) {
-            result.errors = std::move(checked.errors);
-            return result;
-        }
-        result.metrics.prefill_tokens = result.prompt_token_ids.size();
-        result.metrics.prefill_seconds = std::chrono::duration<double>(Clock::now() - prefill).count();
-
-        const auto begin = Clock::now();
-        StopSequenceBuffer output(options.stop);
-        std::mt19937_64 random(options.sampling.seed);
-        std::vector<std::uint32_t> counts(tokenizer_.vocabulary_size());
-        const auto model_tag = tokenizer_.token_id(kModelMessage);
-        const auto text_tag = tokenizer_.token_id(kText);
-        const auto thinking_tag = tokenizer_.token_id(kThinking);
-        const auto end_tag = tokenizer_.token_id(kEndMessage);
-        const bool keep_frames = !options.tools.empty();
-        bool thinking = false;
-        for (std::uint32_t i = 0; i < options.maximum_new_tokens; ++i) {
-            auto sampled = sample_logits(runtime_.logits(), options.sampling,
-                                         {counts, result.generated_token_ids}, random);
-            if (!sampled.ok()) {
-                result.errors = std::move(sampled.errors);
-                break;
-            }
-            const auto token = sampled.token;
-            if (tokenizer_.eos_token_id() == token || tokenizer_.eot_token_id() == token) {
-                result.stopped = true;
-                break;
-            }
-            ++counts[token];
-            result.generated_token_ids.push_back(token);
-            if (options.sampling.return_logprobs) result.logprobs.push_back(std::move(sampled));
-
-            // The tool protocol needs the model header (before the function
-            // name) and end_message to find each invocation. With no tools,
-            // keep the existing plain-text + reasoning stream.
-            const auto id = static_cast<std::int32_t>(token);
-            if (keep_frames ||
-                (id != model_tag && id != text_tag && (id != end_tag || thinking))) {
-                auto piece = tokenizer_.decode_token(token);
-                if (!piece.ok()) {
-                    result.errors = std::move(piece.errors);
-                    break;
-                }
-                output.append(token, piece.value, on_token);
-            }
-            if (id == thinking_tag) thinking = true;
-            if (id == end_tag) thinking = false;
-            if (output.stopped() || output.cancelled() || i + 1 == options.maximum_new_tokens) break;
-            checked = runtime_.append(std::span(&token, 1));
-            if (!checked.ok()) {
-                result.errors = std::move(checked.errors);
-                break;
-            }
-        }
-        output.finish(on_token);
-        result.stopped = result.stopped || output.stopped() || output.cancelled();
-        result.text = output.text();
-        result.metrics.decode_tokens = result.generated_token_ids.size();
-        result.metrics.decode_seconds = std::chrono::duration<double>(Clock::now() - begin).count();
-        return result;
+        // The request keeps whatever this sequence already holds when its whole
+        // prompt is an exact extension of it; see inkling2_sequence.hpp.
+        auto presentation = presentation_for(options);
+        return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
+                                           presentation, continuation_, on_token);
     }
 
 private:
+    [[nodiscard]] inkling2::SequencePresentation presentation_for(
+        const GenerationOptions& options) const {
+        inkling2::SequencePresentation presentation;
+        presentation.model_tag = tokenizer_.token_id(kModelMessage);
+        presentation.text_tag = tokenizer_.token_id(kText);
+        presentation.thinking_tag = tokenizer_.token_id(kThinking);
+        presentation.end_tag = tokenizer_.token_id(kEndMessage);
+        presentation.keep_frames = !options.tools.empty();
+        presentation.vocabulary = tokenizer_.vocabulary_size();
+        for (const auto id : {tokenizer_.eos_token_id(), tokenizer_.eot_token_id()}) {
+            if (id) presentation.end_turn_tokens.push_back(*id);
+        }
+        presentation.decode = [this](std::uint32_t token) {
+            return tokenizer_.decode_token(token);
+        };
+        return presentation;
+    }
+
     inkling2::Inkling2Runtime runtime_;
     Inkling2Tokenizer tokenizer_;
+    // What this sequence has consumed, so the next request can prefill only its
+    // suffix. Reset by initialize(); never shared between executors.
+    inkling2::SequenceLedger ledger_;
+    // The state at the end of the last request's prompt, for a client that
+    // replays its own history rather than the model's tokens.
+    inkling2::PromptSnapshot snapshot_;
+    bool continuation_{true};
     std::uint32_t context_{};
 };
 

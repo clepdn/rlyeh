@@ -120,6 +120,11 @@ struct VisitEvents {
     cudaEvent_t visit_begin{};
 };
 
+// FFN post-conv history of one sequence: three taps per visit.
+constexpr std::size_t ffn_history_bytes() noexcept {
+    return sizeof(float) * kAttentionVisits * (kMoeConvTaps - 1) * kHidden;
+}
+
 }  // namespace
 
 struct RuntimeDevice::State {
@@ -154,7 +159,7 @@ struct RuntimeDevice::State {
     // Visit-major page length (0: chunked path) and the row count of the
     // page-sized buffers: residual streams, FFN input, router and expert
     // workspace, and the route log. `chunk`-sized buffers keep the same row
-    // count as before.
+    // count as before. `span` must agree with PrefillSpanPlan::visit_major().
     const int span;
     const int rows;
     const int stride;       // row stride of the chunk-sized buffers
@@ -174,9 +179,6 @@ struct RuntimeDevice::State {
     float* bank_first{};
     float* bank_last{};
     float* attn_inputs{};
-    float* msg_a{};
-    float* msg_kv{};
-    float* controllers{};
     float* ffn_input{};   // [rows, hidden]: normalized MoE input of the page
     float* attn_out{};    // [chunk, hidden]: one tile's attention output
     float* rank{};
@@ -222,6 +224,39 @@ struct RuntimeDevice::State {
     int route_tokens{};
     float* logits{};
     std::vector<float> trace_buffer;
+    // Position of the sequence the last forward ran at, i.e. how many tokens it
+    // has consumed. forward() and forward_span() write it; restore_sequence()
+    // moves the sequence to the restored position.
+    std::uint32_t position_in_use{};
+
+    // Shared inventory for planning and allocating the runtime's device buffers.
+    // Attention allocates and accounts for its own visit caches and workspace.
+    // A visit-major page carries the per-token state (the residual streams, the
+    // normalized FFN input, the router and expert workspace and the route log)
+    // for `rows` = max(span, page) tokens, while everything consumed inside one
+    // chunk of a visit stays `page`-sized, so the admission loop is what keeps
+    // the page honest against real VRAM.
+    template<typename Reserve>
+    bool workspace(std::size_t page, Reserve reserve) {
+        const std::size_t rows = span > 0 && static_cast<std::size_t>(span) > page
+                                     ? static_cast<std::size_t>(span) : page;
+        const std::size_t elements = rows * kHidden, tile = page * kHidden, routes = rows * kMoeTop;
+        auto& m = moe;
+        if (!reserve(ids, rows) || !reserve(current, elements) || !reserve(other, elements) ||
+            !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
+            !reserve(attn_inputs, 3 * tile) || !reserve(rank, 3 * page * kRank) ||
+            !reserve(logits, 200058) || !reserve(ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden) ||
+            !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
+            !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
+            !reserve(m.down, routes * kHidden)) return false;
+        for (auto& block : blocks) if (!reserve(block, elements)) return false;
+        // Only the visit-major page path uses these; without a span the
+        // chunked path's footprint and arena are exactly what they were.
+        if (span > 0 && (!reserve(ffn_input, elements) || !reserve(attn_out, tile))) return false;
+        return reserve(table, kTableEntries) && reserve(selected, routes) && reserve(resident, kTableEntries) &&
+               reserve(seq, 1) && reserve(groups, kMoeExperts) && reserve(route_list, routes) &&
+               reserve(cpu, 1 + kMoeTop) && reserve(failed, 1);
+    }
 
     template<typename T>
     bool alloc(T*& out, std::size_t count, std::string& error) {
@@ -299,49 +334,61 @@ RuntimeDevice::RuntimeDevice() = default;
 RuntimeDevice::~RuntimeDevice() = default;
 int RuntimeDevice::count() noexcept { return ggml_quant_device_count(); }
 
-bool RuntimeDevice::initialize(const RuntimeOptions& options, std::string& error) {
+bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error) {
     int major{}, minor{};
     if (!ggml_quant_device_initialize(options.device, major, minor, error)) return false;
-    auto s = std::make_unique<State>(options);
-    if (!ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error)) return false;
-    s->attention = std::make_unique<Inkling2Attention>();
-    std::size_t free_before{}, free_after{}, capacity{};
-    if (!ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) ||
-        !s->attention->initialize(static_cast<int>(options.context), static_cast<int>(options.chunk), s->stream, error) ||
-        !ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) return false;
-    // S4 owns its own KV, attention workspace and attention-conv histories.
-    s->totals.vram_bytes = free_before > free_after ? free_before - free_after : 0;
-    // Page-sized buffers hold the per-token state a visit-major page carries
-    // between visits; tile-sized ones are consumed inside one chunk of a visit
-    // and keep the chunked path's footprint.
-    const std::size_t chunk = options.chunk, tile = chunk * kHidden;
-    const std::size_t rows = static_cast<std::size_t>(s->rows), page = rows * kHidden;
-    const std::size_t routes = rows * kMoeTop;
-    auto& m = s->moe;
-    if (!s->alloc(s->ids, rows, error) || !s->alloc(s->current, page, error) ||
-        !s->alloc(s->other, page, error) || !s->alloc(s->bank_first, page, error) ||
-        !s->alloc(s->bank_last, page, error) ||
-        !s->alloc(s->attn_inputs, 3 * tile, error) || !s->alloc(s->msg_a, 2 * tile, error) ||
-        !s->alloc(s->msg_kv, 2 * tile, error) || !s->alloc(s->controllers, 3 * tile, error) ||
-        !s->alloc(s->rank, 3 * chunk * kRank, error) || !s->alloc(s->logits, 200058, error) ||
-        !s->alloc(s->ffn_history, kAttentionVisits * (kMoeConvTaps - 1) * kHidden, error) ||
-        !s->alloc(m.logits, rows * kMoeExperts, error) ||
-        !s->alloc(s->route_log, kAttentionVisits * routes, error) ||
-        !s->alloc(m.weights, routes, error) || !s->alloc(m.situ, routes * kMoeIntermediate, error) ||
-        !s->alloc(m.down, routes * kHidden, error)) return false;
-    for (auto& block : s->blocks) if (!s->alloc(block, page, error)) return false;
-    // Only the visit-major page path uses these, so the chunked path's
-    // footprint and arena stay exactly as they were.
-    if (s->span > 0 && (!s->alloc(s->ffn_input, page, error) || !s->alloc(s->attn_out, tile, error))) {
-        return false;
+    std::size_t free_start{}, capacity{};
+    if (!ok(cudaMemGetInfo(&free_start, &capacity), "read VRAM capacity", error)) return false;
+    // Exact budget: the context (and its FP16 KV) is fixed by the request; only
+    // the prefill page may shrink. A page is admitted when, after attention's
+    // real allocation, the rest of the workspace, the spine weights and the
+    // configured reserve still fit. The remainder becomes the expert arena.
+    const auto reserve = static_cast<std::uint64_t>(options.vram_headroom_gib * 1073741824.0);
+    std::unique_ptr<State> s;
+    std::string attention_error;
+    for (auto page = options.chunk;; page /= 2) {
+        auto trial = options;
+        trial.chunk = page;
+        s = std::make_unique<State>(trial);
+        std::size_t free_before{}, free_after{};
+        s->attention = std::make_unique<Inkling2Attention>();
+        std::uint64_t workspace = 0;
+        s->workspace(page, [&](auto*&, std::size_t count) { workspace += count * sizeof(float); return true; });
+        if (ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error) &&
+            ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) &&
+            s->attention->initialize(static_cast<int>(options.context), static_cast<int>(page), s->stream,
+                                     attention_error) &&
+            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
+            // workspace() counts float-sized elements; the few int/pointer-width
+            // buffers are no larger than 4 bytes per element, except the table.
+            workspace += kTableEntries * (sizeof(MoeExpert) - sizeof(float));
+            if (free_after >= spine_bytes + workspace + reserve) {
+                s->totals.vram_bytes = free_before - free_after;
+                s->totals.attention_bytes = free_before - free_after;
+                s->totals.full_kv_bytes = 8ULL * options.context * (kAttentionKvHeads * kAttentionHeadSize) * 2 * sizeof(std::uint16_t);
+                options.chunk = page;
+                break;
+            }
+            attention_error = "spine, scratch and reserve do not fit";
+        }
+        if (page <= 1) {
+            error = "Inkling 2: context " + std::to_string(options.context) + " does not fit in " +
+                    std::to_string(free_start >> 20) + " MiB of free VRAM with " +
+                    std::to_string(spine_bytes >> 20) + " MiB spine weights and a " +
+                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error +
+                    "); lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
+            return false;
+        }
+        s.reset();
     }
-    m.ids = s->route_log;
+    s->totals.prefill_chunk_tokens = options.chunk;
+    if (!s->workspace(options.chunk, [&](auto*& ptr, std::size_t count) { return s->alloc(ptr, count, error); }))
+        return false;
+    s->totals.workspace_bytes = s->totals.vram_bytes - s->totals.attention_bytes;
+    s->moe.ids = s->route_log;
     s->grouped = options.grouped_prefill;
-    if (!s->alloc(s->table, kTableEntries, error) || !s->alloc(s->selected, routes, error) ||
-        !s->alloc(s->resident, kTableEntries, error) || !s->alloc(s->seq, 1, error) ||
-        !s->alloc(s->groups, kMoeExperts, error) || !s->alloc(s->route_list, routes, error) ||
-        !s->alloc(s->cpu, 1 + kMoeTop, error) || !s->alloc(s->failed, 1, error) ||
-        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
+    const std::size_t routes = static_cast<std::size_t>(s->rows) * kMoeTop;
+    if (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
             "allocate residency table", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
             "allocate status word", error) ||
@@ -389,6 +436,7 @@ void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool map
     std::byte* dest{};
     if (!s.alloc(dest, bytes, error) ||
         !ok(cudaMemcpy(dest, source, bytes, cudaMemcpyHostToDevice), "upload weight", error)) return nullptr;
+    s.totals.spine_bytes += bytes;
     return dest;
 }
 
@@ -457,6 +505,8 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
         slots[cls] = s.slot_base[cls].size();
     }
     s.totals.expert_cache_slots = slots[0] + slots[1];
+    if (!ok(cudaMemGetInfo(&free, &capacity), "read remaining VRAM", error)) return false;
+    s.totals.free_vram_bytes = free;
     return true;
 }
 
@@ -560,6 +610,9 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
     const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
     const int size = tokens * kHidden;
+    // The sequence's consumed length after this call, which is what a state
+    // snapshot's size is computed from.
+    s.position_in_use = static_cast<std::uint32_t>(position + tokens);
     bool idle{};
     if (!ok(cudaSetDevice(s.device), "select device", error) || !promotions_idle(idle, error)) return false;
     // On launch failure or a throwing trace callback, no publication may
@@ -582,6 +635,14 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
     const MixInputs bank{{s.bank_first, s.bank_last}, 2};
+    // These seven token-major spans are live only before expert projection
+    // in each visit. The same stream then reuses their storage for routed down
+    // projections; even the last message is consumed by the FFN controller
+    // and normalization before any expert writes moe.down.
+    static_assert(kMoeTop >= 7 && kMoeHidden == kHidden);
+    float* const msg_a = s.moe.down;
+    float* const msg_kv = msg_a + 2 * s.stride;
+    float* const controllers = msg_kv + 2 * s.stride;
     auto mix_current = [&](const float* queries, int rows, float* out, int n, const float* norm = nullptr) {
         MixInputs mix{};
         // Match the reference order: latest saved block first, current last.
@@ -618,14 +679,14 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         }
         if (messages) {
             const int offset = 2 * (p - w.core_begin) * kHidden;
-            s.mix2(bank, w.loop_query + offset, s.msg_a, w.loop_kv_query + offset, s.msg_kv, 2, tokens, w.eps);
+            s.mix2(bank, w.loop_query + offset, msg_a, w.loop_kv_query + offset, msg_kv, 2, tokens, w.eps);
             ControlProblems c{};
             const ControllerWeights* cw = l.control.data();
-            c.p[0] = {q, s.msg_a, cw[0].down, cw[0].gain, cw[0].forget, s.controllers};
-            c.p[1] = {k, s.msg_kv, cw[1].down, cw[1].gain, cw[1].forget, s.controllers + s.stride};
-            c.p[2] = {val, s.msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget, s.controllers + 2 * s.stride};
+            c.p[0] = {q, msg_a, cw[0].down, cw[0].gain, cw[0].forget, controllers};
+            c.p[1] = {k, msg_kv, cw[1].down, cw[1].gain, cw[1].forget, controllers + s.stride};
+            c.p[2] = {val, msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget, controllers + 2 * s.stride};
             s.control3(c, 3, tokens, w.eps);
-            q = s.controllers;
+            q = controllers;
             k = q + s.stride;
             val = k + s.stride;
         }
@@ -646,8 +707,8 @@ bool RuntimeDevice::forward(const RuntimeWeights& w, int position, std::span<con
         if (!s.trace(trace, ResidualStage::Attention, v, position, cur, size, error)) return false;
         if (messages) {
             mix_current(l.ffn_query, 1, s.attn_inputs, tokens);
-            s.control(l.control[3], s.attn_inputs, s.msg_a + s.stride, s.controllers, tokens, w.eps);
-            rms_rows<<<tokens, kReduction, 0, s.stream>>>(s.controllers, l.ffn_norm, s.attn_inputs, w.eps);
+            s.control(l.control[3], s.attn_inputs, msg_a + s.stride, controllers, tokens, w.eps);
+            rms_rows<<<tokens, kReduction, 0, s.stream>>>(controllers, l.ffn_norm, s.attn_inputs, w.eps);
         } else {
             mix_current(l.ffn_query, 1, s.attn_inputs, tokens, l.ffn_norm);  // fused rms_rows
         }
@@ -746,14 +807,11 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     auto& s = *state_;
     const auto launch_start = std::chrono::steady_clock::now();
     const int tokens = static_cast<int>(ids.size());
-    // Fail closed on a partition that would move. A page from any chunk-aligned
-    // start keeps the chunked boundaries (both paths step by chunk from the
-    // current position), so this is deliberately strict: a caller that appends
-    // one token and then a page is refused here rather than reasoned about.
-    // The executor appends one prompt then one-token decodes, so it never is.
-    if (s.span <= 0 || tokens <= 1 || tokens > s.span || position < 0 || position % s.chunk != 0) {
-        error = "Inkling 2: a prefill page must hold 2.." + std::to_string(s.span) +
-                " tokens from a chunk-aligned position";
+    // A page may start anywhere: both paths step by chunk from whatever
+    // position the sequence is at (a prefix-reuse suffix or a snapshot restore
+    // starts mid-conversation), so the tile partition is still the chunked one.
+    if (s.span <= 0 || tokens <= 1 || tokens > s.span || position < 0) {
+        error = "Inkling 2: a prefill page must hold 2.." + std::to_string(s.span) + " tokens";
         return false;
     }
     // Attention, the loop messages and the controllers are still issued one
@@ -761,6 +819,9 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     // split shape and the grouped projection's kernel variant, and with them
     // the reduction order. The expert step is the only part that spans the page.
     const int size = tokens * kHidden;
+    // The sequence's consumed length after this call, which is what a state
+    // snapshot's size is computed from.
+    s.position_in_use = static_cast<std::uint32_t>(position + tokens);
     bool idle{};
     if (!ok(cudaSetDevice(s.device), "select device", error) || !promotions_idle(idle, error)) return false;
     struct DrainOnError {
@@ -777,6 +838,13 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     rms_rows<<<tokens, kReduction, 0, s.stream>>>(cur, w.embedding_norm, cur, w.eps);
     if (!s.trace(trace, ResidualStage::Embedding, -1, position, cur, size, error)) return false;
 
+    // These seven token-major spans are live only before expert projection in
+    // each visit, so they reuse the routed-down storage exactly as forward()
+    // does; the last message is consumed before any expert writes moe.down.
+    static_assert(kMoeTop >= 7 && kMoeHidden == kHidden);
+    float* const msg_a = s.moe.down;
+    float* const msg_kv = msg_a + 2 * s.stride;
+    float* const controllers = msg_kv + 2 * s.stride;
     int saved = 0;
     const int core_length = w.core_end - w.core_begin;
     const int core_limit = w.core_begin + core_length * w.core_loops;
@@ -832,16 +900,16 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
                 mix.ptr[0] = s.bank_first + row;
                 mix.ptr[1] = s.bank_last + row;
                 mix.count = 2;
-                s.mix2(mix, w.loop_query + msg_offset, s.msg_a, w.loop_kv_query + msg_offset, s.msg_kv, 2, n,
+                s.mix2(mix, w.loop_query + msg_offset, msg_a, w.loop_kv_query + msg_offset, msg_kv, 2, n,
                        w.eps);
                 ControlProblems c{};
                 const ControllerWeights* cw = l.control.data();
-                c.p[0] = {q, s.msg_a, cw[0].down, cw[0].gain, cw[0].forget, s.controllers};
-                c.p[1] = {k, s.msg_kv, cw[1].down, cw[1].gain, cw[1].forget, s.controllers + s.stride};
-                c.p[2] = {val, s.msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget,
-                          s.controllers + 2 * s.stride};
+                c.p[0] = {q, msg_a, cw[0].down, cw[0].gain, cw[0].forget, controllers};
+                c.p[1] = {k, msg_kv, cw[1].down, cw[1].gain, cw[1].forget, controllers + s.stride};
+                c.p[2] = {val, msg_kv + s.stride, cw[2].down, cw[2].gain, cw[2].forget,
+                          controllers + 2 * s.stride};
                 s.control3(c, 3, n, w.eps);
-                q = s.controllers;
+                q = controllers;
                 k = q + s.stride;
                 val = k + s.stride;
             }
@@ -876,8 +944,8 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
             const int ffn_streams = saved + (block_start ? 1 : 0);
             if (messages) {
                 mix_rows(ffn_streams, l.ffn_query, 1, s.attn_inputs, offset, n);
-                s.control(l.control[3], s.attn_inputs, s.msg_a + s.stride, s.controllers, n, w.eps);
-                rms_rows<<<n, kReduction, 0, s.stream>>>(s.controllers, l.ffn_norm, s.ffn_input + row, w.eps);
+                s.control(l.control[3], s.attn_inputs, msg_a + s.stride, controllers, n, w.eps);
+                rms_rows<<<n, kReduction, 0, s.stream>>>(controllers, l.ffn_norm, s.ffn_input + row, w.eps);
             } else {
                 mix_rows(ffn_streams, l.ffn_query, 1, s.ffn_input + row, offset, n, l.ffn_norm);
             }
@@ -976,6 +1044,66 @@ void RuntimeDevice::clear_timings() noexcept {
     auto& t = state_->totals;
     t.total_ms = t.attention_ms = t.moe_ms = t.projection_ms = t.gather_ms = t.pre_attention_ms = t.pre_moe_ms = t.launch_ms = 0.0;
     t.promotions = t.promoted_bytes = 0;
+}
+
+// Prompt-boundary snapshots of one sequence. The layout is the attention state
+// followed by the FFN post-conv history, which together are every piece of
+// per-token state a forward carries across calls: the residual banks, loop
+// controllers, rank buffers and MoE workspace are all scratch inside one
+// forward. Size follows the consumed position (see Inkling2Attention::state_bytes).
+std::size_t RuntimeDevice::sequence_state_bytes() const noexcept {
+    return sequence_state_bytes(state_ ? static_cast<int>(state_->position_in_use) : 0);
+}
+
+std::size_t RuntimeDevice::sequence_state_bytes(int position) const noexcept {
+    if (!state_ || !state_->attention) return 0U;
+    return state_->attention->state_bytes(0, position) + ffn_history_bytes();
+}
+
+bool RuntimeDevice::save_sequence(std::span<std::byte> out, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before saving sequence state";
+        return false;
+    }
+    if (out.size() != sequence_state_bytes()) {
+        error = "Inkling 2: sequence state buffer has the wrong size for this position";
+        return false;
+    }
+    auto& s = *state_;
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    const auto attention_bytes = s.attention->state_bytes(0, static_cast<int>(s.position_in_use));
+    if (!s.attention->save_state(out.first(attention_bytes), 0,
+                                 static_cast<int>(s.position_in_use), error)) return false;
+    if (!ok(cudaMemcpyAsync(out.data() + attention_bytes, s.ffn_history, ffn_history_bytes(),
+                            cudaMemcpyDeviceToHost, s.stream), "copy FFN conv history to host", error) ||
+        !ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) {
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before restoring sequence state";
+        return false;
+    }
+    if (in.size() != sequence_state_bytes(position)) {
+        error = "Inkling 2: sequence state buffer has the wrong size for this position";
+        return false;
+    }
+    auto& s = *state_;
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    const auto attention_bytes = s.attention->state_bytes(0, position);
+    if (!s.attention->restore_state(in.first(attention_bytes), 0, position, error)) return false;
+    if (!ok(cudaMemcpyAsync(s.ffn_history, in.data() + attention_bytes, ffn_history_bytes(),
+                            cudaMemcpyHostToDevice, s.stream), "copy FFN conv history back", error) ||
+        !ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) {
+        return false;
+    }
+    s.position_in_use = static_cast<std::uint32_t>(position);
+    error.clear();
+    return true;
 }
 
 }  // namespace strata::inkling2

@@ -95,26 +95,47 @@ bool supports_cuda_profile(const Inkling2Config& c) {
     return true;
 }
 
-// Bind validated checkpoint roles once. Only the two expert matrices per
-// block are mapped pinned host memory; scales and routers are on the GPU.
+enum class WeightTier { Device, Embedding, Expert };
+
+// Use the same placement classification for admission and upload. The GGUF
+// reader has already rejected missing or unexpected tensors.
+WeightTier weight_tier(std::string_view name) {
+    if (name == "token_embd.weight") return WeightTier::Embedding;
+    if (name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight"))
+        return WeightTier::Expert;
+    return WeightTier::Device;
+}
+
+std::uint64_t spine_bytes(const Inkling2Checkpoint& checkpoint) {
+    std::uint64_t bytes = 0;
+    for (const auto& tensor : checkpoint.tensors) {
+        if (weight_tier(tensor.name) == WeightTier::Device) bytes += tensor.bytes;
+    }
+    return bytes;
+}
+
+// Bind validated roles once. The experts and embeddings are mapped pinned
+// host memory; scales and routers are on the GPU.
 bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
                   const ReadOnlyMap& map, RuntimeWeights& weights, std::string& error) {
     const auto& c = checkpoint.config;
-    auto save = [&](std::string_view name, bool host = false, bool expert = true) -> const void* {
+    auto save = [&](std::string_view name) -> const void* {
         if (!error.empty()) return nullptr;
         const auto* tensor = checkpoint.find(name);
         if (!tensor) {
             error = "Inkling 2: missing validated tensor " + std::string(name);
             return nullptr;
         }
-        const auto* ptr = device.save_weight(map.at(tensor->absolute_offset), tensor->bytes, host, error, expert);
+        const auto tier = weight_tier(name);
+        const auto* ptr = device.save_weight(map.at(tensor->absolute_offset), tensor->bytes,
+                                             tier != WeightTier::Device, error, tier == WeightTier::Expert);
         if (!ptr) error = tensor->name + ": " + error;
         return ptr;
     };
     auto f32 = [&](std::string_view name) { return static_cast<const float*>(save(name)); };
     // Decode reads one embedding row per token: keep the table (~0.5 GB) in
     // mapped pinned RAM and give the VRAM to the expert cache.
-    weights.embedding = save("token_embd.weight", true, false);
+    weights.embedding = save("token_embd.weight");
     weights.output = save("output.weight");
     weights.embedding_norm = f32("token_embd_norm.weight");
     weights.output_norm = f32("output_norm.weight");
@@ -169,8 +190,8 @@ bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
         w.ffn_conv = f("ffn_post_conv.weight");
         w.router = {f("ffn_gate_inp.weight"), f("exp_probs_b.bias"),
                     static_cast<float>(c.expert_weights_scale)};
-        w.experts.gate_up = save(prefix + "ffn_gate_up_exps.weight", true);
-        w.experts.down = save(prefix + "ffn_down_exps.weight", true);
+        w.experts.gate_up = save(prefix + "ffn_gate_up_exps.weight");
+        w.experts.down = save(prefix + "ffn_down_exps.weight");
         if (const auto* t = checkpoint.find(prefix + "ffn_gate_up_exps.weight")) w.gate_up_bytes = t->bytes / c.expert_count;
         if (const auto* t = checkpoint.find(prefix + "ffn_down_exps.weight")) w.down_bytes = t->bytes / c.expert_count;
         if (c.expert_quant[p] == Inkling2ExpertQuant::Nvfp4) {
@@ -226,6 +247,7 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            count("STRATA_INKLING2_PROMOTE_PREFILL", o.prefill_promotions, 4096) &&
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
+           number("STRATA_INKLING2_SNAPSHOT_GIB", o.snapshot_gib, 0.0, 64.0) &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535);
@@ -291,6 +313,9 @@ struct Inkling2Runtime::State {
     std::vector<float> logits;
     std::uint32_t position{};
     bool failed{};
+    // False after a reset or a restore: the buffer's contents then belong to a
+    // position the sequence is no longer at, and logits() hides them.
+    bool logits_valid{};
 };
 
 Inkling2Runtime::Inkling2Runtime() = default;
@@ -318,18 +343,34 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     std::string error;
     if (!apply_environment(state->options, error)) return failure(std::move(error));
     // The visit-major page must be whole chunks; see
-    // docs/models/inkling2-prefill-span.md.
-    const auto span = plan_prefill_span({state->options.chunk, state->options.prefill_span,
-                                         state->options.context});
-    if (!span.ok()) return {span.errors};
-    state->plan = span.value;
+    // docs/models/inkling2-prefill-span.md. Checked against the requested chunk
+    // first, so a bad shape fails before any VRAM is allocated.
+    const auto requested = plan_prefill_span({state->options.chunk, state->options.prefill_span,
+                                              state->options.context});
+    if (!requested.ok()) return {requested.errors};
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
-        !state->device.initialize(state->options, error) ||
+        !state->device.initialize(state->options, spine_bytes(checkpoint.value), error) ||
         !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
         !state->device.configure_experts(state->weights, state->options, slots, error)) {
         return failure(std::move(error));
+    }
+    // The VRAM budget may have shrunk the chunk, so the page is re-derived from
+    // the chunk the device actually admitted. Halving keeps a whole number of
+    // chunks whole; a span that no longer divides is clamped down rather than
+    // silently dropped off a chunk boundary.
+    if (state->options.prefill_span != 0) {
+        auto page = static_cast<std::uint32_t>(state->options.chunk);
+        auto span_tokens = state->options.prefill_span;
+        if (span_tokens % page != 0) span_tokens -= span_tokens % page;
+        if (span_tokens <= page) span_tokens = 0;
+        const auto admitted = plan_prefill_span({page, span_tokens, state->options.context});
+        if (!admitted.ok()) return {admitted.errors};
+        state->options.prefill_span = span_tokens;
+        state->plan = admitted.value;
+    } else {
+        state->plan = requested.value;
     }
     const auto layers = expert_layers(state->weights);
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
@@ -374,6 +415,7 @@ ValidationResult Inkling2Runtime::reset() {
     }
     state_->position = 0;
     state_->failed = false;
+    state_->logits_valid = false;
     return {};
 }
 
@@ -422,14 +464,52 @@ ValidationResult Inkling2Runtime::append(std::span<const std::uint32_t> tokens,
         if (!s.update_residency(error)) return failure(std::move(error));
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         s.position += static_cast<std::uint32_t>(n);
+        s.logits_valid = !logits.empty();
         tokens = tokens.subspan(n);
     }
     s.failed = false;
     return {};
 }
 
+std::uint64_t Inkling2Runtime::sequence_state_bytes() const noexcept {
+    if (!state_ || state_->failed) return 0U;
+    return state_->device.sequence_state_bytes();
+}
+
+ValidationResult Inkling2Runtime::save_sequence(std::span<std::byte> out) const {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    std::string error;
+    // const_cast: the device copy only reads the sequence, but save_sequence has
+    // to synchronize the runtime's stream, which is not a const operation on it.
+    if (!const_cast<State&>(*state_).device.save_sequence(out, error)) {
+        return failure(std::move(error));
+    }
+    return {};
+}
+
+ValidationResult Inkling2Runtime::restore_sequence(std::span<const std::byte> in,
+                                                   std::uint32_t position) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (position > s.options.context) {
+        return failure("Inkling 2: snapshot position exceeds the context capacity");
+    }
+    s.failed = true;
+    std::string error;
+    if (!s.device.restore_sequence(in, static_cast<int>(position), error)) {
+        return failure(std::move(error));
+    }
+    s.position = position;
+    // The logits describe the position the sequence had before the restore, not
+    // this state.
+    s.logits_valid = false;
+    s.failed = false;
+    return {};
+}
+
 std::span<const float> Inkling2Runtime::logits() const noexcept {
-    if (!state_ || state_->failed || state_->position == 0) return {};
+    if (!state_ || state_->failed || state_->position == 0 || !state_->logits_valid) return {};
     return state_->logits;
 }
 
@@ -443,6 +523,7 @@ RuntimeProfile Inkling2Runtime::profile() const noexcept {
     p.cpu_routes = cpu.routes;
     p.cpu_ms = cpu.busy_ms;
     p.residency_ms = state_->residency_ms;
+    p.prefill_page_tokens = static_cast<std::uint32_t>(state_->plan.page());
     return p;
 }
 void Inkling2Runtime::clear_timings() noexcept {

@@ -105,10 +105,19 @@ int ggml_quant_device_count() noexcept {
 bool ggml_quant_device_initialize(int device, int& sm_major, int& sm_minor, std::string& error) {
     cudaDeviceProp prop{};
     if (!check(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties", error)) return false;
+#if defined(STRATA_CUDA_ALLOW_PRE_SM75)
+    // Validation-only build (STRATA_CUDA_ALLOW_PRE_SM75): every kernel here
+    // compiles for sm_61, so a Pascal box can run them instead of refusing.
+    if (prop.major < 6) {
+        error = "GGML quant CUDA kernels require SM60 or newer";
+        return false;
+    }
+#else
     if (prop.major < 7 || (prop.major == 7 && prop.minor < 5)) {
         error = "GGML quant CUDA kernels require SM75 or newer";
         return false;
     }
+#endif
     if (!check(cudaSetDevice(device), "cudaSetDevice", error)) return false;
     sm_major = prop.major;
     sm_minor = prop.minor;

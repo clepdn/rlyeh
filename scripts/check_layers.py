@@ -141,6 +141,10 @@ LOCAL_HEADER_OVERRIDES = {
     # Host/device SiTU shared by the Inkling 2 CUDA projections and the CPU
     # expert workers in strata_models (which sits above the device target).
     "inkling2_situ.hpp": "strata_inkling2_device",
+    # Host-only sequence ledger and prefill/decode loop of the Inkling 2
+    # executor: no CUDA in it, so it belongs beside the executor in
+    # strata_models, not to the device target.
+    "inkling2_sequence.hpp": "strata_models",
 }
 
 INCLUDE_RE = re.compile(

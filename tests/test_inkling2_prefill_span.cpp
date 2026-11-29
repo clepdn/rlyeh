@@ -287,9 +287,14 @@ TEST_CASE("Inkling 2 prefill span: steps issue every tile and the whole page") {
     REQUIRE(tail.ok());
     REQUIRE(tail.value.front().tokens == 900);
     REQUIRE(tail.value[1] == (PrefillSpanStep{PrefillSpanStage::Expert, 0, 8192, 900}));
-    // A page that is not a whole number of chunks is a tail: allowed, but only
-    // from a chunk-aligned position, otherwise the partition moved.
-    REQUIRE(!prefill_span_steps(span_plan, 100, 1024).ok());
+    // Any start position works: both paths step by chunk from it, so a prefix
+    // reuse suffix or a restored snapshot keeps the chunked partition.
+    const auto offset_page = prefill_span_steps(span_plan, 100, 2048);
+    REQUIRE(offset_page.ok());
+    REQUIRE(offset_page.value.front().position == 100);
+    REQUIRE(offset_page.value.front().tokens == 1024);
+    REQUIRE(offset_page.value[1] == (PrefillSpanStep{PrefillSpanStage::Attention, 0, 1124, 1024}));
+    REQUIRE(offset_page.value[2] == (PrefillSpanStep{PrefillSpanStage::Expert, 0, 100, 2048}));
     REQUIRE(!prefill_span_steps(span_plan, 0, 8192).ok());
     REQUIRE(!prefill_span_steps(chunked, 0, 0).ok());
 }
