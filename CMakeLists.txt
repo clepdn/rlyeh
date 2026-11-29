@@ -606,6 +606,8 @@ if(BUILD_TESTING)
         tests/test_inkling2_tokenizer.cpp
         tests/test_inkling2_reference.cpp
         tests/test_inkling2_prefix.cpp
+        tests/test_inkling2_batch_host.cpp
+        tests/test_inkling2_batch.cpp
         tests/test_qwen4exp.cpp
         tests/test_flint_device.cpp
         tests/test_flint.cpp

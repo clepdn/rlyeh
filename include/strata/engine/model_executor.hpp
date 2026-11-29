@@ -88,6 +88,11 @@ struct RuntimeConfig {
     // layer-major and its rows are grouped by expert, so one weight traversal
     // serves the whole page; 1 restores row-at-a-time prompt processing.
     std::uint32_t prefill_page_tokens{};
+    // Independent sequence slots a runtime that can hold several may keep. Each
+    // slot serves one request at a time, so this is how many requests a
+    // continuous-batching model advances together; 1 keeps the single-sequence
+    // path every earlier build ran. Models without a slot table ignore it.
+    std::uint32_t batch_slots{1};
     // Routed-expert tier: a plan produced by the offline experiment planner,
     // VRAM each rank device spends holding its slice of it. The bytes come out
     // of the centralized prefill expert cache, which decode never reads.

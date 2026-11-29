@@ -656,6 +656,10 @@ bool RuntimeDevice::forward_sequence(const RuntimeWeights& w, int sequence, int 
         error = "Inkling 2: forward_sequence names an unknown sequence";
         return false;
     }
+    if (ids.empty() || ids.size() > static_cast<std::size_t>(s.chunk)) {
+        error = "Inkling 2: forward_sequence takes 1 to chunk tokens";
+        return false;
+    }
     if (position != static_cast<int>(s.positions[static_cast<std::size_t>(sequence)])) {
         error = "Inkling 2: forward_sequence was given a stale position";
         return false;

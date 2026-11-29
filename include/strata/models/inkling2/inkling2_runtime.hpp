@@ -142,6 +142,9 @@ public:
     [[nodiscard]] ValidationResult restore_sequence(int slot, std::span<const std::byte> in,
                                                     std::uint32_t position);
 
+    // The options this runtime actually runs with, after the environment
+    // overrides (STRATA_INKLING2_*) and after page admission shrank the chunk.
+    [[nodiscard]] RuntimeOptions options() const noexcept;
     [[nodiscard]] RuntimeProfile profile() const noexcept;
     void clear_timings() noexcept;
     // With RuntimeOptions::record_routes: the expert ids chosen by the last

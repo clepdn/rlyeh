@@ -279,7 +279,8 @@ struct Inkling2Runtime::State {
     double residency_ms{};
     // Count the chunk's routed uses, then plan the next promotions if the
     // previous batch has landed. Residency only changes between forwards.
-    bool update_residency(std::string& error) {
+    // `promotions` is how many expert records this step may plan to promote.
+    bool update_residency(std::uint32_t promotions, std::string& error) {
         auto& s = *this;
         int tokens = 0;
         const auto routes = s.device.last_routes(tokens);
@@ -303,7 +304,7 @@ struct Inkling2Runtime::State {
         if (!s.device.promotions_idle(idle, error)) return false;
         if (!idle) return true;
         s.promotions.clear();
-        s.cache.plan(tokens == 1 ? s.options.decode_promotions : s.options.prefill_promotions, s.promotions);
+        s.cache.plan(promotions, s.promotions);
         return s.device.promote(s.weights, s.promotions, error);
     }
 
@@ -472,7 +473,10 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
             return failure(std::move(error));
         }
         const auto residency_start = std::chrono::steady_clock::now();
-        if (!s.update_residency(error)) return failure(std::move(error));
+        // One token is a decode step; a wider chunk pays for prefill promotions.
+        if (!s.update_residency(n == 1 ? s.options.decode_promotions : s.options.prefill_promotions, error)) {
+            return failure(std::move(error));
+        }
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         position += static_cast<std::uint32_t>(n);
         s.slot_logits_valid[static_cast<std::size_t>(slot)] = !logits.empty();
@@ -514,7 +518,9 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
         return failure(std::move(error));
     }
     const auto residency_start = std::chrono::steady_clock::now();
-    if (!s.update_residency(error)) return failure(std::move(error));
+    // A batched step is a decode step, whatever its row count: promote at the
+    // decode budget, not the prefill one.
+    if (!s.update_residency(s.options.decode_promotions, error)) return failure(std::move(error));
     s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
     for (std::size_t i = 0; i < slot_rows.size(); ++i) {
         const auto slot = static_cast<std::size_t>(slot_rows[i]);
@@ -594,6 +600,10 @@ std::uint32_t Inkling2Runtime::position(int slot) const noexcept {
     if (!state_ || slot < 0 || slot >= slots()) return 0;
     return state_->slot_position[static_cast<std::size_t>(slot)];
 }
+RuntimeOptions Inkling2Runtime::options() const noexcept {
+    return state_ ? state_->options : RuntimeOptions{};
+}
+
 RuntimeProfile Inkling2Runtime::profile() const noexcept {
     if (!state_) return {};
     auto p = state_->device.profile();
