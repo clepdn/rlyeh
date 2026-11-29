@@ -298,30 +298,38 @@ speculation pays only if the drafter lands about 55% of three drafts or 43% of
 seven. Before the hybrid path the same 8-token step cost 305 ms (8.6x), because
 every non-resident expert record was read over PCIe.
 
-### What is broken, exactly
+### What works, what does not (last measurement)
 
-`MtpDevice::draft_block` produces the wrong block. Against the FP32 reference on
-the real checkpoint with a synthetic 512-row Q8_0 head:
+Against the FP32 reference on the real checkpoint with a synthetic 512-row Q8_0
+head (`tests/test_inkling2_mtp_device.cpp`):
 
-- `compute_f_rnn` agrees to 4.8e-7 (the taps, the mix and the Markov dflash
-  weight are right);
-- the block's post-norm hidden rows come back **all zero**, so the step logits
-  are wrong and 0 of 7 drafts match.
-- At the shipping vocabulary (200058) `MtpDevice::initialize` aborts with
-  `free(): invalid size` (host heap corruption) in its load-time allocation; the
-  512-row head does not reach it.
+- `compute_f_rnn` agrees to 4.8e-7 (taps, mix and the Markov dflash weight are
+  right);
+- the block's seven drafts now match the reference exactly (7/7). The post-norm
+  hidden rows are within 0.088 relative, which is larger than Q8_0's 0.6% and is
+  the next thing to chase (the drafts agree anyway, so it does not block the
+  acceptance measurement);
+- the bug that made the block useless was the block attention's softmax
+  reducing its maximum with `warp_sum` instead of a max, so every score
+  exponentiated to +inf.
 
-Next steps, in the order that costs least: ASan the 200058 init (the drafter's
-`initialize` is host code in `inkling2_mtp.cu`, so an ASan build of the test
-binary pinpoints it); then instrument `draft_block` to compare each layer's
-hidden rows against `MtpReference` (which is exact) - a zero output points at the
-first norm/projection chain, i.e. `rms_norm` feeding the q8 matvec and
-`norm_rope_heads`; then the acceptance measurement on prose, code and tool-call
-prompts at 1k and 10k, with the token-identity diff
-(`strata-inkling2-spec-bench spec <prompt.ids> <prefill> <tokens>`).
+Still broken: at the shipping vocabulary (200058) `MtpDevice::initialize` aborts
+with `free(): invalid size` right after its last allocation, so no request has
+run with `--speculative` yet. The 512-row vocabulary does not reach it, and the
+only vocabulary-sized things in that function are device buffers, so the
+corruption is in host code called from it (the fold, the Q8_0 quantization or
+the head matvec's staging); an ASan build of the *test* binary with CUDA enabled
+(`build-asan` here was configured without it) is the fastest way in.
+
+Once it initializes: `strata-inkling2-spec-bench spec <prompt.ids> <prefill>
+<tokens>` runs plain greedy and the drafter pass, diffs the token ids and prints
+both rates with accepted-per-block. Two bugs it already found and both are
+fixed: the driver emitted the block's accept-rule value instead of the token the
+step produces at the current position (so the first token of every sequence
+differed), and a block's plan did not stop at the context ceiling.
 
 Two rules the harness taught the hard way: the GPU lock is shared with four
-agents, so one filtered test per `modelrun` invocation and a retry wrapper for
-`modelrun`'s 20 GiB host-RAM gate; and a speculative block must never straddle an
-8192-position boundary of the full-attention split shape (the driver shrinks the
-block there).
+agents, so one filtered test per `modelrun` invocation (a retry wrapper is needed
+because `modelrun` refuses under 20 GiB of host RAM); and a speculative block
+must never straddle an 8192-position boundary of the full-attention split shape
+(the driver shrinks the block there).
