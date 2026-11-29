@@ -159,22 +159,22 @@ prompts of the long-context fixtures, `--profile`, one run per row, greedy,
 `page` = visit-major span. "off" is the CUDA-core kernel with no staging, i.e.
 the shipped path. tok/s is prompt processing only.
 
-| prompt | page | flags | tok/s | ms/token | attention | projection | copies | arena / ring |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| 1,024 | 1024 | off | 180.9 | 5.53 | 0.62 s | 4.46 s | - | 3.0 GiB / - |
-| 1,024 | 1024 | TC | 171.4 | 5.83 | 0.62 s | 4.72 s | - | 3.0 GiB / - |
-| 1,024 | 1024 | TC + stage 1.5 GiB | 367.2 | 2.72 | 0.68 s | 1.50 s | 1.62 s | 1.7 GiB / 1.5 GiB |
-| 10,273 | 4096 | off | 188.5 | 5.30 | 11.0 s | 41.2 s | - | 1.99 GiB / - |
-| 10,273 | 4096 | TC | 221.9 | 4.51 | 10.9 s | 33.2 s | - | 2.1 GiB / - |
-| 10,273 | 4096 | TC + stage 0.5 GiB | 427.3 | 2.34 | 11.0 s | 10.6 s | 4.4 s | 1.5 GiB / 0.5 GiB |
-| 10,273 | 4096 | TC + stage 1.5 GiB | 463.2 | 2.16 | 11.1 s | 8.5 s | 5.7 s | 0.7 GiB / 1.5 GiB |
-| 32,801 | 4096 | off | 180.7 | 5.53 | 40.6 s | 134.0 s | - | 1.36 GiB / - |
-| 32,801 | 4096 | TC + stage 1.5 GiB | 440.5 | 2.27 | 40.7 s | 26.2 s | 18.0 s | 0.1 GiB / 1.5 GiB |
+| prompt | page | flags | tok/s | ms/token | attention | projection | copies | slots |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1024 | off | 180.9 | 5.53 | 0.62 s | 4.46 s | - | 684 |
+| 1,024 | 1024 | TC | 171.4 | 5.83 | 0.62 s | 4.72 s | - | 685 |
+| 1,024 | 1024 | TC + ring 1.5 GiB | 367.2 | 2.72 | 0.68 s | 1.50 s | 1.62 s | 689 |
+| 10,273 | 4096 | off | 188.5 | 5.30 | 11.0 s | 41.2 s | - | 450 |
+| 10,273 | 4096 | TC | 221.9 | 4.51 | 10.9 s | 33.2 s | - | 472 |
+| 10,273 | 4096 | TC + ring 0.5 GiB | 427.3 | 2.34 | 11.0 s | 10.6 s | 4.4 s | 651 |
+| 10,273 | 4096 | TC + ring 1.5 GiB | 463.2 | 2.16 | 11.1 s | 8.5 s | 5.7 s | 605 |
+| 32,801 | 4096 | off | 180.7 | 5.53 | 40.6 s | 134.0 s | - | 307 |
+| 32,801 | 4096 | TC + ring 1.5 GiB | 440.5 | 2.27 | 40.7 s | 26.2 s | 18.0 s | 408 |
 
 The copies are on their own stream: `copies` is that stream's busy time, and
 `projection` already contains only what did not overlap (the projection kernels
 alone are `project_kernel_ms`: 1.26 s of the 1.50 s at 1k, 8.35 s of the 8.50 s at
-10k, so the copies cost the compute stream 0.24 s and 0.15 s there).
+10k, so the copies cost the compute stream 0.15-0.24 s).
 
 Reading the table:
 
@@ -184,16 +184,40 @@ Reading the table:
   faster once the records are in VRAM, which is exactly what the ring provides.
 - The ring is the whole 2.4x at 10k, and 2.0x at 1k.
 - A bigger ring is not free: at 10k, 1.5 GiB of ring against 0.5 GiB costs the
-  arena 1.2 GiB (450 -> 165 slots, 26% -> 10% of routed uses served from the
-  arena) and 17 GB of extra copies, and still wins (463 vs 427 tok/s) because
-  the copies overlap and the arena's misses do not.
-- At 32k the arena is down to 22 slots (the KV ring takes 1.6 GiB of the 8 GiB),
-  so nearly every record is a miss and nearly every miss is copied: 229 GB of
-  copies at 12.75 GB/s, 18.0 s of a 74.5 s run, of which 1.5 s did not overlap.
-  The projection kernels fall from 134.0 s to 24.6 s.
+  arena 1.2 GiB and 17 GB of extra copies, and still wins by 8% because the copies
+  overlap and the arena's misses do not.
+- At 32k the KV ring takes 1.6 GiB of the 8 GiB, so nearly every record is a miss
+  and nearly every miss is copied: 229 GB of copies at 12.75 GB/s, 18.0 s of a
+  74.5 s run, of which 1.5 s did not overlap. The projection kernels fall from
+  134.0 s to 24.6 s.
 - What is left everywhere is attention (11 s of 22 s at 10k, 41 s of 74 s at
   32k) and the tensor-core kernel's own weight staging (8.4 s at 10k, 24.6 s at
   32k, i.e. the projection kernels themselves); the copies are hidden.
+
+### Decode, and what is still open
+
+Decode is where this change first broke something, and the numbers there are not
+done. The ring is a loan of arena slots (above), so a page no longer takes VRAM
+decode cannot see; but a 4,096-token page's *sweep buffers* (803 MiB of workspace
+against 212 MiB chunked, at context 32,768) do come out of the arena at load, and
+lending their tails back the way the ring is lent is **not working yet**:
+`carve_page_slots` is compiled out (`kLendPageTails = false`) because with the
+tails lent, a 10,273-token prompt's logits differ from the chunked path's by
+rel-L2 1.27 and a different argmax — some kernel reads one of those buffers past
+its first `chunk` rows without the page's loan. The measurements above are with
+the tails out.
+
+Measured decode, 32 greedy tokens after the prompt, same runs: flags off 29.3 /
+35.5 / 29.6 tok/s at 1k / 10k / 32k. With the ring and no page tails: 27.7 / 29.8
+/ 16-19 (the 10k and 32k rows are from before the synchronous refill, which is
+what the last commit adds). With the tails lent (bits wrong, so not shippable) 10k
+decode was 36.5 tok/s against 35.5 off — i.e. the loan is the mechanism that makes
+the page free, once its bug is found.
+
+Until it is, the honest default is **opt-in**: `TC_EXPERTS=1` + `STAGING_GB=1.5`
+with the page as the caller asked for it (`STRATA_INKLING2_PREFILL_SPAN`), which
+buys 2.0-2.4x prefill and costs 5-20% decode depending on the page. Turning the
+16-17% decode cost of the automatic page into zero is the tails' job.
 
 ## The non-finite defect (fixed)
 
