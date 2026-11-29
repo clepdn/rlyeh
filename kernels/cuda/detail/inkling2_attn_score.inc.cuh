@@ -399,4 +399,3 @@ __global__ void decode_attention_merge_rows(const float* partials, const float* 
                          gated + row * kQ, start, shape.splits, shape.keys_per_split, full, unrotate,
                          blockIdx.x, 0);
 }
-
