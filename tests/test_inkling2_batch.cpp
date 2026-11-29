@@ -2,11 +2,14 @@
 
 #include "../src/models/inkling2/inkling2_runtime_device.hpp"
 
+#include "strata/models/inkling2/inkling2_runtime.hpp"
+
 #include "strata/kernels/ggml_q5_k.hpp"
 #include "strata/kernels/ggml_q8_0.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -479,4 +482,48 @@ TEST_CASE("Inkling 2 device: a batched decode step is bit-identical to each sequ
                                        std::span<const int>(&row, 1),
                                        std::span<const std::uint32_t>(&token, 1), one, error));
     }
+}
+
+// The same gate on the real checkpoint, where the weights, the expert formats
+// and the loop structure are the shipping ones. Three slots hold the same
+// prompt; two of them advance in one batched step while the third appends the
+// token alone, and all three must produce the same bits.
+TEST_CASE("Inkling 2 runtime: a batched decode step matches a single append on the real checkpoint") {
+    const char* model = std::getenv("STRATA_INKLING2_GGUF");
+    if (model == nullptr || *model == '\0') SKIP("set STRATA_INKLING2_GGUF to run the Inkling 2 real-checkpoint batching check");
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    RuntimeOptions options{};
+    options.context = 64;
+    options.chunk = 8;
+    options.sequences = 3;
+    // The batched step never uses the CPU expert workers (they serve one-token
+    // forwards), so the comparison does not need them either.
+    options.cpu_threads = 0;
+    options.snapshot_gib = 0.0;
+    Inkling2Runtime runtime;
+    const auto loaded = runtime.initialize(model, options);
+    REQUIRE(loaded.ok());
+    REQUIRE(runtime.slots() == 3);
+
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    for (int slot = 0; slot < 3; ++slot) {
+        REQUIRE(runtime.reset(slot).ok());
+        REQUIRE(runtime.append(slot, prompt).ok());
+    }
+    // Three sequences that consumed the same prompt hold the same state.
+    const std::vector<float> prefill(runtime.logits(0).begin(), runtime.logits(0).end());
+    REQUIRE(!prefill.empty());
+    REQUIRE(bits_equal(prefill, runtime.logits(1)));
+    REQUIRE(bits_equal(prefill, runtime.logits(2)));
+
+    const auto token = argmax(prefill);
+    const int rows[2] = {0, 1};
+    const std::uint32_t tokens[2] = {token, token};
+    REQUIRE(runtime.decode_batch(rows, tokens).ok());
+    REQUIRE(runtime.append(2, std::span<const std::uint32_t>(&token, 1)).ok());
+    REQUIRE(bits_equal(runtime.logits(0), runtime.logits(2)));
+    REQUIRE(bits_equal(runtime.logits(1), runtime.logits(2)));
+    REQUIRE(runtime.position(0) == prompt.size() + 1);
+    REQUIRE(runtime.position(1) == prompt.size() + 1);
+    REQUIRE(runtime.position(2) == prompt.size() + 1);
 }
