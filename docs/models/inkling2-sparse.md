@@ -167,35 +167,44 @@ one GPU job at a time, with the four-bit cache on where the row says so.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| device sketch vs host summary | `strata-inkling2-sparse-device` | (filled in below) |
-| device page list vs host rule | `strata-inkling2-sparse-device` | |
-| paged attention vs host oracle | `strata-inkling2-sparse-device` | |
-| every page selected = dense (bit-identical) | `strata-tests 'CUDA attention: sparse'` | |
-| pruning vs scalar oracle at 9000 tokens | `strata-tests 'CUDA attention: sparse'` | |
-| batched rows = one-token steps | `strata-tests 'CUDA attention: sparse'` | |
+| device sketch vs host summary | `strata-inkling2-sparse-device` | 5984 records, 0 mismatched |
+| device page list vs host rule | `strata-inkling2-sparse-device` | identical at 61, 33 and 125-of-188 pages, both rows |
+| every split's max/sum vs the host | `strata-inkling2-sparse-device` | 0 wrong of 125 |
+| paged attention vs host oracle | `strata-inkling2-sparse-device` | within 1e-4 absolute, every head |
+| every page selected = dense (bit-identical) | `strata-tests 'CUDA attention: sparse'` | pass, both arms |
+| pruning vs scalar oracle at 9000 tokens | same | pass: 125 of 141 pages, mix within 2e-5 of the oracle over those pages, drift vs dense nrms 0.019 (FP16) / 0.044 (kv4) |
+| batched rows = one-token steps | same | pass, bit-identical, both arms |
 | flag off: synthetic CUDA attention suite | `strata-tests 'Inkling 2 CUDA attention'` | 13/13 pass |
 | long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | |
 | long gates 10k/32k, flag on | same with `STRATA_INKLING2_SPARSE=1` | |
-| needle 32k/100k, exact vs sparse | `strata-inkling2-sparse-bench needle-*` | |
-| decode tok/s 32k/64k/128k, kv4 | `strata-inkling2-sparse-bench bench-*` | |
+| needle 32k/100k, exact vs sparse | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench needle-32k\|needle-100k` | |
+| decode tok/s 32k/64k/128k, kv4 | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench bench-32k\|64k\|128k` | |
 
+Each arm is one process: the flag comes from `STRATA_INKLING2_SPARSE`, so the
+two rows of a comparison differ only in that variable.
 
-* `tests/test_inkling2_sparse.cpp` (host, no GPU): the WHT round trip, the
-  sketch's quantization error bound, the selection rule against a brute-force
-  sort, and a host oracle of paged attention against dense attention over a
-  synthetic ring (all pages selected: equal up to FP32 merge order; restricted:
-  the reported error).
-* `tests/cuda/inkling2_sparse_device.cu` (SM61+): the device sketch against the
-  host sketch bit-for-bit, the device page list against the host selection for
-  random rings and positions, and paged device attention against the host
-  oracle.
-* `strata-inkling2-long-context gpu-10k | gpu-32k` with the flag on: top-1
-  agreement and logit deltas against the llama.cpp goldens, reported, not
-  gated tighter than the existing envelope.
-* `strata-inkling2-long-context needle-*` and `bench-*`: needle recall at 32k
-  and 100k from public-domain text (exact against sparse), and decode tok/s
-  with attention milliseconds at 32k/64k/128k with the four-bit cache.
+`tests/test_inkling2_sparse.cpp` is the host-only half (no GPU): level-exact and
+all-zero sketches, the one-scale quantization bound, the always-on page rule and
+the selection against a brute-force stable sort at twelve positions each, paged
+attention equal to dense with every page selected, and a page that is kept or
+dropped changing the mix. `tests/cuda/inkling2_sparse_device.cu` compares the
+device against that oracle: the sketch byte for byte, the page lists, every
+split's own max and sum, and the paged mix.
 
 ## Measurements
 
-(filled in after the runs below; nothing here is measured yet)
+RTX 2080 SUPER (SM75, 8 GiB), `strata-inkling2-sparse-bench` with
+`STRATA_INKLING2_KV4=1`, one process per arm, greedy decode, load and prompt
+tokenization excluded. `attention` is `RuntimeProfile::attention_ms` over the
+decode steps only (profiling on, so both arms carry the same event overhead).
+
+| Prompt / decode | Arm | prefill tok/s | decode tok/s | attention ms/token |
+| --- | --- | ---: | ---: | ---: |
+| 32,768 `/` 32 | exact | 163.18 | 29.46 | 11.22 |
+| 32,768 `/` 32 | `STRATA_INKLING2_SPARSE=1` | 163.44 | 33.06 | 8.31 |
+
+At 32k the eight full visits drop from 32,768 keys each to the 125 selected
+pages (8,000 keys), which is 2.9 ms of the 11.2 ms the attention phase costs
+there; the 40 sliding visits keep their exact 1024-key window and the page scan
+is small at this context, so the decode gain is 12%. Prefill is unchanged to
+within measurement noise, as it must be: paging only touches decode.

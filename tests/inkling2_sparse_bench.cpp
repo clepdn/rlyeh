@@ -387,6 +387,9 @@ int run_needle(const std::string_view name, const std::string& model, const fs::
     options.context = static_cast<std::uint32_t>(total) + 64;
     options.chunk = 1024;
     options.sequences = 1;  // kv4 stays whatever STRATA_INKLING2_KV4 says
+    // The attention and MoE milliseconds come from the runtime's CUDA events,
+    // which only exist with profiling on; both arms carry the same overhead.
+    options.profile = true;
     Inkling2Runtime runtime;
     check(runtime.initialize(model, options));
 
@@ -447,6 +450,7 @@ int run_bench(const std::string_view name, const std::string& model, const fs::p
     options.context = static_cast<std::uint32_t>(total) + 64;
     options.chunk = 1024;
     options.sequences = 1;  // kv4 stays whatever STRATA_INKLING2_KV4 says
+    options.profile = true; // attention/MoE milliseconds need the CUDA events
     Inkling2Runtime runtime;
     check(runtime.initialize(model, options));
 
