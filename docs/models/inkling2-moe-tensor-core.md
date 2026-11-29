@@ -1,16 +1,20 @@
-# Tensor-core expert GEMM for Inkling 2 grouped prefill
+# Tensor-core expert GEMM and staged expert uploads for Inkling 2 prefill
 
-Status: **implemented behind `STRATA_INKLING2_TC_EXPERTS`, default off.** The
-grouped kernel's `tc_gate_up`/`tc_down` in
-kernels/cuda/detail/inkling2_moe_tc.inc.cuh pass both the well-formed and the
-synthetic skewed schedule of tests/test_inkling2_moe_grouped.cpp at the FP16
-envelope (rel-L2 3e-4..8e-4), and the real checkpoint's logits stay inside the
-published golden caps, and the 3k long-context gate passes with the flag on. The
-flag stays off by default because whether it pays depends on where the expert
-records live: 5-6x faster than the CUDA-core path when they are in VRAM, 0.6-0.8x
-when they are streamed from mapped host RAM (both measured below). Routing, group
-bookkeeping and the combine order are untouched; only the arithmetic inside one
-expert's two products differs.
+Status: **implemented behind `STRATA_INKLING2_TC_EXPERTS` (default off) and
+`STRATA_INKLING2_STAGING_GIB` (default 0, off).** Together they take prefill from
+181/189/... tok/s to 367/461/... tok/s at 1k/10k/... tokens on an 8 GiB RTX 2080
+SUPER (2.0-2.4x), with the same logits semantics: staging is bit-identical to no
+staging, and the tensor-core products stay inside the published golden caps.
+
+Neither flag pays alone on the real checkpoint, and that is the whole finding:
+the tensor-core kernel is 5-6x the CUDA-core kernel when an expert's records are
+in VRAM, 0.6-0.9x when they are streamed from mapped pinned RAM, and this model's
+arena covers under a third of its 13.76 GiB of experts. Staged uploads copy a
+visit's non-resident records *whole* into a VRAM ring ahead of the projection, on
+a copy stream underneath the visit's attention, which is what puts them in VRAM
+in time. Routing, group bookkeeping and the combine order are untouched; only the
+arithmetic inside one expert's two products differs, and only where the records
+live differs.
 
 ## Measured motivation
 
@@ -62,6 +66,104 @@ Measured choices, not guesses:
   up are staged and multiplied side by side (half the CTA stages one matrix) and
   the epilogue applies `situ(gate*scale, up*scale, beta, linear_beta)` exactly
   where the CUDA-core kernel does.
+
+## One CTA per (group, column tile)
+
+The first version sized the launch's route dimension from the caller's loose
+`max_count` (the page's token count), so a 4,096-token page launched
+`ceil(4096/128) = 32` route tiles per group and column tile: 18 x 32 x 128 and
+36 x 32 x 128 CTAs, 221k of them per visit, almost all exiting on their first
+compare. The grid now carries only `(column tiles, groups)` and each CTA walks
+its own group's route tiles, keeping the accumulators of one tile live at a
+time. A group with fewer routes than one tile costs one pass with only its live
+warps doing mma (the weight staging is whole-CTA either way, which is why a
+*chunk*-sized call still loses to the CUDA-core kernel: 128 experts x ~8 routes
+does not amortize 64 weight rows).
+
+## Staged uploads: the expert step as a VRAM ring pipeline
+
+With the grid fixed, the tensor-core path's problem is where the records live,
+not what it computes: reading them from mapped pinned RAM costs 80-byte row
+segments over PCIe (2.9 GB/s measured), and no arithmetic change can recover
+that. So the runtime now copies a visit's non-resident records *whole* into a
+VRAM ring before the projection and reads them from there.
+
+`RuntimeOptions::staging_gib` (`STRATA_INKLING2_STAGING_GIB`, default 0 = off)
+sets the ring's budget, which comes out of the same VRAM budget as the expert
+arena: every GiB the ring holds is a GiB the arena does not.
+
+**No routing round trip.** The obvious implementation reads the visit's routed
+ids back and copies only those experts. That costs a device-to-host copy plus a
+stream synchronize in the middle of every visit, which stalls the pipeline: at
+10k the host then waits for the GPU at every visit and the copies never overlap
+anything (measured: 183 tok/s, slower than no staging at all with the CUDA-core
+kernel). Instead `stage_layer` copies *every* non-resident record of the layer
+before the routing is known -- a superset of what the visit will route, known
+entirely on the host from the residency table -- so the copies are issued at the
+start of the visit and run on the copy stream underneath its attention tiles.
+`project_visit` then waits for them at the projection. The bytes are a little
+more (unrouted records are copied too), the pipeline is completely async, and
+the ring does not need the routing to be correct.
+
+**Two buffers per format class.** The copies of a visit cannot overwrite what
+the previous visit's projection is still reading, so the ring is two buffers
+alternating per visit: the copies of visit *v* wait on the projection of visit
+*v-2* and must land before *v*'s. That gives a visit and a half of slack, which
+is what makes the upload disappear at 10k (31 ms of copies against 78 ms of
+attention per visit) and what keeps it mostly hidden at 1k, where a visit's
+copies (25 ms) are longer than its attention (14 ms).
+
+**Which experts, when the ring is smaller than the layer.** The non-resident
+records of one layer do not always fit; those the previous page's *same visit*
+routed to most are copied first and the rest keep reading their mapped record,
+so a short ring degrades instead of breaking.
+
+`retarget_groups` rewrites the staged groups' expert pointers at the ring (the
+record's bytes are the same bytes, so the arithmetic and the bits are
+unchanged), and the projection is then the same single launch as before.
+
+### Measured: end-to-end prefill
+
+RTX 2080 SUPER 8 GiB, `strata-inkling2-prefill` (this change) on the Alice
+prompts of the long-context fixtures, `--profile`, one run per row, greedy,
+`page` = visit-major span. "off" is the CUDA-core kernel with no staging, i.e.
+the shipped path. tok/s is prompt processing only.
+
+| prompt | page | flags | tok/s | ms/token | attention | projection | copies | arena / ring |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1,024 | 1024 | off | 180.9 | 5.53 | 0.62 s | 4.46 s | - | 3.0 GiB / - |
+| 1,024 | 1024 | TC | 171.4 | 5.83 | 0.62 s | 4.72 s | - | 3.0 GiB / - |
+| 1,024 | 1024 | TC + stage 1.5 GiB | 367.2 | 2.72 | 0.68 s | 1.50 s | 1.62 s | 1.7 GiB / 1.5 GiB |
+| 10,273 | 4096 | off | 188.5 | 5.30 | 11.0 s | 41.2 s | - | 1.99 GiB / - |
+| 10,273 | 4096 | TC | 221.9 | 4.51 | 10.9 s | 33.2 s | - | 2.1 GiB / - |
+| 10,273 | 4096 | TC + stage 0.5 GiB | 427.3 | 2.34 | 11.0 s | 10.6 s | 4.4 s | 1.5 GiB / 0.5 GiB |
+| 10,273 | 4096 | TC + stage 1.5 GiB | 463.2 | 2.16 | 11.1 s | 8.5 s | 5.7 s | 0.7 GiB / 1.5 GiB |
+| 32,801 | 4096 | off | 180.7 | 5.53 | 40.6 s | 134.0 s | - | 1.36 GiB / - |
+| 32,801 | 4096 | TC + stage 1.5 GiB | 440.5 | 2.27 | 40.7 s | 26.2 s | 18.0 s | 0.1 GiB / 1.5 GiB |
+
+The copies are on their own stream: `copies` is that stream's busy time, and
+`projection` already contains only what did not overlap (the projection kernels
+alone are `project_kernel_ms`: 1.26 s of the 1.50 s at 1k, 8.35 s of the 8.50 s at
+10k, so the copies cost the compute stream 0.24 s and 0.15 s there).
+
+Reading the table:
+
+- The tensor-core kernel alone is *worse* than the reference at a 1k page
+  (171 vs 181 tok/s): with mapped records it is bandwidth-bound and its staging
+  is less efficient than the CUDA-core kernel's whole-row copies. It is only
+  faster once the records are in VRAM, which is exactly what the ring provides.
+- The ring is the whole 2.4x at 10k, and 2.0x at 1k.
+- A bigger ring is not free: at 10k, 1.5 GiB of ring against 0.5 GiB costs the
+  arena 1.2 GiB (450 -> 165 slots, 26% -> 10% of routed uses served from the
+  arena) and 17 GB of extra copies, and still wins (463 vs 427 tok/s) because
+  the copies overlap and the arena's misses do not.
+- At 32k the arena is down to 22 slots (the KV ring takes 1.6 GiB of the 8 GiB),
+  so nearly every record is a miss and nearly every miss is copied: 229 GB of
+  copies at 12.75 GB/s, 18.0 s of a 74.5 s run, of which 1.5 s did not overlap.
+  The projection kernels fall from 134.0 s to 24.6 s.
+- What is left everywhere is attention (11 s of 22 s at 10k, 41 s of 74 s at
+  32k) and the tensor-core kernel's own weight staging (8.4 s at 10k, 24.6 s at
+  32k, i.e. the projection kernels themselves); the copies are hidden.
 
 ## The non-finite defect (fixed)
 
@@ -223,32 +325,69 @@ implemented; the plain-FP16 products are inside every cap that exists today.
 3. Pre-SM75 (`STRATA_CUDA_ALLOW_PRE_SM75`) keeps compiling and running: the mma
    kernel is guarded by `__CUDA_ARCH__ >= 750` and the dispatcher never selects
    it without tensor cores.
+4. Staged uploads are bit-identical: `strata-inkling2-prefill --dump` of the final
+   logits, `STRATA_INKLING2_TC_EXPERTS=1` against the same run with
+   `STRATA_INKLING2_STAGING_GIB=1.5`, compares equal byte for byte at 1,024 and
+   10,273 tokens.
+5. `tests/test_inkling2_moe_grouped.cpp` under the new grid: the tensor-core path
+   still matches the per-route reference bit for bit with the flag off and inside
+   the envelope with it on, on both schedules and both formats.
+6. The runtime goldens and the 3k long-context gate pass with both flags on (see
+   below).
 
 ## Flag and when it pays
 
-`STRATA_INKLING2_TC_EXPERTS` (default off) plus
-`RuntimeOptions::tensor_core_experts`, so the A/B is one environment variable.
+`STRATA_INKLING2_TC_EXPERTS` (default off, `RuntimeOptions::tensor_core_experts`)
+picks the mma products; `STRATA_INKLING2_STAGING_GIB` (default 0, off,
+`RuntimeOptions::staging_gib`) picks the staged uploads. The measured matrix says
+the two flags belong together on this card and belong to prefill pages:
 
-The kernel is 5-6x the CUDA-core path when an expert's records are in VRAM, and
-the whole question for this box is residency: 128 experts x 48 layers x ~10 MB
-does not fit in 8 GB, and the runtime's expert cache holds a fixed number of
-slots. Measured at the other end, with every record in mapped pinned RAM: 0.62x
-at 2048 routes and 0.80x at 8192 (24.8 ms and 75.9 ms against 15.5 and 60.9). The
-real checkpoint sits at 1.66x the CUDA-core path's projection time for a 64-token
-chunk. Two reasons, in order of size:
+| | CUDA-core, no ring | TC, no ring | CUDA-core + ring | TC + ring |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024-token page | 180.9 | 171.4 | 183.5 | 367.2 |
+| 10,273 tokens, page 4096 | 188.5 | 221.9 | - | 461.1 |
 
-- The CUDA-core kernel is the better streaming kernel. One CTA owns four stored
-  rows and the group's whole route list, so each byte of an expert is read once
-  and with a fully coalesced row copy; this kernel re-reads a group's weight tile
-  once per route tile (`ceil(R/128)`) and copies it K tile by K tile, so its
-  transactions are 80-byte row segments rather than 1584-byte rows.
-- At 64-token chunks that re-read factor is 1, so the remaining 1.66x is the
-  decode's instruction cost and the four-CTA-wide shared-memory staging, not
-  traffic.
+- TC without the ring loses at a 1k page and gains only 18% at 10k, because it is
+  then bandwidth-bound and streams mapped records less efficiently than the
+  CUDA-core kernel (80-byte row segments against whole 1,584-byte rows).
+- The ring without TC is a wash (183.5 against 180.9): the CUDA-core kernel is
+  compute-bound at ~2.1 TFLOPS, so moving the bytes does not make it faster.
+- Together they are 2.0x at 1k and 2.4x at 10k. What the ring costs the arena is
+  measured, not estimated: at 10k, 1.5 GiB of ring against 0.5 GiB takes the arena
+  from 450 to 183 slots and the routed-use hit rate from 26% to 11%, i.e. 17 GB
+  more copies, and still wins by 8%.
 
-Turning the flag on therefore makes sense when the expert cache covers the
-working set — a bigger card, a smaller model, or a shorter residency window —
-where the arithmetic advantage is what remains. What would change the streaming
-column: one CTA per (group, column tile) that keeps its weight tile in shared
-while it walks the group's route tiles, spilling each route tile's accumulators
-to the workspace between passes. Not attempted here.
+Recommended A/B: `STRATA_INKLING2_TC_EXPERTS=1 STRATA_INKLING2_STAGING_GIB=1.5`.
+The pair is not default-on yet: the defaults would also change every chunked
+prefill and every decode-preceded chunk on cards where the ring cannot be that
+large, and this card is the only one measured.
+
+What is left, in order: attention (11.2 s of 22.1 s at 10k, and it grew with the
+page — the residual streams and the FFN input are page-sized, so the mix and
+attention kernels walk 36 MB instead of 9 MB), then the tensor-core kernel's own
+weight staging (8.4 s), which re-stages each expert's weight tile once per
+128-route tile: at a 4,096-token page an expert has ~256 routes, so every weight
+byte is staged twice. A route tile of 256 would halve that and needs 64 more
+accumulator registers per thread, which is why it is not here.
+
+## What is not claimed
+
+- One card, one model, one run per row: RTX 2080 SUPER 8 GiB, SM75, the Mini
+  Q4_K_M checkpoint, greedy, warm arena from the preload. Nothing here is a
+  median, and nothing was measured on a card with a different VRAM/PCIe ratio,
+  where the ring/arena split would land differently.
+- Decode is untouched. `stage_layer` returns immediately below 32 tokens, so a
+  one-token forward still serves its misses from mapped RAM (or the CPU workers
+  in the hybrid path). Continuous batching's `forward_batch` is the same.
+- The staged path is bit-identical to the un-staged one, but only at the same
+  residency: staging changes which experts are resident (it takes the VRAM the
+  arena would have had), and a different residency changes nothing either,
+  because a record's bytes are a record's bytes. Verified by dumping the final
+  logits of two runs that differ only in the flag (`--dump`, byte-identical at
+  1k and 10k).
+- The ring is sized from a fixed budget, not from the page: a visit whose layer
+  does not fit degrades to per-expert priority and mapped reads for the rest.
+  The measured rows use 1.5 GiB, which is within 1 GB of what the arena would
+  have had on this card.
+- `STRATA_CUDA_ALLOW_PRE_SM75` builds still compile (the mma bodies are guarded),
+  but the Inkling 2 runtime itself needs SM75, so no pre-SM75 run exists.

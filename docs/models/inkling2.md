@@ -143,6 +143,9 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 | `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
+| `STRATA_INKLING2_TC_EXPERTS` | `0` | `1` runs the grouped prefill expert products on SM75 tensor cores (`mma.sync` m16n8k8, FP16 operands, FP32 accumulate). Routing, group bookkeeping and the combine order are unchanged; only the arithmetic inside one expert's two products differs. Worth it only with staged uploads below. See [tensor-core expert GEMM](inkling2-moe-tensor-core.md). |
+| `STRATA_INKLING2_STAGING_GIB` | `0` | VRAM ring, in GiB, that each prefill visit's non-resident expert records are copied into whole (on a copy stream, underneath the visit's attention) before the projection, so the expert step reads VRAM instead of mapped pinned RAM. Out of the same budget as the expert arena. `0` disables it; `1.5` is what the measurements used. Bit-identical logits either way. |
+| `STRATA_INKLING2_PROFILE` | `0` | `1` records the device's CUDA-event profile (`RuntimeProfile`: attention, MoE, projection, staged copies and their overlap, hit rates). `strata-inkling2-prefill --profile` prints it; no chat or server command prints the struct yet. |
 
 ### Compressed full-attention KV (opt-in)
 
