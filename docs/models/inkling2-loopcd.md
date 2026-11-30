@@ -158,7 +158,8 @@ explicitly rather than silently drop the guidance.
 | five device cases over the synthetic fixture: the pass-1 exit reproducing the final logits bit for bit when it *is* the final exit, `fixed:0` equal to off bit for bit, the guided logits equal to the device weight applied to the two vocabularies it reports, every row of a batched step guided with its own weight, and a visit-major page guided exactly like the chunked path | megatron RTX 2080 SUPER (SM75) | all five pass; the device's adaptive weight for the fixture's logits is 0.0262452 against the host's 0.0262453 |
 | real checkpoint, `z1` against the in-tree F32 CPU reference (6-token prompt) | homura GTX 1080 (SM61) | relative L2 **2.1e-5**, max abs **5.1e-4** |
 | the same, guided logits | homura GTX 1080 | fixed weight: relative L2 **3.9e-5**, max abs 1.4e-3; adaptive: **1.4e-2**, dominated by the weight itself (device 0.4536 against the reference's 0.4690) |
-| decode tok/s and the ARC-Challenge comparison | - | **not run**: `modelrun` refuses below 20 GiB available and the box has been held by the desktop and by other agents' benchmarks; the two commands below are ready |
+| decode tok/s (below) | megatron RTX 2080 SUPER (SM75) | the plumbing costs 2.3% of decode at a 1k prompt (off 40.52 against `fixed:0` 39.57 tok/s, same trajectory) |
+| ARC-Challenge, 400 test items x off / adaptive / fixed 0.5 | - | **not run yet**: `modelrun` refuses below 20 GiB available and the box has been held by the desktop and by other agents' benchmarks; `arc_all.py` runs the three settings in one slot |
 
 The reference logits are reproduced an order of magnitude more tightly than the
 final logits are (2.1e-5 against the CPU reference here, while
@@ -182,6 +183,28 @@ sequences - its activations reach `inf`, at which point the softcap saturates an
 z1 and z3 become equal bit for bit, or the off path's own logits go to NaN. That
 is the fixture, not this flag; the device cases use an in-range prompt and skip
 with a message if it overflows anyway.
+
+### Decode throughput
+
+`strata-chat --temperature 0 --max-new N` on the RTX 2080 SUPER (SM75), one run
+per cell, greedy, the model loaded fresh for each: off, `fixed:0` (the capture,
+the reference head pass, the weight and the combine, but a zero weight, so the
+sampled trajectory is bit-identical to off) and `adaptive`.
+
+| Prompt | max-new | off | `fixed:0` | adaptive |
+| --- | ---: | ---: | ---: | ---: |
+| 1k tokens | 128 | 40.52 tok/s | 39.57 (-2.3%) | 36.84 (-9.1%) |
+| 10k tokens | 64 | 36.95 tok/s | 33.76 (-8.6%) | 34.71 (-6.1%) |
+
+The off/`fixed:0` pair is the flag's own cost, and at a 1k prompt it is 2.3% of
+decode: one extra depth mix, one extra vocabulary head read (the 0.49 GB Q8_0
+matvec this model already does once per token) and two small kernels over the
+vocabulary. The adaptive column also *changes which tokens are generated*, and a
+different token routes to different experts, so part of its spread is expert
+traffic rather than guidance cost - which is why it can land below `fixed:0` at
+one prompt length and above it at another. The 10k rows decode only 64 tokens
+(1.7-1.9 s) and are correspondingly noisier; a repeat run and a median are the
+obvious next step for a table like this.
 
 ## Running the measurements
 
