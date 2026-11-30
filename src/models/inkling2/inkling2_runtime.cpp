@@ -764,7 +764,11 @@ std::size_t Inkling2Runtime::tap_rows() const noexcept {
 }
 
 std::size_t Inkling2Runtime::tap_stride() const noexcept {
-    return state_ ? state_->last_tap_rows * static_cast<std::size_t>(kMtpHidden) : 0U;
+    return state_ ? state_->tap_rows * static_cast<std::size_t>(kMtpHidden) : 0U;
+}
+
+std::size_t Inkling2Runtime::tap_last_rows() const noexcept {
+    return state_ ? state_->last_tap_rows : 0U;
 }
 
 ValidationResult Inkling2Runtime::embed_anchor(std::uint32_t token, std::uint16_t* out) {

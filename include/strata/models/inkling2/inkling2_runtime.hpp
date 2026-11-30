@@ -201,13 +201,21 @@ public:
     // --- Speculation, see docs/models/inkling2-mtp.md ----------------------
     // The DSpark drafter this runtime loaded (null unless speculation is on).
     [[nodiscard]] MtpDevice* drafter() noexcept;
-    // Device BF16 [5][rows][hidden] taps of the last forward, slot-major; the
-    // taps of a chunk's rows are valid until the next forward.
+    // Device BF16 [5][rows][hidden] taps of the last forward, slot-major:
+    // tap t of row r at taps[t * tap_stride() + r * hidden]. The taps of a
+    // forward's rows are valid until the next forward.
     [[nodiscard]] const std::uint16_t* taps() const noexcept;
+    // The rows of one tap slot, i.e. the page the buffer was sized for.
     [[nodiscard]] std::size_t tap_rows() const noexcept;
-    // The distance between two tap slots of the last forward's rows
-    // (rows * hidden): what the drafter needs to read a row's taps.
+    // The distance between two tap slots in elements (tap_rows() * hidden).
+    // It is a property of the buffer, not of the forward: a one-token append
+    // writes row 0 of every slot and the next slot still sits tap_stride()
+    // further on, so this is the stride the drafter is given.
     [[nodiscard]] std::size_t tap_stride() const noexcept;
+    // The rows the last forward wrote into each slot (1 to tap_rows()). Its
+    // rows are 0..tap_last_rows()-1 of the slot, so the tap row of the last
+    // committed position is tap_last_rows() - 1.
+    [[nodiscard]] std::size_t tap_last_rows() const noexcept;
     // The embedding stage of one token, BF16 [hidden]: the anchor of a draft
     // block, which no forward has consumed yet.
     [[nodiscard]] ValidationResult embed_anchor(std::uint32_t token, std::uint16_t* out);
