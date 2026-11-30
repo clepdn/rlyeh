@@ -36,6 +36,16 @@ struct MtpTensorSpec {
 // The 54 tensors of mtp.safetensors, in the order the file stores them.
 [[nodiscard]] std::span<const MtpTensorSpec> mtp_tensor_census() noexcept;
 
+// An upper bound on the device memory one drafter will take at this context:
+// its weights (the Q8_0 projections, the BF16 Markov head and the Q8_0 fold), its
+// scratch, and the context rings, of which only the full-attention layer grows
+// with the context. The device placement needs this *before* the drafter exists,
+// because the drafter is allocated after the spine and before the expert arena,
+// so the bytes it will take cannot be handed to the arena or to all-VRAM mode.
+// Measured on the shipping checkpoint: 643 MiB at 1k, 679 at 10k, 766 at 32k;
+// this returns 640 MiB + 4 KiB per context token, which covers all three.
+[[nodiscard]] std::uint64_t mtp_device_bytes_estimate(std::uint32_t context) noexcept;
+
 // Geometry of one drafter. The defaults are the shipping Mini checkpoint; the
 // vocabulary is a parameter because the reference tests run a small one.
 struct MtpGeometry {

@@ -136,6 +136,18 @@ bool geometry_from_shapes(MtpGeometry& g, std::string& error) {
 
 std::span<const MtpTensorSpec> mtp_tensor_census() noexcept { return kCensus; }
 
+std::uint64_t mtp_device_bytes_estimate(const std::uint32_t context) noexcept {
+    // Weights and scratch: the 27 Q8_0 projections (228 MiB), the BF16 Markov
+    // head (103 MiB), the Q8_0 folded bias (54 MiB), the mask/anchor buffers and
+    // the block scratch. Then the context K/V rings: the two local layers keep
+    // min(context, 1024) rows and the full layer keeps the whole context, at
+    // 8 kv heads * 128 values * 2 bytes * 2 (keys and values).
+    constexpr std::uint64_t kFixed = 640ULL << 20;
+    constexpr std::uint64_t kPerToken = 8ULL * 128ULL * 2ULL * 2ULL;   // one ring row, keys and values
+    const auto local = std::min<std::uint64_t>(context, 1024U);
+    return kFixed + 2ULL * local * kPerToken + static_cast<std::uint64_t>(context) * kPerToken;
+}
+
 std::vector<std::byte> mtp_quantize_q8_0(const std::vector<std::byte>& bf16, int rows, int k) {
     // llama.cpp's block layout: one binary16 scale plus 32 int8 codes per 32
     // values, the codes the nearest integer of value / scale in [-127, 127]. The

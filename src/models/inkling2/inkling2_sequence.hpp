@@ -32,6 +32,7 @@
 #include "strata/models/inkling2/inkling2_attention.hpp"
 #include "strata/models/inkling2/inkling2_mtp.hpp"
 #include "strata/models/inkling2/inkling2_runtime.hpp"
+#include "strata/models/inkling2/inkling2_cartridge.hpp"
 #include "strata/engine/model_executor.hpp"
 #include "strata/engine/runtime_support.hpp"
 #include "strata/engine/sampling.hpp"
@@ -265,14 +266,32 @@ struct SequencePresentation {
 // Prefill `prompt` (or only its suffix) and decode up to
 // options.maximum_new_tokens tokens, appending each generated token to the
 // runtime and to `ledger`. `runtime` is duck-typed on Inkling2Runtime's
-// reset()/append()/logits(); the logits must belong to the last consumed
-// position.
+// reset()/append()/mount_cartridge()/logits(); the logits must belong to the
+// last consumed position.
+//
+// `cartridges`, when given and non-empty, plans the part of the prompt that is
+// still to be prefilled into plain runs and mounts; see
+// docs/models/inkling2-cartridges.md. It only ever replaces tokens that would
+// otherwise be prefilled, so an exact reuse still wins.
+template <class Runtime>
+[[nodiscard]] ValidationResult prefill_with_cartridges(
+    Runtime& runtime, CartridgePrefiller* cartridges, std::span<const std::uint32_t> prompt,
+    std::size_t from, std::uint64_t& mounted_tokens,
+    std::vector<CartridgeSegment>* applied = nullptr,
+    std::span<const CartridgeSpan> harvest = {}) {
+    if (cartridges != nullptr) {
+        return cartridges->prefill(runtime, prompt, from, &mounted_tokens, applied, harvest);
+    }
+    return runtime.append(prompt.subspan(from));
+}
+
 template <class Runtime>
 [[nodiscard]] GenerationResult generate_sequence(
     Runtime& runtime, SequenceLedger& ledger, PromptSnapshot& snapshot,
     std::span<const std::uint32_t> prompt, const GenerationOptions& options,
     const SequencePresentation& presentation, bool continuation_enabled,
-    const TokenStreamCallback& on_token) {
+    const TokenStreamCallback& on_token, CartridgePrefiller* cartridges = nullptr,
+    std::span<const CartridgeSpan> harvest = {}) {
     using Clock = std::chrono::steady_clock;
     GenerationResult result;
     result.prompt_token_ids.assign(prompt.begin(), prompt.end());
@@ -282,21 +301,26 @@ template <class Runtime>
     const auto prefill_started = Clock::now();
     // Fast path: the live sequence already holds an exact prefix of this prompt.
     auto reused = continuation_enabled ? ledger.prefill_offset(prompt) : 0U;
+    // Cartridges only ever cover tokens that would otherwise be prefilled, so
+    // every exact reuse still wins over them.
+    std::uint64_t mounted = 0U;
     ValidationResult checked;
+    if (reused >= prompt.size()) reused = 0U;  // nothing left to consume: prefill in full
     if (reused != 0U) {
-        checked = runtime.append(prompt.subspan(reused));
+        checked = prefill_with_cartridges(runtime, cartridges, prompt, reused, mounted, nullptr, harvest);
     } else {
         // Second chance: restart from the end of the previous request's prompt,
         // which is the boundary the client cannot rewrite, and prefill the
         // client's own version of everything after it.
         if (continuation_enabled) reused = snapshot.reusable(prompt);
+        if (reused >= prompt.size()) reused = 0U;
         if (reused != 0U && snapshot.restore(runtime)) {
-            checked = runtime.append(prompt.subspan(reused));
+            checked = prefill_with_cartridges(runtime, cartridges, prompt, reused, mounted, nullptr, harvest);
         } else {
             reused = 0U;
             snapshot.clear();
             checked = runtime.reset();
-            if (checked.ok()) checked = runtime.append(prompt);
+            if (checked.ok()) checked = prefill_with_cartridges(runtime, cartridges, prompt, 0, mounted, nullptr, harvest);
         }
     }
     if (!checked.ok()) {
@@ -309,8 +333,9 @@ template <class Runtime>
         return result;
     }
     ledger.restart(prompt);
-    result.metrics.prefill_tokens = prompt.size() - reused;
+    result.metrics.prefill_tokens = prompt.size() - reused - mounted;
     result.metrics.reused_prompt_tokens = reused;
+    result.metrics.cartridge_tokens = mounted;
     result.metrics.incremental_kv_continuation = reused != 0U;
     result.metrics.prefill_seconds =
         std::chrono::duration<double>(Clock::now() - prefill_started).count();

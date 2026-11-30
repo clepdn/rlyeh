@@ -1,6 +1,8 @@
 #pragma once
 
 #include "strata/models/inkling2/inkling2_mtp.hpp"
+#include "strata/models/inkling2/inkling2_loopcd.hpp"
+#include "strata/models/inkling2/inkling2_vram_experts.hpp"
 #include "strata/platform/result.hpp"
 
 #include <cstdint>
@@ -47,7 +49,26 @@ struct RuntimeOptions {
     // Multi-token forwards group routes by expert so each expert is read
     // once per visit (same bits as the per-route projection).
     bool grouped_prefill{true};
+    // Run the grouped expert products on SM75 tensor cores (FP16 operands,
+    // FP32 accumulate). Routing, group bookkeeping and the combine order are
+    // unchanged; the arithmetic inside one expert's products differs by a few
+    // ulp, and the CUDA-core path stays the reference and the pre-SM75 path.
+    // 0 gives that reference. docs/models/inkling2-moe-tensor-core.md.
+    bool tensor_core_experts{false};
     // Fill the VRAM cache at load, whole layers by passes per token.
+    // VRAM staged expert uploads for the grouped projection. A visit's
+    // non-resident expert records are copied whole into a VRAM ring before their
+    // groups are projected, double buffered so the next wave's copies run while
+    // the previous wave projects; every group is then read from VRAM instead of
+    // mapped pinned RAM. 0 disables it, and the ring comes out of the same VRAM
+    // budget as the expert cache (meaured cost: staging_bytes). The arithmetic
+    // is untouched -- the record's bytes are the same bytes.
+    double staging_gib{0.0};
+    // Bit i enables lending the i-th page-sized sweep buffer's tail to the arena
+    // between pages (see docs/models/inkling2-moe-tensor-core.md). All bits is
+    // the intent; it is a mask so the one buffer that is read past `chunk` rows
+    // can be found, and 0 keeps the ring's loan only.
+    std::uint32_t lend_page_tails{0xFFFFFFFFU};
     bool preload_experts{true};
     // Host budget for one prompt-boundary snapshot of the sequence state, which
     // costs the consumed rows of the eight full-attention visits (32 KiB per
@@ -61,6 +82,13 @@ struct RuntimeOptions {
     // one multi-token forward (docs/models/inkling2-mtp.md). Requires greedy
     // sampling and one sequence. Reserves the verify step's logits rows.
     bool speculation{};
+    // Device bytes this runtime must leave free for an allocation it has not made
+    // yet: the speculative drafter, which is created after the spine and before
+    // the expert arena. `initialize` fills it from the drafter's estimate, and the
+    // device's admission and all-VRAM decision subtract it, so the arena and the
+    // all-VRAM placement are sized for the runtime that will exist rather than the
+    // one that exists while the spine is loading.
+    std::uint64_t reserved_bytes{};
     // Verify a draft block with one plain append per candidate instead of one
     // multi-token forward. That is bit-identical to plain decode by construction
     // (it *is* the plain path) and costs a forward per candidate, so it does not
@@ -76,6 +104,31 @@ struct RuntimeOptions {
     // exact FP16, in every sequence and in prompt-boundary snapshots too.
     // Default off: exact FP16 KV.
     bool kv4{false};
+    // LoopCD (docs/models/inkling2-loopcd.md): score the next token with
+    // z3 + w (z3 - z1), where z1 are the logits of the state the first pass
+    // through the looped core leaves behind. `mode` Off is exactly the path
+    // every earlier build ran; Adaptive weights each token by the top-2 margin
+    // of softmax(z3) up to `strength`; Fixed uses `strength` unchanged. Costs
+    // one extra vocabulary head read per forward that produces logits.
+    LoopcdSpec loopcd{};
+    // Sparse paging of the eight full-attention visits at decode
+    // (docs/models/inkling2-sparse.md): a generated token reads only the pages
+    // whose low-bit key sketch matches its query, plus a sink page and a recent
+    // window, instead of the whole context. Prefill, the 40 sliding visits and
+    // prompt-boundary snapshots are unchanged. Default off; the exact path is
+    // bit-identical when it is off.
+    bool sparse{false};
+    // Selected pages per decode row and KV head, always-on pages included.
+    // 0 selects the runtime's default (kSparseTopPages, 125); the limit is
+    // kSparseMaxTopPages (256), which trades decode time for context coverage.
+    std::uint32_t sparse_top_pages{0};
+    // Where the routed expert records live (STRATA_INKLING2_VRAM_EXPERTS).
+    // Auto, the default, puts the whole record set in VRAM when the card holds
+    // it beside the reserve and otherwise keeps the mapped pinned copy plus the
+    // VRAM arena every earlier build had. All-VRAM mode pins no experts, keeps
+    // every expert resident from the first forward and turns the CPU workers
+    // off, because their record addresses would be device pointers.
+    VramExpertMode vram_experts{VramExpertMode::Auto};
 };
 
 struct RuntimeProfile {
@@ -101,6 +154,10 @@ struct RuntimeProfile {
     // The DSpark drafter's own VRAM (weights, fold, context rings, scratch).
     // It is allocated before the arena and so comes out of it.
     std::uint64_t drafter_bytes{};
+    // Routed expert records that live in VRAM instead of a pinned host copy
+    // (all-VRAM mode; 0 when the mapped pinned copy is in use). These are part
+    // of expert_cache_bytes below and are resident from the first forward.
+    std::uint64_t vram_expert_bytes{};
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
     std::uint64_t expert_cache_slots{};
     std::uint64_t expert_uses{};          // routed (visit, token, rank) uses
@@ -110,6 +167,12 @@ struct RuntimeProfile {
     std::uint64_t cpu_routes{};           // routes computed by the CPU workers
     double cpu_ms{};                      // their request-to-reply time
     double residency_ms{};                // host time planning residency between forwards
+    double stage_ms{};        // host time planning and enqueueing one visit's copies
+    double stage_copy_ms{};   // the copies themselves, on the copy stream
+    double project_kernel_ms{};  // the staged visits' projection kernels, excluding the wait
+    std::uint64_t staged_experts{};      // expert records copied into the VRAM ring
+    std::uint64_t staged_bytes{};
+    std::uint64_t staging_bytes{};       // the ring itself, out of the expert arena's budget
     double launch_ms{};                   // host time enqueueing forwards (before the final wait)
 };
 
@@ -150,8 +213,29 @@ public:
     // invalid afterwards until the next append.
     [[nodiscard]] ValidationResult restore_sequence(std::span<const std::byte> in,
                                                     std::uint32_t position);
+    // --- KV cartridges (docs/models/inkling2-cartridges.md) -----------------
+    // A cartridge is the state of a span (full-attention rows, sliding window,
+    // short-conv and FFN post-conv histories) in the chunk-free cartridge
+    // layout, so it can be pasted at a position other than the one it was built
+    // at. save_cartridge() writes the span that ends at position(): `prefix`
+    // tokens came before it, `tokens` are the span. mount_cartridge() places a
+    // span at `at`, which the slot must be at, and leaves logits invalid; the
+    // `rings` flag is implied by the buffer's size. A rows-only cartridge
+    // (rings == false) leaves the sliding and conv state alone, so the caller
+    // must prefill at least a window of live tokens after it before decoding.
+    [[nodiscard]] std::uint64_t cartridge_bytes(std::uint32_t tokens, bool rings) const noexcept;
+    [[nodiscard]] ValidationResult save_cartridge(std::span<std::byte> out, std::uint32_t prefix,
+                                                  std::uint32_t tokens, bool rings) const;
+    [[nodiscard]] ValidationResult mount_cartridge(int slot, std::span<const std::byte> in,
+                                                   std::uint32_t tokens, std::uint32_t at);
 
     [[nodiscard]] std::span<const float> logits() const noexcept;
+    // LoopCD: the reference logits z1 the last forward of `slot` compared
+    // against, over the unpadded vocabulary, and the guidance weight the device
+    // applied. Empty when the runtime's LoopCD mode is Off. `logits()` already
+    // holds the guided z', so a sampler needs no change.
+    [[nodiscard]] std::span<const float> first_loop_logits(int slot = 0) const noexcept;
+    [[nodiscard]] const LoopcdSpec& loopcd() const noexcept;
     [[nodiscard]] std::uint32_t position() const noexcept;
 
     // --- Speculative verify -----------------------------------------------
@@ -195,6 +279,7 @@ public:
     [[nodiscard]] ValidationResult decode_batch(std::span<const int> slots,
                                                 std::span<const std::uint32_t> tokens);
     [[nodiscard]] std::span<const float> logits(int slot) const noexcept;
+    [[nodiscard]] double loopcd_weight(int slot = 0) const noexcept;
     [[nodiscard]] std::uint32_t position(int slot) const noexcept;
     [[nodiscard]] std::uint64_t sequence_state_bytes(int slot) const noexcept;
     [[nodiscard]] ValidationResult save_sequence(int slot, std::span<std::byte> out) const;

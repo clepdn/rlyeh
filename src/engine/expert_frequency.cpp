@@ -29,7 +29,33 @@ void ExpertFrequencyCache::reset() {
     score_.assign(keys, 0.0);
     slot_.assign(keys, -1);
     for (auto& slots : owner_) std::fill(slots.begin(), slots.end(), -1);
+    usable_.resize(owner_.size());
+    for (std::size_t c = 0; c < owner_.size(); ++c) usable_[c] = owner_[c].size();
     stats_ = {};
+}
+
+std::size_t ExpertFrequencyCache::reserve_slots(std::span<const std::size_t> counts,
+                                                std::vector<ExpertSlotRelease>& released) {
+    std::size_t total = 0;
+    for (std::size_t c = 0; c < owner_.size() && c < counts.size(); ++c) {
+        const auto n = std::min(counts[c], usable_[c]);
+        for (std::size_t s = usable_[c] - n; s < usable_[c]; ++s) {
+            const auto key = owner_[c][s];
+            if (key < 0) continue;
+            // The resident stops being read from VRAM; the slot's memory is
+            // about to hold the caller's own buffers.
+            slot_[static_cast<std::size_t>(key)] = -1;
+            owner_[c][s] = -1;
+            released.push_back({keys_.layer_of(key), keys_.expert_of(key), static_cast<std::uint32_t>(c), s});
+        }
+        usable_[c] -= n;
+        total += n;
+    }
+    return total;
+}
+
+void ExpertFrequencyCache::release_slots() noexcept {
+    for (std::size_t c = 0; c < owner_.size(); ++c) usable_[c] = owner_[c].size();
 }
 
 bool ExpertFrequencyCache::valid(int layer, std::uint32_t expert) const noexcept {
@@ -73,14 +99,14 @@ std::size_t ExpertFrequencyCache::plan(std::size_t budget, std::vector<ExpertPro
     for (std::size_t c = 0; c < owner_.size(); ++c) {
         auto& weak = weakest_[c];
         weak.clear();
-        for (std::size_t s = 0; s < owner_[c].size(); ++s) {
+        for (std::size_t s = 0; s < usable_[c]; ++s) {
             if (owner_[c][s] >= 0) weak.push_back(owner_[c][s]);
         }
         std::sort(weak.begin(), weak.end(), [&](std::int64_t a, std::int64_t b) {
             const double sa = score_[static_cast<std::size_t>(a)], sb = score_[static_cast<std::size_t>(b)];
             return sa != sb ? sa > sb : a > b;
         });
-        for (std::size_t s = owner_[c].size(); s-- > 0;) {
+        for (std::size_t s = usable_[c]; s-- > 0;) {
             if (owner_[c][s] < 0) weak.push_back(-1 - static_cast<std::int64_t>(s));
         }
     }
@@ -127,6 +153,10 @@ double ExpertFrequencyCache::score(int layer, std::uint32_t expert) const noexce
 
 std::size_t ExpertFrequencyCache::slots(std::uint32_t record_class) const noexcept {
     return record_class < owner_.size() ? owner_[record_class].size() : 0;
+}
+
+std::size_t ExpertFrequencyCache::usable_slots(std::uint32_t record_class) const noexcept {
+    return record_class < usable_.size() ? usable_[record_class] : 0;
 }
 
 std::size_t ExpertFrequencyCache::resident(std::uint32_t record_class) const noexcept {

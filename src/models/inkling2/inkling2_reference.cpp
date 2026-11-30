@@ -385,6 +385,12 @@ struct Inkling2Reference::Impl {
     std::unique_ptr<HostWorkerPool> pool;
     std::vector<VisitState> visits;
     std::uint32_t position = 0;
+    // LoopCD: the depth bank and current stream the first core pass leaves, and
+    // the reference logits and guidance weight they produce.
+    std::vector<std::vector<float>> loop_blocks;
+    std::vector<float> loop_cur;
+    std::vector<float> first_loop_logits;
+    double loopcd_weight = 0.0;
 
     // Model constants, from the validated config.
     std::size_t n_embd = 0;
@@ -934,19 +940,43 @@ std::vector<float> Inkling2Reference::Impl::forward(std::uint32_t token, Inkling
         record(capture, visit_name("ffn_out", visit), ffn_out);
         for (std::size_t c = 0; c < n_embd; ++c) cur[c] = ffn_inp[c] + ffn_out[c];
         record_anchor(capture, visit_name("l_out", visit), cur);
+        // LoopCD: the state the output interface would consume if the first core
+        // pass were the last one, taken where the next pass restarts from.
+        if (options.loopcd.enabled() && n_core > 0U && config.num_loops > 1U &&
+            visit + 1U == core_start + n_core) {
+            loop_blocks = blocks;
+            loop_cur = cur;
+        }
     }
 
-    // Output: depth mix over every block, output_norm, lm_head, softcap.
-    const std::vector<float> z =
-        std::move(mix(blocks, cur, values(need("output_res_query.weight")).data(), 1U)[0]);
-    const std::vector<float> result_norm = norm(z, need("output_norm.weight"), capture, "output_rms");
-    record(capture, "result_norm", result_norm);
-    std::vector<float> logits = linear(need("output.weight"), result_norm, 0, n_vocab);
-    const double cap = config.final_logit_softcapping;
-    if (cap != 0.0) {
-        for (float& value : logits) value = static_cast<float>(cap * std::tanh(value / cap));
+    // Output: depth mix over every block, output_norm, lm_head, softcap. LoopCD
+    // runs the same interface on the state the first core pass leaves; that
+    // second run records nothing, because a capture holds this token's single
+    // output node.
+    const auto output = [&](const std::vector<std::vector<float>>& streams, const std::vector<float>& current,
+                            Inkling2Capture* where) {
+        const std::vector<float> z =
+            std::move(mix(streams, current, values(need("output_res_query.weight")).data(), 1U)[0]);
+        const std::vector<float> result_norm = norm(z, need("output_norm.weight"), where, "output_rms");
+        record(where, "result_norm", result_norm);
+        std::vector<float> result = linear(need("output.weight"), result_norm, 0, n_vocab);
+        const double cap = config.final_logit_softcapping;
+        if (cap != 0.0) {
+            for (float& value : result) value = static_cast<float>(cap * std::tanh(value / cap));
+        }
+        record(where, "result_output", result);
+        return result;
+    };
+    std::vector<float> logits = output(blocks, cur, capture);
+    first_loop_logits.clear();
+    loopcd_weight = 0.0;
+    if (options.loopcd.enabled() && !loop_cur.empty()) {
+        first_loop_logits = output(loop_blocks, loop_cur, nullptr);
+        loopcd_weight = inkling2::loopcd_weight(options.loopcd, first_loop_logits);
+        loopcd_combine(logits, first_loop_logits, loopcd_weight);
     }
-    record(capture, "result_output", logits);
+    loop_blocks.clear();
+    loop_cur.clear();
     ++position;
     return logits;
 }
@@ -1010,6 +1040,12 @@ const Inkling2Config& Inkling2Reference::config() const noexcept { return impl_-
 
 std::uint32_t Inkling2Reference::position() const noexcept { return impl_->position; }
 
+std::span<const float> Inkling2Reference::first_loop_logits() const noexcept {
+    return impl_->first_loop_logits;
+}
+
+double Inkling2Reference::loopcd_weight() const noexcept { return impl_->loopcd_weight; }
+
 void Inkling2Reference::reset() {
     Impl& impl = *impl_;
     const std::size_t kv = impl.n_head_kv * impl.head_dim;
@@ -1021,6 +1057,10 @@ void Inkling2Reference::reset() {
         state.ffn_conv.reset(impl.n_embd);
     }
     impl.position = 0;
+    impl.loop_blocks.clear();
+    impl.loop_cur.clear();
+    impl.first_loop_logits.clear();
+    impl.loopcd_weight = 0.0;
 }
 
 ParseResult<std::vector<float>> Inkling2Reference::decode(std::uint32_t token, Inkling2Capture* capture) {

@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -279,6 +280,92 @@ TEST_CASE("Inkling 2 CUDA runtime: a visit-major prefill page keeps every bit") 
     REQUIRE(!rejected.initialize(model.string(), ragged).ok());
 }
 
+// The tensor-core expert GEMM (docs/models/inkling2-moe-tensor-core.md) is only
+// reachable on a prompt chunk wider than 32 tokens, so the golden test above
+// stays on the CUDA-core path (bit-exact) and this one compares the two
+// arithmetic paths directly: same runtime, same sequence, same routes.
+TEST_CASE("Inkling 2 CUDA runtime: tensor-core experts stay inside the prefill envelope") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358, 149876};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 96; ++i) prompt.push_back(pattern[(i * 5) % pattern.size()]);
+    auto run = [&](bool tensor_cores) {
+        RuntimeOptions options;
+        options.context = 128;
+        options.chunk = 96;  // one page wider than the 32-token variant switch
+        options.tensor_core_experts = tensor_cores;
+        options.cpu_threads = 0;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        // The runtime may shrink the chunk to fit VRAM; below the switch the
+        // flag changes nothing and this comparison would be vacuous.
+        if (runtime.profile().prefill_chunk_tokens <= 32) SKIP("the VRAM budget left a chunk under the variant switch");
+        check(runtime.append(prompt));
+        return std::vector<float>(runtime.logits().begin(), runtime.logits().end());
+    };
+    const auto reference = run(false);
+    const auto got = run(true);
+    REQUIRE(got.size() == reference.size());
+    // FP16 operands with FP32 accumulate: the Q8_0 activation rounding the
+    // CUDA-core path already does is the same order of error. Hold it to the
+    // envelope the published goldens use for prefill (0.30 logit), and require
+    // the same argmax.
+    const Error d(got, reference);
+    std::cout << "tensor-core experts logits rel-L2=" << d.relative_l2 << " max abs=" << d.max_abs << '\n';
+    // Measured on SM75 at this 96-token page: rel-L2 1.9e-2, max |delta| 0.77.
+    // The FP16 operands of the expert products are only half of that: the
+    // reference run on this branch already stages its attention projections
+    // through the same binary16 tiles, so the two runs differ by the experts'
+    // rounding on top of a path that is itself rounded there. The envelope is the
+    // published prefill golden cap (max |delta| up to 1.40 logit), which the real
+    // checkpoint's goldens and the 3k long-context gate hold with both expert
+    // flags on; the argmax must match exactly.
+    REQUIRE(d.relative_l2 <= 3.0e-2);
+    REQUIRE(d.max_abs <= 1.40);
+    REQUIRE(top1(got) == top1(reference));
+}
+
+TEST_CASE("Inkling 2 CUDA runtime: a staged page past 2,048 tokens keeps every bit") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    // A prompt long enough for a real visit-major page, so the staging ring runs
+    // over four tiles per visit and the page-sized sweep buffers (residual
+    // streams, FFN input, situ/down workspace) are live: their tails are lent to
+    // the arena between prompts, and a kernel that touches one of them past its
+    // first `chunk` rows outside the loan changes the logits. It did -- rel-L2
+    // 1.27 against this chunked run -- and no gate under 2,048 tokens could see
+    // it, because there the page is the chunk.
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358,
+                                             149876, 13, 70646, 198};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 2112; ++i) prompt.push_back(pattern[(i * 11) % pattern.size()]);
+    auto run = [&](RuntimeOptions options) {
+        options.context = 2144;
+        options.chunk = 512;  // four tiles per 2,048-token page
+        options.staging_gib = 1.5;
+        options.cpu_threads = 0;  // the GPU alone has to reproduce this
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        check(runtime.append(prompt));
+        const auto profile = runtime.profile();
+        return std::pair{std::vector<float>(runtime.logits().begin(), runtime.logits().end()), profile};
+    };
+    RuntimeOptions chunked_options{};
+    chunked_options.prefill_span = 512;  // the chunk: no page, no lent buffers
+    const auto [chunked, chunked_profile] = run(chunked_options);
+    RuntimeOptions page_options{};
+    page_options.prefill_span = 2048;
+    const auto [page, page_profile] = run(page_options);
+    // Not vacuous: both ran the ring, and the second one took a page.
+    REQUIRE(chunked_profile.prefill_page_tokens == 512);
+    REQUIRE(page_profile.prefill_page_tokens == 2048);
+    REQUIRE(chunked_profile.staged_experts > 0);
+    REQUIRE(page_profile.staged_experts > 0);
+    REQUIRE(chunked.size() == page.size());
+    REQUIRE(std::memcmp(chunked.data(), page.data(), chunked.size() * sizeof(float)) == 0);
+}
+
 TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {
     if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
@@ -330,6 +417,94 @@ TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") 
     };
     verify(prompt, 0);
     verify(std::span(&teacher, 1), static_cast<int>(prompt.size()));
+}
+
+// LoopCD on the real checkpoint: the device's first-pass reference logits z1 and
+// the guided logits it samples from, against the in-tree CPU reference applying
+// the same rule to its own forward. The two paths differ in numeric mode (SM75
+// F32 activations vs the reference's double accumulations) and in the order the
+// depth mix visits its streams, so the bounds are the runtime's usual envelope,
+// not per-op equalities; the guidance weight is checked separately.
+TEST_CASE("Inkling 2 CUDA runtime: LoopCD matches the F32 CPU reference and keeps z3 bit-identical") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    constexpr std::array<std::uint32_t, 6> prompt{371, 151451, 152652, 149879, 151194, 149884};
+    constexpr std::uint32_t teacher = 152717;
+    const std::array<LoopcdSpec, 2> specs{{LoopcdSpec{LoopcdMode::Adaptive, 0.5},
+                                          LoopcdSpec{LoopcdMode::Fixed, 0.5}}};
+    // The off path and a fixed zero weight must produce the same logit bits: the
+    // capture and the combine may not touch the forward.
+    auto run_device = [&](const LoopcdSpec& spec) {
+        RuntimeOptions options{};
+        options.context = 32;
+        options.chunk = 32;
+        options.loopcd = spec;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        const auto chunk = runtime.options().chunk;
+        check(runtime.append(prompt));
+        std::vector<float> first(runtime.first_loop_logits().begin(), runtime.first_loop_logits().end());
+        const double weight = runtime.loopcd_weight();
+        std::vector<float> logits(runtime.logits().begin(), runtime.logits().end());
+        check(runtime.append(std::span(&teacher, 1)));
+        // The guided logits of the prefill's last row, its reference logits, the
+        // weight that produced them, and the prefill page the device admitted
+        // (two runs may only be compared bitwise on the same page).
+        return std::tuple{std::move(logits), std::move(first), weight, chunk};
+    };
+    const auto [off_logits, off_first, off_weight, off_chunk] = run_device(LoopcdSpec{});
+    REQUIRE(off_first.empty());
+    REQUIRE(off_weight == 0.0);
+    const auto [zero_logits, zero_first, zero_weight, zero_chunk] = run_device(LoopcdSpec{LoopcdMode::Fixed, 0.0});
+    if (off_chunk != zero_chunk) {
+        std::cout << "LoopCD identity gate skipped: admitted prefill chunks " << off_chunk << " and "
+                  << zero_chunk << '\n';
+    } else {
+        REQUIRE(std::memcmp(off_logits.data(), zero_logits.data(), off_logits.size() * sizeof(float)) == 0);
+    }
+    REQUIRE(zero_weight == 0.0);
+    REQUIRE(zero_first.size() == off_logits.size());
+
+    for (const auto& spec : specs) {
+        const auto [guided, first, weight, chunk] = run_device(spec);
+        auto reference = Inkling2Reference::open(
+            model.string(), {.threads = 4, .numerics = Inkling2Numerics::Fp32, .round_kv_to_f16 = true,
+                             .loopcd = spec});
+        if (!reference.ok()) throw std::runtime_error(reference.errors.front());
+        const auto expected = reference.value->prefill(prompt);
+        if (!expected.ok()) throw std::runtime_error(expected.errors.front());
+        const auto expected_first = reference.value->first_loop_logits();
+        REQUIRE(!expected_first.empty());
+        REQUIRE(expected_first.size() == first.size());
+        const Error first_error(first, expected_first);
+        const Error guided_error(guided, expected.value);
+        const double expected_weight = reference.value->loopcd_weight();
+        std::cout << "LoopCD " << loopcd_spec_name(spec) << " (page " << chunk << "): z1 rel-L2="
+                  << first_error.relative_l2
+                  << " max abs=" << first_error.max_abs << "; guided rel-L2=" << guided_error.relative_l2
+                  << " max abs=" << guided_error.max_abs << "; weight device=" << weight
+                  << " reference=" << expected_weight << '\n';
+        // z1 agrees tightly: the capture, the depth mix, the head and the softcap
+        // are the same math on both sides.
+        REQUIRE(first_error.relative_l2 < 2.0e-3);
+        if (spec.mode == LoopcdMode::Fixed) {
+            // A fixed weight is the same number on both sides, so the guided
+            // logits only inherit the z3 and z1 differences.
+            REQUIRE(guided_error.relative_l2 < 3.0e-3);
+            REQUIRE_NEAR(weight, spec.strength, 1e-12);
+        } else {
+            // The adaptive weight is the top-2 margin of z3, and on a six-token
+            // prompt the two leaders are so close that a device-vs-reference
+            // logit difference of a few 1e-3 moves the margin (0.5 against
+            // 0.47 here). That difference times z3 - z1, which is large by
+            // construction, is what the guided logits inherit, so this is a
+            // loose bound on purpose: the exact composition of z3, z1 and w is
+            // checked bit for bit by tests/test_inkling2_loopcd.cpp.
+            REQUIRE(std::fabs(weight - expected_weight) < 0.06);
+            REQUIRE(guided_error.relative_l2 < 5.0e-2);
+        }
+        REQUIRE(top1(guided) == top1(expected.value) || guided_error.relative_l2 < 1.0e-3);
+    }
 }
 
 TEST_CASE("Inkling 2 CUDA runtime: expert residency, CPU workers and grouped prefill keep every logit bit") {

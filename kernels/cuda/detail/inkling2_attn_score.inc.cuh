@@ -147,11 +147,14 @@ __global__ void attention_splits(const float* q, const float* bias, const __half
 // incrementally instead of with a modulo per key.
 constexpr int kKeyBatch = 4;
 
+// `slot` is the partials slot this split writes into; -1 means the split index,
+// which is what every dense caller wants. The paged path passes its own slot
+// because there the split index is a page number, not a position in the list.
 __device__ __forceinline__ void attention_split_fast(const float* q, const float* bias, const __half* keys,
                                                      const __half* values, const std::uint8_t* keys4,
                                                      const std::uint8_t* values4, float* partials, int start,
                                                      int slots, int splits, int keys_per_split, bool full,
-                                                     int s, int t, int kv_head) {
+                                                     int s, int t, int kv_head, int slot = -1) {
     const int query = start + t;
     const int oldest = full ? 0 : max(0, query - kExtent + 1);
     const int first = oldest + s * keys_per_split;
@@ -287,9 +290,10 @@ __device__ __forceinline__ void attention_split_fast(const float* q, const float
         if (tile_slot >= slots) tile_slot -= slots;
         __syncthreads();
     }
+    const int out = slot >= 0 ? slot : s;
 #pragma unroll
     for (int h = 0; h < kGroup; ++h) {
-        auto* row = partials + ((head_row + h) * splits + s) * kSplitStride;
+        auto* row = partials + ((head_row + h) * splits + out) * kSplitStride;
         row[thread] = acc[h];
         if (thread == 0) {
             row[kDim] = running_max[h];

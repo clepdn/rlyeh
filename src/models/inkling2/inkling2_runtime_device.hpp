@@ -84,7 +84,12 @@ public:
     RuntimeDevice& operator=(const RuntimeDevice&) = delete;
 
     [[nodiscard]] static int count() noexcept;
-    [[nodiscard]] bool initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error);
+    // `spine_bytes` are the native non-expert weights, `expert_bytes` every
+    // routed expert record. Both come from the validated checkpoint before
+    // anything is uploaded, which is what lets the admission loop decide whether
+    // the whole expert set fits in VRAM (RuntimeOptions::vram_experts).
+    [[nodiscard]] bool initialize(RuntimeOptions& options, std::uint64_t spine_bytes,
+                                  std::uint64_t expert_bytes, std::string& error);
     // Weight bytes stay in their original GGUF representation. S5 reads the
     // host allocations through CUDA's mapped addresses, not a staging tier.
     [[nodiscard]] void* save_weight(const void* source, std::size_t bytes, bool mapped,
@@ -108,8 +113,24 @@ public:
     void set_hybrid(bool enabled) noexcept;
     // Blocks until the promotion copies in flight have completed.
     [[nodiscard]] bool wait_promotions(std::string& error);
+    // Arena slots per record class that a prefill page can borrow as its staging
+    // ring (RuntimeOptions::staging_gib). Zero when staging is off. They are the
+    // highest-indexed slots of each class, so the caller hands them to and takes
+    // them back from ExpertFrequencyCache::reserve_slots/release_slots.
+    [[nodiscard]] std::array<std::size_t, 2> staged_slots() const noexcept;
+    // Start a prefill page that owns the ring: from here until end_staging() the
+    // borrowed slots hold this page's staged records and must stay out of the
+    // cache. `drop_slots` first, with what reserve_slots() reported.
+    [[nodiscard]] bool begin_staging(std::string& error);
+    void end_staging() noexcept;
+    // Stop reading these experts from VRAM; their slots are the ring's now.
+    [[nodiscard]] bool drop_slots(std::span<const ExpertSlotRelease> released, std::string& error);
     // Whether (layer, expert) is currently read from VRAM.
     [[nodiscard]] bool vram_resident(int layer, int expert) const noexcept;
+    // Whether the whole expert record set lives in VRAM (all-VRAM mode), in
+    // which case every expert is resident, there are no slots to promote into
+    // and the CPU workers must stay off.
+    [[nodiscard]] bool vram_experts() const noexcept;
     [[nodiscard]] bool reset(std::string& error);
     // Reset one sequence of a multi-sequence device (RuntimeOptions::sequences),
     // leaving every other sequence's KV rings, short-conv histories and position
@@ -137,6 +158,17 @@ public:
                                         std::string& error);
     [[nodiscard]] bool restore_sequence(std::span<const std::byte> in, int position, int sequence,
                                         std::string& error);
+    // --- KV cartridges (docs/models/inkling2-cartridges.md) -----------------
+    // The same state as save_sequence/restore_sequence, but written in the
+    // cartridge layout of inkling2_cartridge.hpp (a span's full-attention rows,
+    // its sliding window ordered by age, and the two conv histories) so it can
+    // be pasted at a position other than the one it was built at.
+    [[nodiscard]] bool kv4() const noexcept;
+    [[nodiscard]] std::size_t cartridge_bytes(int tokens, bool rings) const noexcept;
+    [[nodiscard]] bool save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                      bool rings, std::string& error);
+    [[nodiscard]] bool mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                       bool rings, std::string& error);
     [[nodiscard]] bool forward(const RuntimeWeights& w, int position,
                                std::span<const std::uint32_t> tokens, std::span<float> logits,
                                const ResidualTrace& trace, std::string& error);
@@ -198,6 +230,15 @@ public:
     // so no forward has produced it.
     [[nodiscard]] bool embed_token(const RuntimeWeights& w, std::uint32_t token, std::uint16_t* out,
                                    std::string& error);
+    // LoopCD (RuntimeOptions::loopcd): the reference logits z1 of the last
+    // forward, one unpadded-vocabulary row per row of that forward in row order,
+    // asserted against the guided weight the device applied to each row. `rows`
+    // is the row count of that forward (1 for the chunked path). Both spans are
+    // empty when the guidance is off, and are host staging copies valid until
+    // the next forward. They exist so a test can check the capture, the head
+    // pass and the combine against the CPU oracle without a second sampling path.
+    [[nodiscard]] std::span<const float> first_loop_logits(int rows) const noexcept;
+    [[nodiscard]] std::span<const float> loopcd_weights(int rows) const noexcept;
 
 private:
     // The one forward implementation. Batch = false is the contiguous

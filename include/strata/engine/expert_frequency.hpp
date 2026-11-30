@@ -51,6 +51,15 @@ struct ExpertPromotion {
     std::uint32_t victim_expert{};
 };
 
+// A slot the caller is taking back: the resident that was there stops being
+// read from VRAM, and the caller is free to reuse the slot's memory.
+struct ExpertSlotRelease {
+    int layer{-1};
+    std::uint32_t expert{};
+    std::uint32_t record_class{};
+    std::size_t slot{};
+};
+
 struct ExpertFrequencyStats {
     std::uint64_t observed{};
     std::uint64_t resident_uses{};
@@ -76,9 +85,22 @@ public:
     // how many were planned, best candidates first.
     std::size_t plan(std::size_t budget, std::vector<ExpertPromotion>& out);
 
+    // Hands the highest-indexed slots of each class back to the caller for its
+    // own use (a prefill page borrowing VRAM from the arena). Residents there
+    // are reported in `released` and the caller must stop reading them; plan()
+    // stops placing new experts in the released slots until release_slots().
+    // Scores and the other classes' residency are untouched, so the arena comes
+    // back warm. The counts are clamped to the slots currently held.
+    std::size_t reserve_slots(std::span<const std::size_t> counts,
+                              std::vector<ExpertSlotRelease>& released);
+    // Returns every released slot to plan(); they come back empty.
+    void release_slots() noexcept;
+
     [[nodiscard]] int slot_of(int layer, std::uint32_t expert) const noexcept;
     [[nodiscard]] double score(int layer, std::uint32_t expert) const noexcept;
+    // Slots of a class, and how many of them plan() may use right now.
     [[nodiscard]] std::size_t slots(std::uint32_t record_class) const noexcept;
+    [[nodiscard]] std::size_t usable_slots(std::uint32_t record_class) const noexcept;
     [[nodiscard]] std::size_t resident(std::uint32_t record_class) const noexcept;
     [[nodiscard]] const ExpertFrequencyStats& stats() const noexcept { return stats_; }
     [[nodiscard]] ExpertKeySpace keys() const noexcept { return keys_; }
@@ -92,6 +114,7 @@ private:
     std::vector<double> score_;          // by key
     std::vector<int> slot_;              // by key, -1 when not resident
     std::vector<std::vector<std::int64_t>> owner_;  // [class][slot] -> key or -1
+    std::vector<std::size_t> usable_;   // [class] slots plan() may fill
     ExpertFrequencyStats stats_;
     std::vector<std::int64_t> candidates_;
     std::vector<std::vector<std::int64_t>> weakest_;

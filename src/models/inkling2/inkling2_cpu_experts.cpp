@@ -10,15 +10,20 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <type_traits>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define STRATA_INKLING2_AVX512 1
+#define STRATA_INKLING2_AVX2 1
 #define INKLING2_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,f16c,fma")))
+#define INKLING2_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
 #else
 #define STRATA_INKLING2_AVX512 0
+#define STRATA_INKLING2_AVX2 0
 #endif
 
 namespace strata::inkling2 {
@@ -30,6 +35,11 @@ constexpr int kNvBlock = 64;
 constexpr int kNvBytes = 36;
 constexpr int kNvSubblock = 16;
 constexpr float kNvValues[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+// The 8-lane AVX2 lookup splits the 16-value E2M1 table into its low and high
+// halves. Index 0 of the high half must stay +0.0F (kNvValues[8] == +0), not
+// the negated -0.0F, so zero nibbles keep the scalar path's zero sign exactly.
+alignas(32) constexpr float kNvValuesLo[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+alignas(32) constexpr float kNvValuesHi[8] = {0, -1, -2, -3, -4, -6, -8, -12};
 
 using Byte = std::uint8_t;
 
@@ -502,20 +512,312 @@ INKLING2_TARGET void avx_project(const CpuExpertRecord& expert, const float* x, 
 }
 #endif
 
+#if STRATA_INKLING2_AVX2
+
+// A SIMD lane is one CUDA chain; an 8-wide YMM covers warp lanes 0-7, 8-15,
+// 16-23 or 24-31, so each token keeps four __m256 accumulators. The reduction
+// reproduces the scalar shfl tree exactly: offset 16 adds the two warp halves
+// (a0+=a2, a1+=a3), offset 8 adds them together (a0+=a1), then offsets 4, 2
+// and 1 fold inside the 128-bit halves. FMAs are never reordered.
+INKLING2_TARGET_AVX2 float avx2_warp_sum(__m256 a0, __m256 a1, __m256 a2, __m256 a3) {
+    const __m256 b = _mm256_add_ps(_mm256_add_ps(a0, a2), _mm256_add_ps(a1, a3));
+    const __m128 low = _mm256_castps256_ps128(b);
+    const __m128 high = _mm256_extractf128_ps(b, 1);
+    const __m128 c = _mm_add_ps(low, high);                        // offset 4
+    const __m128 d = _mm_add_ps(c, _mm_movehl_ps(c, c));           // offset 2
+    return _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps(d, d, 0x55)));  // offset 1
+}
+
+// Each tile holds 8 consecutive chains of four products. One vector is the
+// first activation in all chains, the next vector the second, and so on.
+// Packed once for the entire row range; gate and up share the packed inputs.
+template <int K, bool Single>
+struct PackedInputAvx2 {
+    static constexpr int capacity = Single ? 1 : kMaxTokens;
+    __m256 v[K / 32 * capacity][4];
+
+    INKLING2_TARGET_AVX2 void pack(const float* x, int m) {
+        const __m256i stride = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+        for (int tile = 0; tile < K / 32; ++tile) {
+            for (int t = 0; t < m; ++t) {
+                const float* in = x + t * K + tile * 32;
+                for (int j = 0; j < 4; ++j) {
+                    v[tile * m + t][j] = _mm256_i32gather_ps(in + j, stride, 4);
+                }
+            }
+        }
+    }
+};
+
+// An 8-lane lookup into the 16-value E2M1 table: the low 4 bits index one of
+// two 8-entry halves and bit 3 selects which. Index 0 of the high half is the
+// +0 entry of kNvValuesHi, so nibble 8 keeps the scalar path's zero sign.
+INKLING2_TARGET_AVX2 inline __attribute__((always_inline)) __m256
+avx2_nibble(__m256i q, int shift, __m256 tbl_lo, __m256 tbl_hi) {
+    const __m256i n = _mm256_and_si256(_mm256_srli_epi32(q, shift), _mm256_set1_epi32(15));
+    const __m256i idx = _mm256_and_si256(n, _mm256_set1_epi32(7));
+    const __m256 lo = _mm256_permutevar8x32_ps(tbl_lo, idx);
+    const __m256 hi = _mm256_permutevar8x32_ps(tbl_hi, idx);
+    const __m256i is_hi = _mm256_cmpgt_epi32(n, _mm256_set1_epi32(7));
+    return _mm256_blendv_ps(lo, hi, _mm256_castsi256_ps(is_hi));
+}
+
+// Decode one tile of 8 sub-blocks (two 36-byte NVFP4 blocks) into 16 vectors
+// v[0..15], where v[j][lane] is value j of sub-block lane. Returns the per-
+// sub-block UE4M3 scales in the same lane order.
+INKLING2_TARGET_AVX2 __m256 avx2_nv_decode(const Byte* p, __m256 (&v)[16]) {
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 4));
+    const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 40));
+    const __m256i even_idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    const __m256i odd_idx = _mm256_setr_epi32(1, 3, 5, 7, 1, 3, 5, 7);
+    const __m256i a_q0 = _mm256_permutevar8x32_epi32(a, even_idx);
+    const __m256i b_q0 = _mm256_permutevar8x32_epi32(b, even_idx);
+    const __m256i q0 = _mm256_blend_epi32(a_q0, b_q0, 0xF0);
+    const __m256i a_q1 = _mm256_permutevar8x32_epi32(a, odd_idx);
+    const __m256i b_q1 = _mm256_permutevar8x32_epi32(b, odd_idx);
+    const __m256i q1 = _mm256_blend_epi32(a_q1, b_q1, 0xF0);
+
+    const __m256i sbytes = _mm256_cvtepu8_epi32(
+        _mm_setr_epi32(read_block<int>(p), read_block<int>(p + kNvBytes), 0, 0));
+    const __m256 scale = _mm256_i32gather_ps(kNvScales.data(), sbytes, 4);
+
+    const __m256 tbl_lo = _mm256_loadu_ps(kNvValuesLo);
+    const __m256 tbl_hi = _mm256_loadu_ps(kNvValuesHi);
+    v[0] = avx2_nibble(q0, 0, tbl_lo, tbl_hi);
+    v[1] = avx2_nibble(q0, 8, tbl_lo, tbl_hi);
+    v[2] = avx2_nibble(q0, 16, tbl_lo, tbl_hi);
+    v[3] = avx2_nibble(q0, 24, tbl_lo, tbl_hi);
+    v[4] = avx2_nibble(q1, 0, tbl_lo, tbl_hi);
+    v[5] = avx2_nibble(q1, 8, tbl_lo, tbl_hi);
+    v[6] = avx2_nibble(q1, 16, tbl_lo, tbl_hi);
+    v[7] = avx2_nibble(q1, 24, tbl_lo, tbl_hi);
+    v[8] = avx2_nibble(q0, 4, tbl_lo, tbl_hi);
+    v[9] = avx2_nibble(q0, 12, tbl_lo, tbl_hi);
+    v[10] = avx2_nibble(q0, 20, tbl_lo, tbl_hi);
+    v[11] = avx2_nibble(q0, 28, tbl_lo, tbl_hi);
+    v[12] = avx2_nibble(q1, 4, tbl_lo, tbl_hi);
+    v[13] = avx2_nibble(q1, 12, tbl_lo, tbl_hi);
+    v[14] = avx2_nibble(q1, 20, tbl_lo, tbl_hi);
+    v[15] = avx2_nibble(q1, 28, tbl_lo, tbl_hi);
+    return scale;
+}
+
+// Eight sub-blocks are enough to fill a YMM. The packed activations are shared
+// by all output rows (and by the gate and up halves in a batched projection).
+constexpr int kNvTileAvx2 = 8;
+constexpr int kNvTileColsAvx2 = kNvTileAvx2 * kNvSubblock;
+constexpr int kNvBlocksPerTileAvx2 = kNvTileColsAvx2 / kNvBlock;
+constexpr int kNvTileBytesAvx2 = kNvBlocksPerTileAvx2 * kNvBytes;
+
+template <int K, bool Single>
+struct PackedNvInputAvx2 {
+    static constexpr int capacity = Single ? 1 : kMaxTokens;
+    alignas(32) float v[K / kNvTileColsAvx2 * capacity][kNvSubblock][kNvTileAvx2];
+
+    INKLING2_TARGET_AVX2 void pack(const float* x, int m) {
+        for (int tile = 0; tile < K / kNvTileColsAvx2; ++tile) {
+            for (int t = 0; t < m; ++t) {
+                const float* in = x + t * K + tile * kNvTileColsAvx2;
+                auto& dst = v[tile * m + t];
+                for (int lane = 0; lane < kNvTileAvx2; ++lane) {
+                    for (int j = 0; j < kNvSubblock; ++j) dst[j][lane] = in[lane * kNvSubblock + j];
+                }
+            }
+        }
+    }
+};
+
+template <int Rows, int K, bool Single>
+INKLING2_TARGET_AVX2 void avx2_nv_dot(const Byte* weight, int row_stride,
+                                      const PackedNvInputAvx2<K, Single>& x, int m,
+                                      float* dots0, float* dots1 = nullptr) {
+    constexpr int capacity = PackedNvInputAvx2<K, Single>::capacity;
+    static_assert(K % kNvTileColsAvx2 == 0);
+    __m256 acc[Rows][capacity][4]{};
+    constexpr int tiles = K / kNvTileColsAvx2;
+    for (int tile = 0; tile < tiles; ++tile) {
+        const Byte* p = weight + tile * kNvTileBytesAvx2;
+        __m256 v[Rows][16], scale[Rows];
+        for (int r = 0; r < Rows; ++r) {
+            scale[r] = avx2_nv_decode(p + r * row_stride, v[r]);
+        }
+        const int a = tile % 4;
+        for (int t = 0; t < m; ++t) {
+            const auto& in = x.v[tile * m + t];
+            for (int r = 0; r < Rows; ++r) {
+                __m256 part[4];
+                for (int c = 0; c < 4; ++c) {
+                    const __m256 x0 = _mm256_load_ps(in[4 * c]);
+                    const __m256 x1 = _mm256_load_ps(in[4 * c + 1]);
+                    const __m256 x2 = _mm256_load_ps(in[4 * c + 2]);
+                    const __m256 x3 = _mm256_load_ps(in[4 * c + 3]);
+                    part[c] = _mm256_mul_ps(v[r][4 * c], x0);
+                    part[c] = _mm256_fmadd_ps(v[r][4 * c + 1], x1, part[c]);
+                    part[c] = _mm256_fmadd_ps(v[r][4 * c + 2], x2, part[c]);
+                    part[c] = _mm256_fmadd_ps(v[r][4 * c + 3], x3, part[c]);
+                }
+                // CUDA nvfp4_apply: ((p0+p1)+(p2+p3)) then the scale FMA.
+                const __m256 psum = _mm256_add_ps(_mm256_add_ps(part[0], part[1]),
+                                                  _mm256_add_ps(part[2], part[3]));
+                acc[r][t][a] = _mm256_fmadd_ps(psum, scale[r], acc[r][t][a]);
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        dots0[t] = avx2_warp_sum(acc[0][t][0], acc[0][t][1], acc[0][t][2], acc[0][t][3]);
+        if constexpr (Rows == 2) {
+            dots1[t] = avx2_warp_sum(acc[1][t][0], acc[1][t][1], acc[1][t][2], acc[1][t][3]);
+        }
+    }
+}
+
+// Decode one Q5_K group (32 values, 8 chains of four) into v[0..3]. The group
+// maps to accumulator g % 4 (lanes (g % 4) * 8 .. +7), exactly like scalar.
+INKLING2_TARGET_AVX2 void avx2_decode_q5_group(const Byte* block, float d, float dmin, int g,
+                                               __m256 (&v)[4]) {
+    const Byte* s = block + 4;  // scales[12], then qh[32], then qs[128]
+    const int sc = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
+    const int mn = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+    const __m256 scale = _mm256_set1_ps(d * static_cast<float>(sc));
+    const __m256 min = _mm256_set1_ps(dmin * static_cast<float>(mn));
+    const __m256i qs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 48 + (g / 2) * 32));
+    const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 16));
+    const int nib_shift = (g % 2) * 4;
+    for (int j = 0; j < 4; ++j) {
+        const int shift = 8 * j;
+        const __m256i qsb = _mm256_srli_epi32(qs, shift);
+        const __m256i qhb = _mm256_srli_epi32(qh, shift);
+        const __m256i nib = _mm256_and_si256(_mm256_srli_epi32(qsb, nib_shift), _mm256_set1_epi32(15));
+        const __m256i bit = _mm256_and_si256(_mm256_srli_epi32(qhb, g), _mm256_set1_epi32(1));
+        const __m256i q = _mm256_or_si256(nib, _mm256_slli_epi32(bit, 4));
+        // CUDA q5_weight rounds both the product and the subtraction.
+        v[j] = _mm256_sub_ps(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(q)), min);
+    }
+}
+
+// Decode one Q8_0 block (32 int8 values, 8 chains of four) into v[0..3].
+INKLING2_TARGET_AVX2 void avx2_decode_q8(const Byte* block, __m256 (&v)[4]) {
+    const float d = ggml_fp16_to_f32(read_block<std::uint16_t>(block));
+    const __m256 scale = _mm256_set1_ps(d);
+    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 2));
+    for (int j = 0; j < 4; ++j) {
+        const __m128i mask = _mm_setr_epi8(static_cast<char>(j), static_cast<char>(4 + j),
+                                           static_cast<char>(8 + j), static_cast<char>(12 + j),
+                                           -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+        const __m128i lo = _mm_cvtepi8_epi32(_mm_shuffle_epi8(_mm256_castsi256_si128(q), mask));
+        const __m128i hi = _mm_cvtepi8_epi32(_mm_shuffle_epi8(_mm256_extracti128_si256(q, 1), mask));
+        v[j] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_set_m128i(hi, lo)), scale);
+    }
+}
+
+INKLING2_TARGET_AVX2 __m256 avx2_accumulate4(__m256 a, const __m256 (&v)[4],
+                                             const __m256 (&input)[4]) {
+    a = _mm256_fmadd_ps(v[0], input[0], a);
+    a = _mm256_fmadd_ps(v[1], input[1], a);
+    a = _mm256_fmadd_ps(v[2], input[2], a);
+    return _mm256_fmadd_ps(v[3], input[3], a);
+}
+
+template <Quant Q, int K, bool Single>
+INKLING2_TARGET_AVX2 void avx2_q_dot(const Byte* weight, const PackedInputAvx2<K, Single>& x, int m,
+                                     float* dots) {
+    __m256 acc[PackedInputAvx2<K, Single>::capacity][4]{};
+    if constexpr (Q == Quant::Q5) {
+        for (int b = 0; b < K / kQK_K; ++b) {
+            const Byte* block = weight + b * kGgmlQ5_KBlockBytes;
+            const float d = ggml_fp16_to_f32(read_block<std::uint16_t>(block));
+            const float dmin = ggml_fp16_to_f32(read_block<std::uint16_t>(block + 2));
+            for (int g = 0; g < 8; ++g) {
+                __m256 v[4];
+                avx2_decode_q5_group(block, d, dmin, g, v);
+                const int a = g % 4;
+                for (int t = 0; t < m; ++t) {
+                    acc[t][a] = avx2_accumulate4(acc[t][a], v, x.v[(b * 8 + g) * m + t]);
+                }
+            }
+        }
+    } else {
+        for (int b = 0; b < K / kGgmlQ8_0BlockValues; ++b) {
+            __m256 v[4];
+            avx2_decode_q8(weight + b * kGgmlQ8_0BlockBytes, v);
+            const int a = b % 4;
+            for (int t = 0; t < m; ++t) {
+                acc[t][a] = avx2_accumulate4(acc[t][a], v, x.v[b * m + t]);
+            }
+        }
+    }
+    for (int t = 0; t < m; ++t) dots[t] = avx2_warp_sum(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+}
+
+template <Quant Q, bool Gate, bool Single>
+INKLING2_TARGET_AVX2 void avx2_project(const CpuExpertRecord& expert, const float* x, int m,
+                                       float beta, float linear_beta, float* out, int begin, int end) {
+    constexpr int k = Gate ? kMoeHidden : kMoeIntermediate;
+    constexpr int rows = Gate ? kMoeIntermediate : kMoeHidden;
+    constexpr int stride = row_bytes<Q, k>();
+    const auto* weight = static_cast<const Byte*>(Gate ? expert.gate_up : expert.down);
+    const float scale = Q == Quant::Nv ? (Gate ? expert.gate_up_scale : expert.down_scale) : 1.0F;
+    if constexpr (Single) m = 1;
+    using Input = std::conditional_t<Q == Quant::Nv, PackedNvInputAvx2<k, Single>,
+                                     PackedInputAvx2<k, Single>>;
+    Input input;
+    input.pack(x, m);
+    for (int row = begin; row < end; ++row) {
+        const Byte* base = weight + row * stride;
+        float dots[2][Input::capacity];
+        if constexpr (Q == Quant::Nv) {
+            if constexpr (Gate && !Single) {
+                avx2_nv_dot<2>(base, rows * stride, input, m, dots[0], dots[1]);
+            } else {
+                if constexpr (!Gate && !Single) {
+                    if (m >= 8 && row + 1 < end) {
+                        avx2_nv_dot<2>(base, stride, input, m, dots[0], dots[1]);
+                        for (int t = 0; t < m; ++t) {
+                            out[t * rows + row] = dots[0][t] * scale;
+                            out[t * rows + row + 1] = dots[1][t] * scale;
+                        }
+                        ++row;
+                        continue;
+                    }
+                }
+                avx2_nv_dot<1>(base, 0, input, m, dots[0]);
+                if constexpr (Gate) avx2_nv_dot<1>(base + rows * stride, 0, input, m, dots[1]);
+            }
+        } else {
+            avx2_q_dot<Q, k, Single>(base, input, m, dots[0]);
+            if constexpr (Gate) avx2_q_dot<Q, k, Single>(base + rows * stride, input, m, dots[1]);
+        }
+        for (int t = 0; t < m; ++t) {
+            if constexpr (Gate) {
+                out[t * rows + row] = portable::situ(dots[0][t] * scale, dots[1][t] * scale, beta, linear_beta);
+            } else {
+                out[t * rows + row] = dots[0][t] * scale;
+            }
+        }
+    }
+}
+#endif
+
 template <Quant Q, bool Gate>
 void project(const CpuExpertRecord& expert, const float* x, int m, float beta, float linear_beta,
              float* out, int begin, int end, CpuExpertBackend backend) {
     assert(m >= 1 && m <= kMaxTokens);
     assert(begin >= 0 && end >= begin && end <= (Gate ? kMoeIntermediate : kMoeHidden));
     if (begin == end) return;
+    const CpuExpertBackend effective = cpu_expert_resolve_backend(backend);
 #if STRATA_INKLING2_AVX512
-    if (backend != CpuExpertBackend::Scalar && cpu_expert_avx512_available()) {
+    if (effective == CpuExpertBackend::Avx512) {
         if (m == 1) avx_project<Q, Gate, true>(expert, x, m, beta, linear_beta, out, begin, end);
         else avx_project<Q, Gate, false>(expert, x, m, beta, linear_beta, out, begin, end);
         return;
     }
-#else
-    (void) backend;
+#endif
+#if STRATA_INKLING2_AVX2
+    if (effective == CpuExpertBackend::Avx2) {
+        if (m == 1) avx2_project<Q, Gate, true>(expert, x, m, beta, linear_beta, out, begin, end);
+        else avx2_project<Q, Gate, false>(expert, x, m, beta, linear_beta, out, begin, end);
+        return;
+    }
 #endif
     scalar_project<Q, Gate>(expert, x, m, beta, linear_beta, out, begin, end);
 }
@@ -530,6 +832,46 @@ bool cpu_expert_avx512_available() noexcept {
 #else
     return false;
 #endif
+}
+
+bool cpu_expert_avx2_available() noexcept {
+#if STRATA_INKLING2_AVX2
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+           __builtin_cpu_supports("f16c");
+#else
+    return false;
+#endif
+}
+
+CpuExpertBackend cpu_expert_backend_from_env() noexcept {
+    const char* env = std::getenv("STRATA_INKLING2_CPU_BACKEND");
+    if (!env) return CpuExpertBackend::Auto;
+    const std::string_view value{env};
+    if (value == "scalar") return CpuExpertBackend::Scalar;
+    if (value == "avx2") return CpuExpertBackend::Avx2;
+    if (value == "avx512") return CpuExpertBackend::Avx512;
+    return CpuExpertBackend::Auto;
+}
+
+CpuExpertBackend cpu_expert_resolve_backend(CpuExpertBackend requested) noexcept {
+    if (requested == CpuExpertBackend::Auto) {
+        const CpuExpertBackend env = cpu_expert_backend_from_env();
+        if (env != CpuExpertBackend::Auto) return cpu_expert_resolve_backend(env);
+        if (cpu_expert_avx512_available()) return CpuExpertBackend::Avx512;
+        if (cpu_expert_avx2_available()) return CpuExpertBackend::Avx2;
+        return CpuExpertBackend::Scalar;
+    }
+    if (requested == CpuExpertBackend::Avx512) {
+        if (cpu_expert_avx512_available()) return CpuExpertBackend::Avx512;
+        if (cpu_expert_avx2_available()) return CpuExpertBackend::Avx2;
+        return CpuExpertBackend::Scalar;
+    }
+    if (requested == CpuExpertBackend::Avx2) {
+        if (cpu_expert_avx2_available()) return CpuExpertBackend::Avx2;
+        if (cpu_expert_avx512_available()) return CpuExpertBackend::Avx512;
+        return CpuExpertBackend::Scalar;
+    }
+    return CpuExpertBackend::Scalar;
 }
 
 void cpu_expert_gate_up(const CpuExpertRecord& expert, const float* x, int m, float beta, float linear_beta,

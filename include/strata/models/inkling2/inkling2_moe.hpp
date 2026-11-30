@@ -143,11 +143,17 @@ struct MoeGroup {
 // pointer null are skipped; the other records follow the alignment/lifetime
 // requirements of moe_project.
 // Unlisted routes are left untouched. No allocation or synchronization.
+// `tensor_cores` picks the SM75 mma.sync variant of the two expert products
+// (FP16 operands, FP32 accumulate) when the device has tensor cores; the
+// default and every device without them take the CUDA-core kernels, which stay
+// the reference. Routing, group bookkeeping and the combine order are identical
+// either way; only the arithmetic inside one expert's products differs
+// (docs/models/inkling2-moe-tensor-core.md).
 [[nodiscard]] bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups,
                                        int group_count, int max_count, const int* route_list,
                                        const float* x, int tokens, float beta, float linear_beta,
                                        const MoeWorkspace& workspace, void* stream,
-                                       std::string& error);
+                                       std::string& error, bool tensor_cores = false);
 
 // Stable expert-major partition of the router's flat IDs. Device table and
 // groups both have kMoeExperts entries; ids and route_list have tokens*kMoeTop

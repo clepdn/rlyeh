@@ -1,0 +1,274 @@
+# Sparse paging of the full-attention KV (opt-in)
+
+`STRATA_INKLING2_SPARSE=1` (`RuntimeOptions::sparse`) makes a *decode* token
+read only the most relevant pages of the eight full-attention visits' KV
+instead of the whole context. The 40 sliding-window visits keep exact
+attention on their 1024-token ring, and prompt prefill keeps exact attention
+everywhere, so prefill logits and the KV the prompt writes are unchanged.
+Default off; with the flag off nothing below runs and every existing golden,
+long gate and bit-identity test is unchanged.
+
+**Status: works, and measured end to end on the real checkpoint.** With the
+four-bit cache, decode goes 36.92 -> 39.63 tok/s at 32k, 29.90 -> 33.09 at 64k
+and 23.57 -> 29.96 at 128k, the attention phase falls from 23.05 to 14.04
+ms/token at 128k, and prefill is byte-identical between the arms. The
+long-context gates pass with the flag on (10k 0.071 and 32k 0.161 rel-L2 against
+the llama.cpp goldens, top-1 16/17 and 17/17, no failures), the 3k gate is
+byte-identical to dense because it selects every page, and a 64k needle test
+retrieves the needle in both arms. The first ranking - a two-bit mean-key
+sketch - did not: it measured 0.93 and 0.97 rel-L2 with top-1 9/17 and 8/17,
+which is what the per-coordinate bounds in [Sketch](#sketch) replaced.
+
+Default is still off, because the flag buys decode speed at a measured cost in
+decode fidelity (32k rel-L2 0.161 against 0.080 dense) and nobody has yet judged
+that trade on a real workload.
+
+## Why the full visits, and why only at decode
+
+A full visit keeps a context-sized ring and attends to every key before it, so
+its cost grows linearly with context while a sliding visit's 1024-key window
+does not. At a 128k context the eight full visits read 8 x 131072 x 8 heads x
+128 coordinates x 2 (K and V) x 2 bytes = 4.29 GiB per token in FP16 (1.13 GiB
+with `STRATA_INKLING2_KV4=1`), which is the ~15 ms/token the attention phase
+reports there; the MoE phase is the other ~35 ms.
+
+The full visits are also the only ones that can be paged safely: they carry no
+RoPE, so a key's contribution depends only on its content and its distance
+(the relative bias table is indexed by `min(query - key, 1024)`), and a page of
+keys is equally meaningful wherever it sits in the context. A sliding visit
+already sees only one window.
+
+Prefill is left exact for a different reason: the tensor-core prefill path
+assigns whole chunks to one GEMM, sparse selection is per query row, and the
+prefill is what produces the KV a decode then reads. Keeping it exact keeps
+prompt-boundary snapshots, prefix reuse and the long gates bit-identical with
+the flag on, so the only thing it changes is what a generated token attends to.
+A one-token append *is* a decode step by definition, so a prompt handed to the
+runtime one token at a time takes the paged path; every chunked prefill does
+not.
+
+## Pages
+
+A page is `kSparsePageTokens = 64` consecutive positions of one full visit's
+ring: page `p` holds positions `[p*64, p*64+64)`. 64 is one CUDA attention
+tile (`kTileKeys`), so a selected page is exactly one tile of the existing
+split attention, and 64 divides every prefill chunk the runtime admits
+(1024 by default, halved as needed), so page boundaries never cross a chunk.
+The last page of a context that is not a multiple of 64 is simply never
+"complete"; it is always attended exactly (see the recent window below).
+
+## Sketch
+
+Each complete page of each full visit keeps one record per KV head: the page's
+**per-coordinate key bounds**, quantized to int8 in the rotated domain.
+
+```
+struct SparsePageSketch {          // 260 bytes, natural alignment
+    std::int8_t k_min[128];        // smallest key coordinate in the page
+    std::int8_t k_max[128];        // largest key coordinate in the page
+    float scale;                   // int8 level -> key coordinate
+};
+```
+
+* The rows are rotated with the same normalized Walsh-Hadamard transform the
+  four-bit cache uses (`kv4_rotate` on the host, `kv4_wht` on the device), which
+  is orthonormal and symmetric, so `dot(rotate(q), rotate(k)) == dot(q, k)` and a
+  bound taken in the rotated domain bounds the score in the original one. A
+  compressed visit stores its rows rotated already, so its bounds need no extra
+  transform.
+* `scale = max(|k_min|, |k_max|) / 127` over both bound vectors, so one scale
+  serves the page's 128 coordinates. The stored levels round **outward** (the
+  minimum down, the maximum up), so the stored interval always contains the keys
+  the page holds.
+* A page's bound for one query head is
+  `scale * sum_d max(q_d * k_min_d, q_d * k_max_d)`, which is an upper bound on
+  `dot(q, k)` for *every* key in the page; the page's score for a KV head is the
+  best of that head's three Q heads, and the selection ranks pages by it.
+
+The bound is what makes this a page ranker rather than a page average: one key
+that lines up with the query sets `k_max` on the coordinates where it points, so
+a page that holds it ranks well even though its other 63 keys are unrelated. A
+mean-key sketch cannot see that key -- that is why it was replaced
+(see [Quality](#quality)).
+
+The sketch is built when a page becomes complete, never incrementally: a page
+costs one pass over its 64 rows per head, 32 KiB of ring traffic per visit per
+page, i.e. 1/8 of the KV the page itself wrote. At decode that is one launch of
+`sparse_sketch_pages` on the token that fills the page's last slot.
+
+## Selection (per decode row, per full visit, per KV head)
+
+With `pos` the query's position (it attends keys `0..pos`):
+
+* `own = pos / 64` is the query's own page; `complete = pos / 64` complete
+  pages exist, `0..own-1`.
+* Always-on: page 0 (the attention sink) and the recent window, pages
+  `max(0, own - (kSparseRecentPages - 1)) .. own` -- the query's own page is
+  always included, so an incomplete or unsketched page is attended exactly.
+* Candidates: complete pages in `[1, max(1, own - (kSparseRecentPages - 1)))`.
+* The candidates are ranked by the sketch score and the best
+  `kSparseTopPages - |always-on|` are kept, ties broken by the lower page
+  index. `kSparseTopPages = 125` with 1 sink page and 2 recent pages, which is
+  `<= kMaxSplits = 128` splits per head, the partials space the split
+  attention already has.
+* The selected pages are written to a per-(row, KV head) list in ascending
+  page order. The order fixes the order the merge sums the splits in, so
+  selection is deterministic for a given position, ring and query, on the host
+  and on the device alike.
+
+The count of selected pages is `min(kSparseTopPages, own + 1)`, the same for
+every KV head of a row, which is what the merge needs. Nothing is selected
+when `own == 0` (a one-page context), and a context of at most
+`kSparseTopPages` pages selects every page, i.e. the flag only changes the
+split partition, not the keys.
+
+Ranking uses a two-level histogram select on the device (the top-8 bits of the
+monotone integer image of the score, then a prefix sum over the equal bucket),
+so selection costs two passes over the page scores and no sort.
+
+## Attention over the selected pages
+
+`attention_split_page` is `attention_split_fast` restricted to one page: one
+tile of at most 64 keys, the same per-key dot product, the same
+`0.0883883 * dot + bias` logit, the same exp/max and the same running
+rescaling, split s = the s-th selected page. `attention_merge_pages` is
+`attention_merge_head` with an explicit split count; the virtual zero-logit
+sink is still counted once. Because the two bodies are the exact-arithmetic
+twins of the dense path, a selection that keeps every page differs from the
+dense path only in the FP32 split-merge order.
+
+The batched row form (`forward_decode`, up to `kAttentionDecodeRows` rows of
+distinct sequences) selects per row: blockIdx.y is the row as in the existing
+row kernels, and each row reads its own position and its own sequence's
+sketch. `AttentionDecodePath::Reference` ignores the flag entirely, so its
+bit-identity guarantee against the optimized path stays true.
+
+The compressed cache (`STRATA_INKLING2_KV4=1`) works unchanged on top of
+paging: its stored rows are already in the rotated domain, so the sketch of a
+page is the 2-bit quantization of the mean of the *stored* rows, with no extra
+transform, and the query rotation the compressed path already computes is the
+one the score needs.
+
+## Memory and cost
+
+Sketch bytes per sequence and full visit =
+`ceil(context / 64) * 8 heads * 260` bytes: 4.3 MiB at 128k, 8.7 MiB at 256k, so
+34 / 69 MiB for the eight visits. The selected-page partials of a batched decode
+add `rows * 24 heads * kSparseMaxTopPages * 130 * 4` bytes (3.2 MiB per row at the
+256-page limit), allocated only when paging is on. Paging is refused (with an
+error, not silently ignored) above `kSparseMaxPages = 4096` pages, i.e. above a
+262144-token context, because the selection kernel keeps its per-row score and
+rank arrays in shared memory.
+
+At 128k a decode token now reads 128 pages x 64 keys x 8 heads x 128 x 4 bytes
+x 8 visits = 134 MiB of KV instead of 4.29 GiB (16x less; the ratio is
+`64 * kSparseTopPages / context`). The page scan is 8 visits x 2048 pages x 8 KV
+heads x 3 Q heads x 128 coordinates x 2 MAC = 0.10 GFLOP per token (half the
+mean-key sketch's scan), about a quarter of one percent of the MoE phase's work,
+plus 34 MiB of sketch reads. Raising `STRATA_INKLING2_SPARSE_TOPK` to 256
+doubles the attention work of the paged visits and halves the pruning.
+
+## Options
+
+| Variable | Default | Effect |
+| --- | ---: | --- |
+| `STRATA_INKLING2_SPARSE` | `0` | `1` pages the eight full visits at decode. |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per row and KV head, including the always-on ones; `0` selects the default, and the range is 3 to 256. |
+
+The page size is not a knob: a page is one 64-key attention tile, so it divides
+every admitted prefill chunk and a selected page is exactly one split.
+
+## Validation
+
+Everything below is measured on the RTX 2080 SUPER (SM75, 8 GiB) in this box,
+one GPU job at a time, with the four-bit cache on where the row says so.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| device sketch vs host summary | `strata-inkling2-sparse-device` | 5984 records, 0 mismatched |
+| device page list vs host rule | `strata-inkling2-sparse-device` | identical at 61, 33 and 125-of-188 pages, both rows |
+| every split's max/sum vs the host | `strata-inkling2-sparse-device` | 0 wrong of 125 |
+| paged attention vs host oracle | `strata-inkling2-sparse-device` | within 1e-4 absolute, every head |
+| every page selected = dense (bit-identical) | `strata-tests 'CUDA attention: sparse'` | pass, both arms |
+| pruning vs scalar oracle at 9000 tokens | same | pass: 125 of 141 pages, mix within 2e-5 of the oracle over those pages, drift vs dense nrms 0.019 (FP16) / 0.044 (kv4) |
+| batched rows = one-token steps | same | pass, bit-identical, both arms |
+| flag off: synthetic CUDA attention suite | `strata-tests 'Inkling 2 CUDA attention'` | 13/13 pass |
+| plumbing: 3k with every page selected | `scripts/gate3k.sh` | **paged arm is byte-identical to dense** (same logits, residuals and top-1 17/17) |
+| long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | pass, 0 failures, top-1 17/17 both |
+| long gates 10k/32k, flag on (bounds ranking) | same with `STRATA_INKLING2_SPARSE=1` | **pass, 0 failures**: prefill deltas bit-identical to the flag-off arm; decode vs the llama.cpp golden max abs / rel-L2 2.77 / 0.071 (10k, top-1 16/17) and 5.81 / 0.161 (32k, top-1 17/17) |
+| long gates 10k/32k, flag on (mean-key sketch, superseded) | - | prefill identical; decode failed: rel-L2 0.93 / 0.97, top-1 9/17 and 8/17 |
+| needle 32k/100k, exact vs sparse | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench needle-32k\|needle-100k` | |
+| decode tok/s 32k/64k/128k, kv4 | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench bench-32k\|64k\|128k` | |
+
+Each arm is one process: the flag comes from `STRATA_INKLING2_SPARSE`, so the
+two rows of a comparison differ only in that variable.
+
+`tests/test_inkling2_sparse.cpp` is the host-only half (no GPU): level-exact and
+all-zero sketches, the one-scale quantization bound, the always-on page rule and
+the selection against a brute-force stable sort at twelve positions each, paged
+attention equal to dense with every page selected, and a page that is kept or
+dropped changing the mix. `tests/cuda/inkling2_sparse_device.cu` compares the
+device against that oracle: the sketch byte for byte, the page lists, every
+split's own max and sum, and the paged mix.
+
+## Quality
+
+The bounds ranking resolves what the mean-key sketch could not. On the
+long-context gates, with the flag on and 125 of 50 pages selected at 3k, 125 of
+141 at 10k and 125 of 513 at 32k:
+
+| Gate | Arm | prefill max abs / rel-L2 | decode max abs / rel-L2 | top-1 | failures |
+| --- | --- | --- | --- | --- | ---: |
+| 3,137 tok | flag on | 0.745 / 0.00748 (identical to dense) | 3.077 / 0.0628 (identical) | 17/17 | 0 |
+| 10,273 tok | flag off | 0.925 / 0.0301 | 2.091 / 0.0731 | 17/17 | 0 |
+| 10,273 tok | flag on | 0.925 / 0.0301 (identical) | 2.770 / 0.0710 | 16/17 | 0 |
+| 32,801 tok | flag off | 1.054 / 0.0414 | 2.111 / 0.0800 | 17/17 | 0 |
+| 32,801 tok | flag on | 1.054 / 0.0414 (identical) | 5.807 / 0.161 | 17/17 | 0 |
+
+So at 32k the paged decode sits at 0.161 rel-L2 against the llama.cpp golden
+(0.080 for the dense path), with the same greedy trajectory, and at 10k it moves
+one of 17 greedy choices; both stay inside the gate's envelope (abs <= 6.6,
+rel <= 0.25). Prefill is bit-identical between the arms at every context, which
+is what the design promised: paging only touches decode.
+
+The mean-key sketch this replaced measured 0.93 and 0.97 rel-L2 with top-1 9/17
+and 8/17 and 45-48 failures on the same gates, so the ranking, not the
+plumbing, was the defect: the 3k gate, where every page is selected, was
+byte-identical to dense even then.
+
+The needle harness agrees at 64k: with a 64-token answer budget, a prompt of
+65,536 tokens with "The secret passphrase is CRANE-749." injected at 50% depth,
+**both** arms quote the sentence and name the passphrase ("PASS: the answer
+CRANE-749 appears", needle sentence quoted: yes), the exact arm at 28.47 tok/s
+and the paged arm at 30.31 tok/s (attention 14.22 against 10.76 ms/token). At
+32,768 tokens both arms quote the sentence but stop inside it at a 24-token
+budget, and at 98,304 tokens the **exact** arm fails to retrieve the needle too,
+so that context measures the checkpoint and the harness rather than paging.
+
+## Measurements
+
+RTX 2080 SUPER (SM75, 8 GiB), `strata-inkling2-sparse-bench` with
+`STRATA_INKLING2_KV4=1`, one process per arm, greedy decode, load and prompt
+tokenization excluded, profiling on so both arms carry the same event overhead.
+The expert arena moves with whatever else holds VRAM, so each pair below was
+measured back to back in one window; the arena size is given because it sets the
+absolute tok/s. `attention` is `RuntimeProfile::attention_ms` over the decode
+steps only.
+
+| Prompt / decode | Arm | arena | prefill tok/s | decode tok/s | attention ms/token |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32,768 `/` 32 | exact | 3.75 GiB / 867 slots | 181.46 | 36.92 | 9.92 |
+| 32,768 `/` 32 | `SPARSE=1` | 3.74 GiB / 864 slots | 181.37 | 39.63 | 8.24 |
+| 65,536 `/` 32 | exact | 3.46 GiB / 801 slots | 173.25 | 29.90 | 14.23 |
+| 65,536 `/` 32 | `SPARSE=1` | 3.44 GiB / 796 slots | 172.86 | 33.09 | 10.78 |
+| 131,072 `/` 32 | exact | 2.90 GiB / 670 slots | 158.70 | 23.57 | 23.05 |
+| 131,072 `/` 32 | `SPARSE=1` | 2.87 GiB / 663 slots | 158.94 | 29.96 | 14.04 |
+
+At 128k the bounds ranking lifts decode from 23.57 to 29.96 tok/s and cuts the
+attention phase from 23.05 to 14.04 ms/token, with prefill unchanged to within
+noise (158.70 against 158.94 tok/s) and an expert arena three slots smaller (663
+against 670, the ~34 MiB the sketches cost at this context). The paged attention
+is dearer than the mean-key sketch's (14.04 against 8.58 ms/token in an earlier
+window) because the bounds scan reads 260 bytes per page and head instead of 144
+and evaluates two products per coordinate; the pairing against the exact arm
+measured in the same window is what the table compares.
