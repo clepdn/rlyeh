@@ -6,9 +6,12 @@
 #include "strata/models/inkling2/inkling2_moe.hpp"
 
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +33,28 @@ constexpr float kBeta = 1.7F;
 constexpr float kLinearBeta = 2.3F;
 constexpr int kNvBlockBytes = 36;
 constexpr float kSentinel = 714.0F;
+
+// Sets a process environment variable for the scope of one test and restores
+// (or removes) it afterwards, so backend overrides never leak between cases.
+struct ScopedEnv {
+    std::string name;
+    bool had{};
+    std::string previous;
+    explicit ScopedEnv(const char* n, const char* v) : name(n) {
+        const char* current = ::getenv(n);
+        if (current) {
+            had = true;
+            previous = current;
+        }
+        ::setenv(n, v, 1);
+    }
+    ~ScopedEnv() {
+        if (had) ::setenv(name.c_str(), previous.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
 
 struct Fixture {
     explicit Fixture(MoeExpertFormat format) {
@@ -146,8 +171,10 @@ TEST_CASE("Inkling2 CPU expert row ranges and token batching preserve scalar bit
                                situ, 0, kMoeIntermediate, CpuExpertBackend::Scalar);
             cpu_expert_down(f.expert, situ, 1, down, 147, 191, CpuExpertBackend::Scalar);
         }
-        for (const auto backend : {CpuExpertBackend::Scalar, CpuExpertBackend::Avx512}) {
+        for (const auto backend :
+             {CpuExpertBackend::Scalar, CpuExpertBackend::Avx2, CpuExpertBackend::Avx512}) {
             if (backend == CpuExpertBackend::Avx512 && !cpu_expert_avx512_available()) continue;
+            if (backend == CpuExpertBackend::Avx2 && !cpu_expert_avx2_available()) continue;
             auto situ = ref_situ;
             std::vector<float> down(kTokens * kMoeHidden, kSentinel);
             for (int t = 0; t < kTokens; ++t) {
@@ -203,8 +230,10 @@ TEST_CASE("Inkling2 CPU experts match CUDA projections bit for bit") {
                 }
                 const auto expected_situ = situ_gpu.download(m * kMoeTop * kMoeIntermediate);
                 const auto expected_down = down_gpu.download(m * kMoeTop * kMoeHidden);
-                for (const auto backend : {CpuExpertBackend::Scalar, CpuExpertBackend::Avx512}) {
+                for (const auto backend :
+                     {CpuExpertBackend::Scalar, CpuExpertBackend::Avx2, CpuExpertBackend::Avx512}) {
                     if (backend == CpuExpertBackend::Avx512 && !cpu_expert_avx512_available()) continue;
+                    if (backend == CpuExpertBackend::Avx2 && !cpu_expert_avx2_available()) continue;
                     std::vector<float> situ(m * kMoeIntermediate), out(m * kMoeHidden);
                     cpu_expert_gate_up(f.expert, f.x.data(), m, kBeta, kLinearBeta, situ.data(),
                                        0, kMoeIntermediate, backend);
@@ -212,7 +241,8 @@ TEST_CASE("Inkling2 CPU experts match CUDA projections bit for bit") {
                     for (int t = 0; t < m; ++t) {
                         const int route = t * kMoeTop + (3 * t + 1) % kMoeTop;
                         const auto label = std::string(format == MoeExpertFormat::Nvfp4 ? "NVFP4" : "Q5_K/Q8_0") +
-                            (backend == CpuExpertBackend::Scalar ? " scalar" : " AVX-512") +
+                            (backend == CpuExpertBackend::Scalar ? " scalar"
+                             : backend == CpuExpertBackend::Avx2 ? " AVX2" : " AVX-512") +
                             (misaligned ? " misaligned" : "") +
                             " m=" + std::to_string(m) + " token " + std::to_string(t);
                         check_bits(situ.data() + t * kMoeIntermediate, expected_situ.data() + route * kMoeIntermediate,
@@ -227,4 +257,109 @@ TEST_CASE("Inkling2 CPU experts match CUDA projections bit for bit") {
 #else
     SKIP("Inkling 2 CUDA kernels were not built");
 #endif
+}
+
+TEST_CASE("Inkling2 CPU experts AVX2 backend and env override preserve scalar bits") {
+    if (!cpu_expert_avx2_available()) SKIP("AVX2 not available");
+    const ScopedEnv env("STRATA_INKLING2_CPU_BACKEND", "avx2");
+    for (const auto format : kFormats) {
+        const Fixture f(format);
+        const char* format_name = format == MoeExpertFormat::Nvfp4 ? "NVFP4" : "Q5_K/Q8_0";
+        // Scalar reference, one token per call, full row ranges.
+        std::vector<float> ref_situ(kTokens * kMoeIntermediate);
+        std::vector<float> ref_down(kTokens * kMoeHidden, kSentinel);
+        for (int t = 0; t < kTokens; ++t) {
+            cpu_expert_gate_up(f.expert, f.x.data() + t * kMoeHidden, 1, kBeta, kLinearBeta,
+                               ref_situ.data() + t * kMoeIntermediate, 0, kMoeIntermediate,
+                               CpuExpertBackend::Scalar);
+            cpu_expert_down(f.expert, ref_situ.data() + t * kMoeIntermediate, 1,
+                            ref_down.data() + t * kMoeHidden, 0, kMoeHidden,
+                            CpuExpertBackend::Scalar);
+        }
+        for (int m : {1, 3, 8, 16}) {
+            // The explicit Avx2 request and the environment override (which
+            // steers Auto to Avx2) must produce identical bits.
+            for (const auto backend : {CpuExpertBackend::Avx2, CpuExpertBackend::Auto}) {
+                const std::string label = std::string(format_name) +
+                    (backend == CpuExpertBackend::Avx2 ? " avx2" : " env avx2") +
+                    " m=" + std::to_string(m);
+                std::vector<float> situ(kTokens * kMoeIntermediate, kSentinel);
+                cpu_expert_gate_up(f.expert, f.x.data(), m, kBeta, kLinearBeta, situ.data(), 0, 613,
+                                   backend);
+                cpu_expert_gate_up(f.expert, f.x.data(), m, kBeta, kLinearBeta, situ.data(), 613,
+                                   kMoeIntermediate, backend);
+                check_bits(situ.data(), ref_situ.data(), m * kMoeIntermediate, label + " gate_up");
+                std::vector<float> down(kTokens * kMoeHidden, kSentinel);
+                cpu_expert_down(f.expert, situ.data(), m, down.data(), 0, 431, backend);
+                cpu_expert_down(f.expert, situ.data(), m, down.data(), 431, kMoeHidden, backend);
+                check_bits(down.data(), ref_down.data(), m * kMoeHidden, label + " down");
+            }
+        }
+    }
+}
+
+TEST_CASE("Inkling2 CPU expert Auto backend resolution and env override") {
+    if (!cpu_expert_avx512_available()) SKIP("AVX-512 not available");
+    REQUIRE(cpu_expert_avx2_available());  // AVX-512 implies AVX2 on x86_64
+    // With no explicit override, Auto prefers Avx512 over Avx2.
+    {
+        const ScopedEnv env("STRATA_INKLING2_CPU_BACKEND", "auto");
+        REQUIRE(cpu_expert_backend_from_env() == CpuExpertBackend::Auto);
+        REQUIRE(cpu_expert_resolve_backend(CpuExpertBackend::Auto) == CpuExpertBackend::Avx512);
+    }
+    // Forcing avx2 in the environment changes what Auto uses.
+    {
+        const ScopedEnv env("STRATA_INKLING2_CPU_BACKEND", "avx2");
+        REQUIRE(cpu_expert_backend_from_env() == CpuExpertBackend::Avx2);
+        REQUIRE(cpu_expert_resolve_backend(CpuExpertBackend::Auto) == CpuExpertBackend::Avx2);
+    }
+    // An explicit request wins over the environment override.
+    {
+        const ScopedEnv env("STRATA_INKLING2_CPU_BACKEND", "avx2");
+        REQUIRE(cpu_expert_resolve_backend(CpuExpertBackend::Avx512) == CpuExpertBackend::Avx512);
+        REQUIRE(cpu_expert_resolve_backend(CpuExpertBackend::Avx2) == CpuExpertBackend::Avx2);
+        REQUIRE(cpu_expert_resolve_backend(CpuExpertBackend::Scalar) == CpuExpertBackend::Scalar);
+    }
+    // Invalid values mean Auto.
+    {
+        const ScopedEnv env("STRATA_INKLING2_CPU_BACKEND", "not-a-backend");
+        REQUIRE(cpu_expert_backend_from_env() == CpuExpertBackend::Auto);
+    }
+}
+
+TEST_CASE("Inkling2 CPU expert backend microbenchmark") {
+    if (::getenv("STRATA_INKLING2_CPU_BENCH") == nullptr)
+        SKIP("set STRATA_INKLING2_CPU_BENCH=1 to run");
+    using clock = std::chrono::steady_clock;
+    for (const auto format : kFormats) {
+        const Fixture f(format);
+        const char* name = format == MoeExpertFormat::Nvfp4 ? "NVFP4" : "Q5_K/Q8_0";
+        const int iterations = 100;
+        std::vector<float> situ(kMoeIntermediate);
+        auto time_gate_up = [&](CpuExpertBackend backend) {
+            float sink = 0.0F;
+            const auto start = clock::now();
+            for (int i = 0; i < iterations; ++i) {
+                cpu_expert_gate_up(f.expert, f.x.data(), 1, kBeta, kLinearBeta, situ.data(), 0,
+                                   kMoeIntermediate, backend);
+                sink += situ[0];
+            }
+            const double ms = std::chrono::duration<double, std::milli>(clock::now() - start).count();
+            return std::pair<double, float>{ms / iterations, sink};
+        };
+        const auto [scalar_ms, sink0] = time_gate_up(CpuExpertBackend::Scalar);
+        const auto [avx2_ms, sink1] = time_gate_up(CpuExpertBackend::Avx2);
+        double avx512_ms = 0.0;
+        float sink2 = 0.0F;
+        if (cpu_expert_avx512_available()) {
+            const auto [ms, sink] = time_gate_up(CpuExpertBackend::Avx512);
+            avx512_ms = ms;
+            sink2 = sink;
+        }
+        REQUIRE(std::isfinite(sink0 + sink1 + sink2));
+        std::cout << "bench " << name << " gate_up m=1: scalar " << scalar_ms << " ms, avx2 "
+                  << avx2_ms << " ms";
+        if (cpu_expert_avx512_available()) std::cout << ", avx512 " << avx512_ms << " ms";
+        std::cout << " (avx2 " << (scalar_ms / avx2_ms) << "x scalar)" << std::endl;
+    }
 }
