@@ -234,10 +234,13 @@ public:
     }
 
 private:
+    // `mapped` follows the loader: only the two expert matrices are uploaded
+    // mapped, and a mapped tensor is an expert record (`expert`), which is what
+    // makes the all-VRAM device stream it into VRAM instead of pinning it.
     template <class T>
     static const void* up(RuntimeDevice& device, const std::vector<T>& source, std::string& error,
                           bool mapped = false) {
-        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), mapped, error, false);
+        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), mapped, error, mapped);
         return pointer;
     }
 
