@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <cuda_runtime.h>
+
 // The speculative verify step: one forward of a candidate block reports the
 // target's logits at every candidate position, the accept rule keeps the
 // longest prefix that matches, and a rewind drops the rest. What has to hold is
@@ -42,6 +44,59 @@ double max_abs_difference(std::span<const float> a, std::span<const float> b) {
 }
 
 }  // namespace
+
+// The drafter is conditioned on four taps per position: the residual entering
+// visits 5, 23 and 41, and the final normalized hidden. Slot 4 of the runtime's
+// tap buffer is the *embedding* stage, which is the one the runtime can recompute
+// independently for any token - so it is the check on the whole tap plumbing
+// (slot order, row addressing, stride, and the BF16 rounding). If a draft block
+// proposes nothing usable, this is the first thing to look at.
+TEST_CASE("Inkling 2 runtime: the embedding tap equals the anchor embedding") {
+    const char* model = std::getenv("STRATA_INKLING2_GGUF");
+    if (model == nullptr || *model == '\0') SKIP("set STRATA_INKLING2_GGUF to run the tap check");
+    if (strata::inkling2::MtpDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    if (const char* drafter = std::getenv("STRATA_INKLING2_MTP"); drafter == nullptr || *drafter == '\0') {
+        SKIP("set STRATA_INKLING2_MTP to run the tap check");
+    }
+    RuntimeOptions options{};
+    options.context = 64;
+    options.chunk = 32;
+    options.speculation = true;
+    Inkling2Runtime runtime;
+    check(runtime.initialize(model, options));
+    // A short prompt of ordinary ids: the checker records token ids, so any
+    // in-vocabulary sequence exercises the embedding stage.
+    std::vector<std::uint32_t> prompt;
+    for (std::uint32_t i = 0; i < 8; ++i) prompt.push_back(1000U + i * 7919U % 4096U);
+    check(runtime.append(prompt));
+    const std::size_t stride = runtime.tap_stride();
+    REQUIRE(stride == prompt.size() * strata::inkling2::kMtpHidden);
+    const std::uint16_t* taps = runtime.taps();
+    REQUIRE(taps != nullptr);
+
+    std::uint16_t* anchor = nullptr;
+    REQUIRE(cudaMalloc(reinterpret_cast<void**>(&anchor), strata::inkling2::kMtpHidden * sizeof(std::uint16_t)) ==
+            cudaSuccess);
+    std::vector<std::uint16_t> tap_row(strata::inkling2::kMtpHidden);
+    std::vector<std::uint16_t> anchor_row(strata::inkling2::kMtpHidden);
+    std::size_t worst = 0;
+    for (std::size_t row = 0; row < prompt.size(); ++row) {
+        check(runtime.embed_anchor(prompt[row], anchor));
+        // Slot 4 is the embedding tap (the runtime's taps are [5][rows][hidden]).
+        REQUIRE(cudaMemcpy(tap_row.data(),
+                           taps + 4U * stride + row * strata::inkling2::kMtpHidden,
+                           tap_row.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        REQUIRE(cudaMemcpy(anchor_row.data(), anchor, anchor_row.size() * sizeof(std::uint16_t),
+                           cudaMemcpyDeviceToHost) == cudaSuccess);
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < tap_row.size(); ++i) differ += tap_row[i] != anchor_row[i] ? 1U : 0U;
+        std::cout << "  row " << row << ": " << differ << " of " << tap_row.size()
+                  << " embedding taps differ from the anchor embedding\n";
+        worst = std::max(worst, differ);
+    }
+    REQUIRE(cudaFree(anchor) == cudaSuccess);
+    REQUIRE(worst == 0U);
+}
 
 TEST_CASE("Inkling 2 runtime: a verify of a candidate block rewinds to its accepted prefix") {
     const char* model = std::getenv("STRATA_INKLING2_GGUF");
