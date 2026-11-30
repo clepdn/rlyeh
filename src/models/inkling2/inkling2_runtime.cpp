@@ -124,8 +124,10 @@ std::uint64_t expert_bytes(const Inkling2Checkpoint& checkpoint) {
     return bytes;
 }
 
-// Bind validated roles once. The experts and embeddings are mapped pinned
-// host memory; scales and routers are on the GPU.
+// Bind validated roles once. The embeddings are mapped pinned host memory and
+// the scales and routers live on the GPU; the expert records are mapped pinned
+// memory too unless the device admitted all-VRAM mode, in which case save_weight
+// streams them into VRAM and keeps no host copy.
 bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
                   const ReadOnlyMap& map, RuntimeWeights& weights, std::string& error) {
     const auto& c = checkpoint.config;
