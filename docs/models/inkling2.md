@@ -67,6 +67,35 @@ validation procedure, and it defaults off pending a measurement on SM75+.
 Both paths preserve selection, FP32 expert arithmetic and combine order.
 There is no expert substitution or reduced-precision activation mode.
 
+### All-VRAM expert placement
+
+When the card holds the whole record set beside the spine, the reserve and the
+workspace, the experts do not need a host copy at all: `STRATA_INKLING2_VRAM_EXPERTS`
+(`RuntimeOptions::vram_experts`, default `auto`) streams the 13.76 GiB of expert
+records from the mmapped checkpoint into their final VRAM address in bounded
+64 MiB chunks at load and keeps no mapped pinned copy. Every expert is then
+resident from the first forward, the residency table is filled at load, there is
+nothing to promote and the CPU workers are switched off (they read record
+addresses through host pointers). The logits are bit-identical either way: the
+synthetic device test
+`Inkling 2 device: all-VRAM expert placement is bit-identical and pins nothing`
+runs the same 24-block model through both layouts and compares the bits.
+
+`auto` decides from the numbers, not from the card's name: free VRAM after
+attention's allocation must cover the spine, the workspace, the reserve and
+every expert record. On a 22 GB card it turns on; on an 8 GiB card it stays off
+and the mapped pinned copy plus the VRAM arena is exactly what earlier builds
+did, so nothing changes for a card the record set does not fit. `on` makes the
+load fail with the shortfall instead of falling back; `off` forces the pinned
+copy even when the records would fit.
+
+The reason this matters for serving is that the pinned copy is host RAM: four
+replicas on four GPUs is 55 GiB of pinned memory, which is most of a rented
+box's headroom, and it buys nothing once the records fit in VRAM. With `auto`
+on a 22 GB card, such a deployment pins only the token embedding table
+(0.46 GiB per replica). See [deploy/vast](../../deploy/vast) for the 4x RTX
+2080 Ti kit.
+
 ### Cross-request prefix reuse
 
 The one sequence a runtime owns survives between requests. A request whose
@@ -124,6 +153,21 @@ of them on the client's side of the wire:
   larger than the budget is not snapshotted, and the request then only reuses the
   live sequence by exact extension.
 
+### KV cartridges for repeated file content
+
+Both reuse paths above need the new prompt to extend something this sequence
+already consumed. A coding agent that re-reads the same file at a different
+offset needs neither: the eight full-attention visits have no RoPE, so a
+file's precomputed K/V can be pasted at any position. `STRATA_INKLING2_CARTRIDGES`
+points the runtime at a directory of cartridges built by
+`strata-inkling2-cartridge pack`; a request that contains a matching token span
+mounts it instead of prefilling it, and the sliding visits, short convs and FFN
+history come from the same cartridge when it carries them. The state is
+approximate when the cartridge was packed with a different prefix, and [KV
+cartridges](inkling2-cartridges.md) has the measurements, the format and the
+rules (rows-only cartridges need 1024 live tokens after the mount, which is what
+makes the cheap default safe).
+
 The expert cache survives between requests either way. Context capacity and
 prefill scratch are fixed at load. The generic
 placement planner does not model these allocations; verbose load output reports
@@ -140,9 +184,38 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
 | `STRATA_INKLING2_SNAPSHOT_GIB` | `2` | Host budget for one prompt-boundary snapshot of the live sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies); a prompt whose state exceeds it is prefilled in full. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
+| `STRATA_INKLING2_CPU_BACKEND` | `auto` | CPU expert projection backend. `auto` picks AVX-512, then AVX2, then the scalar reference; `scalar`, `avx2` or `avx512` forces one (an unsupported choice falls back to the next best available). All three produce bit-identical results. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
-| `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
+| `STRATA_INKLING2_PREFILL_SPAN` | `0` (`4096` while staging is on) | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` means "choose": with staged uploads on and a context that can hold one (2,048 tokens or more), the runtime takes a 4,096-token page, which is what the measurements in [tensor-core expert GEMM](inkling2-moe-tensor-core.md) used; otherwise the chunked path. Setting a value pins it (a span equal to the chunk is the chunked path), and the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 | `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
+| `STRATA_INKLING2_CARTRIDGES` | unset | Directory of `*.cart` KV cartridges to mount instead of prefilling a matching span. Off by default; mounted state is approximate. `STRATA_INKLING2_CARTRIDGE_MIN_TOKENS` (512) is the shortest span worth a mount. See [KV cartridges](inkling2-cartridges.md). |
+| `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens; `0` keeps the chunked path. See below. |
+| `STRATA_INKLING2_SPARSE` | `0` | `1` makes a decode token attend only the most relevant 64-token pages of the eight full-attention visits instead of the whole context. Prefill, the sliding visits and the exact path are unchanged. See [sparse paging](inkling2-sparse.md). |
+| `STRATA_INKLING2_SPARSE_TOPK` | `125` | Selected pages per decode row and KV head, the sink page and the two-page recent window included (3 to 256). |
+
+### Sparse paging of the full-attention KV (opt-in)
+
+`STRATA_INKLING2_SPARSE=1` (`RuntimeOptions::sparse`) replaces the attention of
+a *decode* token on the eight full-attention visits with attention over the
+pages of KV whose low-bit key sketch matches that token's query, plus the sink
+page and a two-page recent window. A page is 64 tokens, one attention tile; the
+selected pages run through the same split and merge bodies the dense path uses,
+so only the keys that are read change. The 40 sliding visits keep their exact
+1024-token window, and a chunked prompt prefill stays exact everywhere, which is
+why the prompt-boundary snapshots, prefix reuse and the long-context prefill
+logits are unchanged by the flag. (A one-token `append` is a decode step, so a
+prompt fed one token at a time is paged as well.)
+
+[sparse paging](inkling2-sparse.md) is the design: the sketch format, the
+selection rule, the memory and compute it adds, and what it measured against
+the dense path. It works with `STRATA_INKLING2_KV4=1` (the compressed rows are
+already rotated, so their sketch needs no extra transform) and with the batched
+decode rows, and it is refused rather than silently ignored above a 262144-token
+context. Default off.
+| `STRATA_INKLING2_VRAM_EXPERTS` | `auto` | `auto` puts the whole expert record set in VRAM (and drops the mapped pinned copy) when it fits beside the spine, the workspace and the reserve; `on` requires that and fails the load otherwise; `off` keeps the pinned copy and the VRAM arena. See [all-VRAM expert placement](#all-vram-expert-placement). |
+| `STRATA_INKLING2_TC_EXPERTS` | `1` | `1` runs the grouped prefill expert products on SM75 tensor cores (`mma.sync` m16n8k8, FP16 operands, FP32 accumulate). Routing, group bookkeeping and the combine order are unchanged; only the arithmetic inside one expert's two products differs. Worth it only with staged uploads below. See [tensor-core expert GEMM](inkling2-moe-tensor-core.md). |
+| `STRATA_INKLING2_STAGING_GIB` | `1.5` | VRAM ring, in GiB, that each prefill visit's non-resident expert records are copied into whole (on a copy stream, underneath the visit's attention) before the projection, so the expert step reads VRAM instead of mapped pinned RAM. Borrowed from the arena for a prompt and handed back for decode, with a page also lending its own buffers' idle rows. `0` disables it. `1.5` is what the measurements used, and is the default on SM75+ cards with an expert arena; bit-identical logits either way. |
+| `STRATA_INKLING2_PROFILE` | `0` | `1` records the device's CUDA-event profile (`RuntimeProfile`: attention, MoE, projection, staged copies and their overlap, hit rates). `strata-inkling2-prefill --profile` prints it; no chat or server command prints the struct yet. |
 
 ### Compressed full-attention KV (opt-in)
 

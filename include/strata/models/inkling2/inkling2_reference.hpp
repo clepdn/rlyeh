@@ -16,6 +16,7 @@
 // processed token, in the golden's numpy order with the token axis removed.
 
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
+#include "strata/models/inkling2/inkling2_loopcd.hpp"
 #include "strata/platform/result.hpp"
 
 #include <cstddef>
@@ -50,6 +51,11 @@ struct Inkling2ReferenceOptions {
     // Round cached K/V to binary16 (an F16 KV cache) in Fp32 mode too.
     // LlamaCppCpu always does.
     bool round_kv_to_f16 = false;
+    // LoopCD, exactly as the CUDA runtime applies it
+    // (docs/models/inkling2-loopcd.md): decode() and prefill() then return the
+    // guided logits z3 + w (z3 - z1) instead of z3, where z1 is this reference's
+    // own output interface applied to the state the first core pass leaves.
+    LoopcdSpec loopcd{};
 };
 
 // Named intermediates, one flat F32 vector per processed token (in order).
@@ -113,6 +119,11 @@ public:
     // as a batched causal prefill) and returns the logits after the last one.
     [[nodiscard]] ParseResult<std::vector<float>> prefill(std::span<const std::uint32_t> tokens,
                                                           Inkling2Capture* capture = nullptr);
+
+    // LoopCD: the reference logits z1 of the last decode and the guidance weight
+    // that was applied. Empty / 0 when the option is Off.
+    [[nodiscard]] std::span<const float> first_loop_logits() const noexcept;
+    [[nodiscard]] double loopcd_weight() const noexcept;
 
     // Stateless per-block pieces, for testing a device path in isolation.
     // `input` is the RMS-normalised MoE input (after ffn_norm) of physical

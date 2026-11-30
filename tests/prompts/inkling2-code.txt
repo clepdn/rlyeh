@@ -1,0 +1,1621 @@
+// ---- inkling2_mtp.cu ----
+// Device implementation of the DSpark drafter (docs/models/inkling2-mtp.md).
+// Weights stay BF16 (their checkpoint precision); activations are FP32, which is
+// what the FP32 reference computes, so a device/reference comparison only has to
+// allow for the order of the reductions. Everything runs on the caller's stream.
+//
+// Sizes assume the shipping Mini drafter: hidden 2304, intermediate 9216, 24 q
+// heads and 8 kv heads of 128, three layers, rank 256, block 8, four taps.
+
+#include "strata/models/inkling2/inkling2_mtp.hpp"
+
+#include "strata/kernels/ggml_quant_device.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::inkling2 {
+namespace {
+
+constexpr int kHidden = 2304;
+constexpr int kIntermediate = 9216;
+constexpr int kHeads = 24;
+constexpr int kKvHeads = 8;
+constexpr int kHeadDim = 128;
+constexpr int kQ = kHeads * kHeadDim;
+constexpr int kKv = kKvHeads * kHeadDim;
+constexpr int kRank = 256;
+constexpr int kBlock = 8;
+constexpr int kDrafts = kBlock - 1;
+constexpr int kTaps = 4;
+constexpr int kLayers = 3;
+constexpr int kThreads = 256;
+constexpr int kMaxRows = 8;
+
+bool ok(cudaError_t code, const char* operation, std::string& error) {
+    if (code == cudaSuccess) return true;
+    error = std::string("Inkling 2 drafter ") + operation + ": " + cudaGetErrorString(code);
+    return false;
+}
+
+__device__ __forceinline__ float bf16_to_float(std::uint16_t value) {
+    return __uint_as_float(static_cast<unsigned>(value) << 16);
+}
+
+__device__ __forceinline__ std::uint16_t float_to_bf16(float value) {
+    unsigned bits = __float_as_uint(value);
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16;
+    return static_cast<std::uint16_t>(bits);
+}
+
+__device__ float warp_sum(float x) {
+    for (int step = 16; step > 0; step /= 2) x += __shfl_down_sync(0xffffffffU, x, step);
+    return x;
+}
+
+// RMSNorm over `width` values per row; `weight` may be null (plain normalize).
+__global__ void rms_norm(const float* x, const float* weight, float* out, int width, int rows,
+                         float epsilon) {
+    const int row = blockIdx.x;
+    __shared__ float total;
+    float sum = 0.0F;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const float value = x[static_cast<std::size_t>(row) * width + i];
+        sum = fmaf(value, value, sum);
+    }
+    __shared__ float parts[32];
+    const float warp = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) parts[threadIdx.x / 32] = warp;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float all = 0.0F;
+        for (int warp_index = 0; warp_index < blockDim.x / 32; ++warp_index) all += parts[warp_index];
+        total = rsqrtf(all / static_cast<float>(width) + epsilon);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const float value = x[static_cast<std::size_t>(row) * width + i];
+        out[static_cast<std::size_t>(row) * width + i] = weight == nullptr ? value * total : value * total * weight[i];
+    }
+}
+
+// The alpha-weighted mix of the four taps of one position, then RMSNorm with the
+// layer's dflare weight (docs: "Feature mixing"). `tap_stride` is the distance
+// between two taps: the runtime stores the taps slot-major ([5][rows][hidden]),
+// a test may store them row-major.
+__global__ void mix_norm(const std::uint16_t* taps, std::size_t tap_stride, const float* alpha,
+                         const float* weight, float* out, int rows, float epsilon) {
+    const int row = blockIdx.x;
+    const std::uint16_t* base = taps + static_cast<std::size_t>(row) * kHidden;
+    (void)rows;
+    __shared__ float parts[32];
+    float sum = 0.0F;
+    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+        float value = 0.0F;
+        for (int tap = 0; tap < kTaps; ++tap) {
+            value += alpha[tap] * bf16_to_float(base[static_cast<std::size_t>(tap) * tap_stride + i]);
+        }
+        sum = fmaf(value, value, sum);
+    }
+    const float warp = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) parts[threadIdx.x / 32] = warp;
+    __syncthreads();
+    __shared__ float scale;
+    if (threadIdx.x == 0) {
+        float all = 0.0F;
+        for (int warp_index = 0; warp_index < blockDim.x / 32; ++warp_index) all += parts[warp_index];
+        scale = rsqrtf(all / static_cast<float>(kHidden) + epsilon);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+        float value = 0.0F;
+        for (int tap = 0; tap < kTaps; ++tap) {
+            value += alpha[tap] * bf16_to_float(base[static_cast<std::size_t>(tap) * tap_stride + i]);
+        }
+        out[static_cast<std::size_t>(row) * kHidden + i] = value * scale * weight[i];
+    }
+}
+
+// Neox RoPE at an absolute position, in place, pairing coordinate i with
+// i + head_dim / 2, rounding the rotated pair to BF16 as the reference does.
+__device__ void rope_rotate(float* head_values, int position, float theta) {
+    const int i = threadIdx.x;
+    if (i >= kHeadDim / 2) return;
+    const double exponent = -2.0 * static_cast<double>(i) / static_cast<double>(kHeadDim);
+    const float inverse = static_cast<float>(std::pow(static_cast<double>(theta), exponent));
+    const float angle = static_cast<float>(position) * inverse;
+    const float cosine = cosf(angle);
+    const float sine = sinf(angle);
+    const float first = head_values[i];
+    const float second = head_values[i + kHeadDim / 2];
+    head_values[i] = bf16_to_float(float_to_bf16(first * cosine - second * sine));
+    head_values[i + kHeadDim / 2] = bf16_to_float(float_to_bf16(first * sine + second * cosine));
+}
+
+// One CTA per (row, head): the RMSNorm of that head's q or k, then RoPE.
+__global__ void norm_rope_heads(float* values, int rows, int heads, const float* weight,
+                                const int* positions, float epsilon, float theta) {
+    const int row = blockIdx.x;
+    const int head = blockIdx.y;
+    float* head_values = values + (static_cast<std::size_t>(row) * heads + head) * kHeadDim;
+    __shared__ float parts[32];
+    float sum = 0.0F;
+    for (int i = threadIdx.x; i < kHeadDim; i += blockDim.x) sum = fmaf(head_values[i], head_values[i], sum);
+    const float warp = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) parts[threadIdx.x / 32] = warp;
+    __syncthreads();
+    __shared__ float scale;
+    if (threadIdx.x == 0) {
+        float all = 0.0F;
+        for (int warp_index = 0; warp_index < blockDim.x / 32; ++warp_index) all += parts[warp_index];
+        scale = rsqrtf(all / static_cast<float>(kHeadDim) + epsilon);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < kHeadDim; i += blockDim.x) {
+        head_values[i] = bf16_to_float(float_to_bf16(head_values[i] * scale * weight[i]));
+    }
+    __syncthreads();
+    rope_rotate(head_values, positions[row], theta);
+}
+
+// Context rows: the mixed feature, then k/v through the context projections,
+// the k per-head norm and RoPE at the position, and the ring store. One CTA per
+// row for the projections is too little parallelism at width 2304, so the
+// projections run as batched matvecs and this kernel only does the norm, rope
+// and store.
+__global__ void ctx_store(std::uint16_t* keys, std::uint16_t* values, const float* k, const float* v,
+                          const int* positions, int slots, const float* k_norm, float epsilon,
+                          float theta) {
+    const int row = blockIdx.x;
+    const int head = blockIdx.y;
+    float* key = const_cast<float*>(k) + (static_cast<std::size_t>(row) * kKvHeads + head) * kHeadDim;
+    float* value = const_cast<float*>(v) + (static_cast<std::size_t>(row) * kKvHeads + head) * kHeadDim;
+    __shared__ float parts[32];
+    float sum = 0.0F;
+    for (int i = threadIdx.x; i < kHeadDim; i += blockDim.x) sum = fmaf(key[i], key[i], sum);
+    const float warp = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) parts[threadIdx.x / 32] = warp;
+    __syncthreads();
+    __shared__ float scale;
+    if (threadIdx.x == 0) {
+        float all = 0.0F;
+        for (int warp_index = 0; warp_index < blockDim.x / 32; ++warp_index) all += parts[warp_index];
+        scale = rsqrtf(all / static_cast<float>(kHeadDim) + epsilon);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < kHeadDim; i += blockDim.x) {
+        key[i] = bf16_to_float(float_to_bf16(key[i] * scale * k_norm[i]));
+    }
+    __syncthreads();
+    rope_rotate(key, positions[row], theta);
+    const int position = positions[row];
+    if (position < 0) return;
+    const auto slot = static_cast<std::size_t>(position % slots);
+    std::uint16_t* dst_k = keys + (slot * kKvHeads + head) * kHeadDim;
+    std::uint16_t* dst_v = values + (slot * kKvHeads + head) * kHeadDim;
+    for (int i = threadIdx.x; i < kHeadDim; i += blockDim.x) {
+        dst_k[i] = float_to_bf16(key[i]);
+        dst_v[i] = float_to_bf16(value[i]);
+    }
+}
+
+// The block's attention: one CTA per (row, head). Every block row sees the same
+// key set — the context positions the layer may see (all of them on the full
+// layer, the `window` before the block on a local one) followed by all `block`
+// rows of the block itself (bidirectional, no causal mask).
+__global__ void block_attention(const float* q, const std::uint16_t* ctx_k, const std::uint16_t* ctx_v,
+                                int ctx_slots, int ctx_rows, const float* block_k,
+                                const float* block_v, int position, int window, float* out) {
+    const int row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (kHeads / kKvHeads);
+    const float* query = q + (static_cast<std::size_t>(row) * kHeads + head) * kHeadDim;
+    const int first = window > 0 ? (position > window ? position - window : 0) : 0;
+    const int context_keys = position - first;
+    if (context_keys + kBlock > 2048) return;
+    __shared__ float scores[2048];
+    __shared__ float parts[32];
+    const int keys = context_keys + kBlock;
+    const float scale = rsqrtf(static_cast<float>(kHeadDim));
+    for (int key = threadIdx.x; key < keys; key += blockDim.x) {
+        float dot = 0.0F;
+        if (key < context_keys) {
+            const auto slot = static_cast<std::size_t>((first + key) % ctx_slots);
+            const std::uint16_t* key_row = ctx_k + (slot * kKvHeads + kv_head) * kHeadDim;
+            for (int i = 0; i < kHeadDim; ++i) dot = fmaf(query[i], bf16_to_float(key_row[i]), dot);
+        } else {
+            const float* key_row = block_k + (static_cast<std::size_t>(key - context_keys) * kKvHeads + kv_head) * kHeadDim;
+            for (int i = 0; i < kHeadDim; ++i) dot = fmaf(query[i], key_row[i], dot);
+        }
+        scores[key] = dot * scale;
+    }
+    __syncthreads();
+    // softmax: a maximum (not a sum), then the denominator.
+    float largest = -INFINITY;
+    for (int key = threadIdx.x; key < keys; key += blockDim.x) largest = fmaxf(largest, scores[key]);
+    for (int step = 16; step > 0; step /= 2) {
+        largest = fmaxf(largest, __shfl_down_sync(0xffffffffU, largest, step));
+    }
+    if ((threadIdx.x & 31) == 0) parts[threadIdx.x / 32] = largest;
+    __syncthreads();
+    __shared__ float row_max;
+    if (threadIdx.x == 0) {
+        float all = -INFINITY;
+        for (int warp_index = 0; warp_index < blockDim.x / 32; ++warp_index) all = fmaxf(all, parts[warp_index]);
+        row_max = all;
+    }
+    __syncthreads();
+    float sum = 0.0F;
+    for (int key = threadIdx.x; key < keys; key += blockDim.x) {
+        scores[key] = expf(scores[key] - row_max);
+        sum += scores[key];
+    }
+    const float total = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) parts[threadIdx.x / 32] = total;
+    __syncthreads();
+    __shared__ float denominator;
+    if (threadIdx.x == 0) {
+        float all = 0.0F;
+        for (int warp_index = 0; warp_index < blockDim.x / 32; ++warp_index) all += parts[warp_index];
+        denominator = all;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < kHeadDim; i += blockDim.x) {
+        float value = 0.0F;
+        for (int key = 0; key < keys; ++key) {
+            const std::uint16_t* value_row;
+            if (key < context_keys) {
+                const auto slot = static_cast<std::size_t>((first + key) % ctx_slots);
+                value_row = ctx_v + (slot * kKvHeads + kv_head) * kHeadDim + i;
+                value = fmaf(scores[key] / denominator, bf16_to_float(*value_row), value);
+            } else {
+                const float* row_values =
+                    block_v + (static_cast<std::size_t>(key - context_keys) * kKvHeads + kv_head) * kHeadDim + i;
+                value = fmaf(scores[key] / denominator, *row_values, value);
+            }
+        }
+        out[(static_cast<std::size_t>(row) * kHeads + head) * kHeadDim + i] = value;
+    }
+}
+
+// silu(gate) * up per row; the checkpoint keeps gate and up as two matrices, so
+// this reads two buffers rather than one interleaved one.
+__global__ void silu_mul(const float* gate, const float* up, float* out) {
+    const int row = blockIdx.x;
+    const int i = blockIdx.y * blockDim.x + threadIdx.x;
+    if (i >= kIntermediate) return;
+    const auto offset = static_cast<std::size_t>(row) * kIntermediate + i;
+    out[offset] = (gate[offset] / (1.0F + expf(-gate[offset]))) * up[offset];
+}
+
+__global__ void add_rows(float* out, const float* a, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) out[i] += a[i];
+}
+
+// The Markov recurrence's gate, exactly the reference's BF16 rounding schedule.
+__global__ void markov_gate(const float* raw, const float* state, float* new_state, float* latent) {
+    const int i = threadIdx.x;
+    const float gate_raw = bf16_to_float(float_to_bf16(raw[i]));
+    const float candidate_raw = bf16_to_float(float_to_bf16(raw[kRank + i]));
+    const float out_raw = bf16_to_float(float_to_bf16(raw[2 * kRank + i]));
+    const float gate = bf16_to_float(float_to_bf16(1.0F / (1.0F + expf(-gate_raw))));
+    const float keep = bf16_to_float(float_to_bf16(gate * state[i]));
+    const float candidate = bf16_to_float(float_to_bf16(tanhf(candidate_raw)));
+    const float blend = bf16_to_float(float_to_bf16(bf16_to_float(float_to_bf16(1.0F - gate)) * candidate));
+    new_state[i] = bf16_to_float(float_to_bf16(keep + blend));
+    latent[i] = bf16_to_float(float_to_bf16(tanhf(out_raw)));
+}
+
+// bias[v] = sum_r latent[r] * fold[r][v] for BF16 fold [rank][vocab].
+// bias[v] = fold_bias[v] + sum_r latent[r] * fold[r][v], the reference's
+// head(hidden_out(latent) + hidden_out.bias) with both halves folded.
+__global__ void bias_gemv(const float* latent, const std::uint16_t* fold, const float* fold_bias, float* bias,
+                          int vocab) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= vocab) return;
+    float sum = fold_bias[v];
+    for (int r = 0; r < kRank; ++r) sum = fmaf(latent[r], bf16_to_float(fold[static_cast<std::size_t>(r) * vocab + v]), sum);
+    bias[v] = sum;
+}
+
+// fold[r][v] = sum_h W_head[v][h] * hidden_out[r][h] over the Q8_0 head: the
+// existing batched matvec writes y[row][columns], i.e. exactly this layout, in
+// row batches of the decode width. Converts to BF16 in place afterwards.
+__global__ void f32_to_bf16(const float* in, std::uint16_t* out, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) out[i] = float_to_bf16(in[i]);
+}
+
+
+// The block's input rows: the anchor's target embedding, then masks.
+__global__ void fill_block(float* x, const std::uint16_t* anchor, const std::uint16_t* mask_embed) {
+    const int row = blockIdx.x;
+    const std::uint16_t* source = row == 0 ? anchor : mask_embed;
+    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+        x[static_cast<std::size_t>(row) * kHidden + i] = bf16_to_float(source[i]);
+    }
+}
+
+// The Markov head's per-step embedding of the previous token.
+__global__ void gather_w1(const std::uint16_t* w1, const std::uint32_t* token, float* out) {
+    const std::uint32_t id = *token;
+    const std::uint16_t* row = w1 + static_cast<std::size_t>(id) * kRank;
+    for (int i = threadIdx.x; i < kRank; i += blockDim.x) out[i] = bf16_to_float(row[i]);
+}
+
+// rnn_x[i] = [hidden row i, f_rnn] for the drafts' rows.
+__global__ void fill_rnn_x(const float* hidden_rows, const float* f_rnn, float* out) {
+    const int row = blockIdx.x;
+    for (int i = threadIdx.x; i < 2 * kHidden; i += blockDim.x) {
+        out[static_cast<std::size_t>(row) * 2 * kHidden + i] =
+            i < kHidden ? hidden_rows[static_cast<std::size_t>(row) * kHidden + i] : f_rnn[i - kHidden];
+    }
+}
+
+__global__ void add_rnn_bias(float* ctx_term, const float* bias, int rows) {
+    const int row = blockIdx.x;
+    for (int i = threadIdx.x; i < 3 * kRank; i += blockDim.x) {
+        ctx_term[static_cast<std::size_t>(row) * 3 * kRank + i] += bias[i];
+    }
+}
+
+// The step logits: softcap(base + bias) with the reference's rounding.
+__global__ void step_logits(const float* base, const float* bias, float* out, int vocab, float softcap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vocab) return;
+    out[i] = softcap * tanhf(bf16_to_float(float_to_bf16(base[i] + bias[i])) / softcap);
+}
+
+__global__ void argmax_row(const float* row, int vocab, std::uint32_t* token) {
+    __shared__ float values[32];
+    __shared__ int tokens[32];
+    float best = -INFINITY;
+    int best_token = 0;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        if (row[i] > best || (row[i] == best && i < best_token)) {
+            best = row[i];
+            best_token = i;
+        }
+    }
+    for (int step = 16; step > 0; step /= 2) {
+        const float other = __shfl_down_sync(0xffffffffU, best, step);
+        const int other_token = __shfl_down_sync(0xffffffffU, best_token, step);
+        if (other > best || (other == best && other_token < best_token)) {
+            best = other;
+            best_token = other_token;
+        }
+    }
+    const int warp = threadIdx.x / 32;
+    if ((threadIdx.x & 31) == 0) {
+        values[warp] = best;
+        tokens[warp] = best_token;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float winner = values[0];
+        int winner_token = tokens[0];
+        for (int i = 1; i < static_cast<int>(blockDim.x) / 32; ++i) {
+            if (values[i] > winner || (values[i] == winner && tokens[i] < winner_token)) {
+                winner = values[i];
+                winner_token = tokens[i];
+            }
+        }
+        *token = static_cast<std::uint32_t>(winner_token);
+    }
+}
+
+__global__ void set_token(std::uint32_t* token, std::uint32_t value) { *token = value; }
+
+__global__ void upload_positions(int* positions, int start) {
+    const int i = threadIdx.x;
+    if (i < kBlock) positions[i] = start + i;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// The object
+// ---------------------------------------------------------------------------
+
+struct MtpDevice::State {
+    int device{};
+    cudaStream_t stream{};
+    int context{};
+    int vocab{};
+    int vocabulary{};      // unpadded vocabulary the drafts are drawn from
+    std::size_t bytes{};   // every device allocation this object holds
+    std::size_t ctx_bytes{};
+    void* head{};
+    double rope_theta{1.0e6};
+    float epsilon{1.0e-6F};
+    float softcap{30.0F};
+    std::vector<void*> vram;
+
+    // weights, always in their checkpoint precision (BF16) except the norms,
+    // the fuse weights and the two rnn_proj halves, which the reference also
+    // uses at FP32.
+    float* fuse_alpha{};        // [(layers + 1) * taps]
+    std::uint16_t* mask_embed{};  // [hidden]
+    float* norm{};                // [hidden]
+    struct LayerW {
+        float* input_norm{};
+        float* post_norm{};
+        float* dflare_norm{};
+        float* q_norm{};
+        float* k_norm{};
+        float* k_norm_ctx{};
+        const void* q{};
+        const void* k{};
+        const void* v{};
+        const void* o{};
+        const void* k_ctx{};
+        const void* v_ctx{};
+        const void* gate{};
+        const void* up{};
+        const void* down{};
+    };
+    std::array<LayerW, kLayers> layer{};
+    struct MarkovW {
+        float* dflare_norm{};       // [hidden]
+        const void* w1{};           // [padded_vocab][rank] BF16
+        const void* rnn_hidden{};   // [3 * rank][2 * hidden] BF16 (rnn_proj's right half)
+        const void* rnn_state{};    // [3 * rank][2 * rank] BF16 (its left half)
+        float* rnn_bias{};          // [3 * rank]
+        const void* hidden_out{};   // [hidden][rank] BF16
+        float* hidden_out_bias{};   // [hidden]
+        std::uint16_t* fold{};      // [rank][vocab] BF16
+        float* fold_bias{};         // [vocab] FP32: the head applied to hidden_out.bias
+    } markov;
+
+    // Context K/V: one ring per layer, `slots` rows of [kv_heads][head_dim].
+    std::uint16_t* ctx_keys{};
+    std::uint16_t* ctx_values{};
+    std::array<int, kLayers> slots{};
+    std::array<std::size_t, kLayers> ctx_offset{};
+    std::array<bool, kLayers> local{};
+
+    // scratch
+    float* x{};            // [block][hidden]
+    float* normed{};       // [block][hidden]
+    float* q{};            // [block][kQ]
+    float* k{};            // [block][kKv]
+    float* v{};            // [block][kKv]
+    float* attn{};         // [block][kQ]
+    float* proj{};         // [block][hidden] (or [block][intermediate])
+    float* mlp{};          // [block][intermediate]
+    float* up{};           // [block][intermediate]
+    float* ctx_in{};       // [rows][hidden] mixed context feature
+    float* ctx_k{};        // [rows][kKv]
+    float* ctx_v{};        // [rows][kKv]
+    float* head_rows{};    // [rows][hidden] f32 for the head matvec
+    float* base{};         // [drafts][vocab]
+    float* step{};         // [vocab]
+    float* bias{};         // [vocab]
+    float* latent{};       // [rank]
+    float* state{};        // [rank]
+    float* raw{};          // [3 * rank]
+    float* ctx_term{};     // [drafts][3 * rank]
+    float* rnn_u{};        // [drafts? one step at a time][2 * rank + ...]
+    float* rnn_x{};        // [drafts][2 * hidden]
+    std::uint16_t* hidden{};
+    int* positions{};
+    std::uint32_t* token{};
+    std::vector<std::int32_t> position_host;
+    std::vector<std::uint32_t> token_host;
+
+    template <typename T>
+    bool alloc(T*& out, std::size_t count, std::string& error) {
+        if (count == 0) {
+            out = nullptr;
+            return true;
+        }
+        vram.push_back(nullptr);
+        if (cudaMalloc(&vram.back(), count * sizeof(T)) != cudaSuccess) {
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            const cudaError_t status = cudaGetLastError();
+            (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+            int current = -1;
+            (void)cudaGetDevice(&current);
+            error = "Inkling 2 drafter: device allocation failed (" + std::to_string(count) + " x " +
+                    std::to_string(sizeof(T)) + " B: " + cudaGetErrorString(status) + "; " +
+                    std::to_string(free_bytes >> 20) + " MiB free of " + std::to_string(total_bytes >> 20) +
+                    " MiB on device " + std::to_string(current) + ", state device " +
+                    std::to_string(device) + ")";
+            vram.pop_back();
+            return false;
+        }
+        out = static_cast<T*>(vram.back());
+        bytes += count * sizeof(T);
+        return true;
+    }
+
+    // Load-time uploads are synchronous: their sources are local staging buffers
+    // that die with the caller, and a pending asynchronous copy out of pageable
+    // memory is allowed to be read after they are gone.
+    template <typename T>
+    bool upload(T*& out, const void* source, std::size_t count, std::string& error) {
+        if (!alloc(out, count, error)) return false;
+        return ok(cudaMemcpy(out, source, count * sizeof(T), cudaMemcpyHostToDevice), "upload", error);
+    }
+
+    ~State() {
+        for (void* pointer : vram) {
+            if (pointer) (void)cudaFree(pointer);
+        }
+    }
+};
+
+namespace {
+
+// BF16 payload -> the FP32 value of one word.
+float bf16_word(const std::byte* bytes, std::size_t index) {
+    std::uint16_t word{};
+    std::memcpy(&word, bytes + index * 2U, sizeof(word));
+    const std::uint32_t bits = static_cast<std::uint32_t>(word) << 16;
+    float value{};
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+}  // namespace
+
+MtpDevice::MtpDevice() = default;
+MtpDevice::~MtpDevice() = default;
+
+int MtpDevice::count() noexcept {
+    int devices = 0;
+    return cudaGetDeviceCount(&devices) == cudaSuccess ? devices : 0;
+}
+
+bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8, int vocab,
+                           int context, void* stream, std::string& error) {
+    if (state_) {
+        error = "Inkling 2 drafter: already initialized";
+        return false;
+    }
+    const MtpGeometry& g = checkpoint.geometry;
+    if (head_q8 == nullptr || vocab <= 0 || vocab > g.padded_vocab || context <= 0) {
+        error = "Inkling 2 drafter: invalid head, vocabulary or context";
+        return false;
+    }
+    auto s = std::make_unique<State>();
+    s->stream = static_cast<cudaStream_t>(stream);
+    s->vocab = vocab;
+    s->context = context;
+    s->vocabulary = vocab;
+    s->head = const_cast<void*>(head_q8);
+    s->rope_theta = g.rope_theta;
+    s->epsilon = g.epsilon;
+    s->softcap = g.softcap;
+    if (!ok(cudaGetDevice(&s->device), "select device", error)) return false;
+
+    const auto payload = [&](const char* name) -> const std::vector<std::byte>& {
+        const auto* tensor = checkpoint.find(name);
+        static const std::vector<std::byte> empty;
+        return tensor == nullptr ? empty : tensor->bytes;
+    };
+    // The 27 attention and MLP projections ship as Q8_0: at the checkpoint's
+    // BF16 they are 490 MiB, and every one of those bytes comes out of the
+    // expert arena. Unsloth ships the same choice (worst relative row error
+    // 0.62%, the same accept rate in their measurements).
+    const auto matrix = [&](const char* name, int rows, int k, const void*& out) {
+        std::byte* raw{};
+        const auto& source = payload(name);
+        if (source.size() != static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) * 2U) {
+            error = "Inkling 2 drafter: " + std::string(name) + " is not the shape the drafter needs";
+            return false;
+        }
+        const auto packed = mtp_quantize_q8_0(source, rows, k);
+        if (!s->upload(raw, packed.data(), packed.size(), error)) return false;
+        out = raw;
+        return true;
+    };
+    // A BF16 tensor that stays BF16 (the Markov head keeps the checkpoint's
+    // precision, as it does in the reference).
+    const auto bf16_matrix = [&](const char* name, const void*& out) {
+        std::byte* raw{};
+        if (!s->upload(raw, payload(name).data(), payload(name).size(), error)) return false;
+        out = raw;
+        return true;
+    };
+    // A BF16 norm becomes FP32, which is what the reference normalizes with.
+    const auto norm = [&](const char* name, float*& out, std::size_t count) {
+        const auto& bytes = payload(name);
+        std::vector<float> staging(count, 0.0F);
+        for (std::size_t i = 0; i < count; ++i) staging[i] = bf16_word(bytes.data(), i);
+        return s->upload(out, staging.data(), count, error);
+    };
+    // rnn_proj is [3 * rank][2 * rank + 2 * hidden]; the reference reads its two
+    // halves separately, so they are copied out contiguous.
+    {
+        const auto& bytes = payload("markov_head.rnn_proj.weight");
+        const std::size_t row = 2U * kRank + 2U * kHidden;
+        std::vector<std::byte> left(3U * kRank * 2U * kRank * 2U);
+        std::vector<std::byte> right(3U * kRank * 2U * kHidden * 2U);
+        for (std::size_t r = 0; r < 3U * kRank; ++r) {
+            std::memcpy(left.data() + r * 2U * kRank * 2U, bytes.data() + r * row * 2U, 2U * kRank * 2U);
+            std::memcpy(right.data() + r * 2U * kHidden * 2U, bytes.data() + (r * row + 2U * kRank) * 2U,
+                        2U * kHidden * 2U);
+        }
+        std::uint16_t* state_half{};
+        std::uint16_t* hidden_half{};
+        if (!s->upload(state_half, left.data(), left.size() / 2U, error) ||
+            !s->upload(hidden_half, right.data(), right.size() / 2U, error)) {
+            return false;
+        }
+        s->markov.rnn_state = state_half;
+        s->markov.rnn_hidden = hidden_half;
+    }
+    // fuse_alpha = softmax over the taps of every fuse row.
+    {
+        const auto& bytes = payload("fuse_weight");
+        std::vector<float> alpha(static_cast<std::size_t>(kLayers + 1) * kTaps, 0.0F);
+        for (int row = 0; row < kLayers + 1; ++row) {
+            float maximum = -std::numeric_limits<float>::infinity();
+            for (int tap = 0; tap < kTaps; ++tap) maximum = std::max(maximum, bf16_word(bytes.data(), static_cast<std::size_t>(row) * kTaps + tap));
+            float total = 0.0F;
+            for (int tap = 0; tap < kTaps; ++tap) {
+                const float value = std::exp(bf16_word(bytes.data(), static_cast<std::size_t>(row) * kTaps + tap) - maximum);
+                alpha[static_cast<std::size_t>(row) * kTaps + tap] = value;
+                total += value;
+            }
+            for (int tap = 0; tap < kTaps; ++tap) alpha[static_cast<std::size_t>(row) * kTaps + tap] /= total;
+        }
+        if (!s->upload(s->fuse_alpha, alpha.data(), alpha.size(), error)) return false;
+    }
+    {
+        const auto& bytes = payload("mask_embed");
+        std::vector<std::byte> staging = bytes;
+        if (!s->upload(s->mask_embed, staging.data(), kHidden, error)) return false;
+    }
+    if (!norm("norm.weight", s->norm, kHidden)) return false;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        auto& w = s->layer[static_cast<std::size_t>(layer)];
+        const std::string prefix = "layers." + std::to_string(layer) + ".self_attn.";
+        const std::string base = "layers." + std::to_string(layer) + ".";
+        if (!norm((base + "input_layernorm.weight").c_str(), w.input_norm, kHidden) ||
+            !norm((base + "post_attention_layernorm.weight").c_str(), w.post_norm, kHidden) ||
+            !norm((base + "dflare_norm.weight").c_str(), w.dflare_norm, kHidden) ||
+            !norm((prefix + "q_norm.weight").c_str(), w.q_norm, kHeadDim) ||
+            !norm((prefix + "k_norm.weight").c_str(), w.k_norm, kHeadDim) ||
+            !norm((prefix + "k_norm_ctx.weight").c_str(), w.k_norm_ctx, kHeadDim)) {
+            return false;
+        }
+        if (!matrix((prefix + "q_proj.weight").c_str(), kQ, kHidden, w.q) ||
+            !matrix((prefix + "k_proj.weight").c_str(), kKv, kHidden, w.k) ||
+            !matrix((prefix + "v_proj.weight").c_str(), kKv, kHidden, w.v) ||
+            !matrix((prefix + "o_proj.weight").c_str(), kHidden, kQ, w.o) ||
+            !matrix((prefix + "k_proj_ctx.weight").c_str(), kKv, kHidden, w.k_ctx) ||
+            !matrix((prefix + "v_proj_ctx.weight").c_str(), kKv, kHidden, w.v_ctx) ||
+            !matrix((base + "mlp.gate_proj.weight").c_str(), kIntermediate, kHidden, w.gate) ||
+            !matrix((base + "mlp.up_proj.weight").c_str(), kIntermediate, kHidden, w.up) ||
+            !matrix((base + "mlp.down_proj.weight").c_str(), kHidden, kIntermediate, w.down)) {
+            return false;
+        }
+        s->local[static_cast<std::size_t>(layer)] = g.local(layer);
+    }
+    if (!norm("markov_head.dflare_norm.weight", s->markov.dflare_norm, kHidden) ||
+        !norm("markov_head.rnn_proj.bias", s->markov.rnn_bias, 3U * kRank) ||
+        !norm("markov_head.hidden_out.bias", s->markov.hidden_out_bias, kHidden)) {
+        return false;
+    }
+    if (!bf16_matrix("markov_head.markov_w1.weight", s->markov.w1) ||
+        !bf16_matrix("markov_head.hidden_out.weight", s->markov.hidden_out)) {
+        return false;
+    }
+    // The fold: rank rows of the target head's columns, one batched matvec call
+    // per eight rank rows (the matvec's decode width), converted to BF16.
+    {
+        std::vector<float> hidden_out(kHidden * kRank, 0.0F);
+        const auto& bytes = payload("markov_head.hidden_out.weight");
+        for (std::size_t i = 0; i < hidden_out.size(); ++i) hidden_out[i] = bf16_word(bytes.data(), i);
+        float* rank_rows{};
+        float* fold_f32{};
+        if (!s->upload(rank_rows, hidden_out.data(), hidden_out.size(), error)) return false;
+        // The fold is built in FP32 and rounded once to BF16, exactly as the
+        // reference folds it; the FP32 copy is scratch.
+        if (!s->alloc(fold_f32, static_cast<std::size_t>(kRank) * vocab, error)) return false;
+        for (int start = 0; start < kRank; start += kMaxRows) {
+            const int rows = std::min(kMaxRows, kRank - start);
+            if (!ggml_q8_0_matvec_device(s->head, vocab, kHidden, rank_rows + static_cast<std::size_t>(start) * kHidden,
+                                         rows, fold_f32 + static_cast<std::size_t>(start) * vocab, s->stream, error)) {
+                return false;
+            }
+        }
+        if (!s->alloc(s->markov.fold, static_cast<std::size_t>(kRank) * vocab, error) ||
+            !ok(cudaGetLastError(), "fold buffers", error)) {
+            return false;
+        }
+        f32_to_bf16<<<(static_cast<unsigned>(static_cast<std::size_t>(kRank) * vocab) + 255) / 256, 256, 0, s->stream>>>(
+            fold_f32, s->markov.fold, static_cast<std::size_t>(kRank) * vocab);
+        if (!ok(cudaGetLastError(), "fold conversion", error) ||
+            !ok(cudaStreamSynchronize(s->stream), "wait for the fold", error)) {
+            return false;
+        }
+        // The bias half of the fold: the head applied to hidden_out.bias, one
+        // matvec row.
+        if (!s->alloc(s->markov.fold_bias, static_cast<std::size_t>(vocab), error)) return false;
+        std::vector<float> bias_row(kHidden, 0.0F);
+        const auto& bias_payload = payload("markov_head.hidden_out.bias");
+        for (std::size_t i = 0; i < bias_row.size(); ++i) bias_row[i] = bf16_word(bias_payload.data(), i);
+        float* bias_source{};
+        if (!s->upload(bias_source, bias_row.data(), bias_row.size(), error)) return false;
+        if (!ggml_q8_0_matvec_device(s->head, vocab, kHidden, bias_source, 1, s->markov.fold_bias, s->stream,
+                                     error)) {
+            return false;
+        }
+        (void)cudaFree(bias_source);
+        // rank_rows and fold_f32 are dead once the BF16 fold exists.
+        std::array<void*, 2> dead{};
+        int dead_count = 0;
+        dead[dead_count++] = rank_rows;
+        dead[dead_count++] = fold_f32;
+        for (int i = 0; i < dead_count; ++i) {
+            (void)cudaFree(dead[static_cast<std::size_t>(i)]);
+            for (auto& pointer : s->vram) {
+                if (pointer == dead[static_cast<std::size_t>(i)]) pointer = nullptr;
+            }
+        }
+    }
+    // Context K/V rings: the local layers keep the window, the full layer the
+    // whole context.
+    {
+        std::size_t offset = 0;
+        std::size_t total = 0;
+        for (int layer = 0; layer < kLayers; ++layer) {
+            s->slots[static_cast<std::size_t>(layer)] =
+                s->local[static_cast<std::size_t>(layer)] ? std::min(context, 1024) : context;
+            s->ctx_offset[static_cast<std::size_t>(layer)] = offset;
+            offset += static_cast<std::size_t>(s->slots[static_cast<std::size_t>(layer)]) * kKv;
+        }
+        total = offset;
+        s->ctx_bytes = total * sizeof(std::uint16_t);
+        if (!s->alloc(s->ctx_keys, total, error) || !s->alloc(s->ctx_values, total, error)) return false;
+        if (!ok(cudaMemsetAsync(s->ctx_keys, 0, total * sizeof(std::uint16_t), s->stream), "clear context", error) ||
+            !ok(cudaMemsetAsync(s->ctx_values, 0, total * sizeof(std::uint16_t), s->stream), "clear context", error)) {
+            return false;
+        }
+    }
+    // scratch
+    if (!s->alloc(s->x, static_cast<std::size_t>(kBlock) * kHidden, error) ||
+        !s->alloc(s->normed, static_cast<std::size_t>(kBlock) * kHidden, error) ||
+        !s->alloc(s->q, static_cast<std::size_t>(kBlock) * kQ, error) ||
+        !s->alloc(s->k, static_cast<std::size_t>(kBlock) * kKv, error) ||
+        !s->alloc(s->v, static_cast<std::size_t>(kBlock) * kKv, error) ||
+        !s->alloc(s->attn, static_cast<std::size_t>(kBlock) * kQ, error) ||
+        !s->alloc(s->proj, static_cast<std::size_t>(kBlock) * kHidden, error) ||
+        !s->alloc(s->mlp, static_cast<std::size_t>(kBlock) * kIntermediate, error) ||
+        !s->alloc(s->up, static_cast<std::size_t>(kBlock) * kIntermediate, error) ||
+        !s->alloc(s->ctx_in, static_cast<std::size_t>(kMaxRows) * kHidden, error) ||
+        !s->alloc(s->ctx_k, static_cast<std::size_t>(kMaxRows) * kKv, error) ||
+        !s->alloc(s->ctx_v, static_cast<std::size_t>(kMaxRows) * kKv, error) ||
+        !s->alloc(s->base, static_cast<std::size_t>(kDrafts) * vocab, error) ||
+        !s->alloc(s->step, static_cast<std::size_t>(vocab), error) ||
+        !s->alloc(s->bias, static_cast<std::size_t>(vocab), error) ||
+        !s->alloc(s->latent, kRank, error) ||
+        !s->alloc(s->state, kRank, error) ||
+        !s->alloc(s->raw, 3U * kRank, error) ||
+        !s->alloc(s->ctx_term, static_cast<std::size_t>(kDrafts) * 3U * kRank, error) ||
+        !s->alloc(s->rnn_u, 2U * kRank, error) ||
+        !s->alloc(s->rnn_x, static_cast<std::size_t>(kDrafts) * 2U * kHidden, error) ||
+        !s->alloc(s->hidden, static_cast<std::size_t>(kBlock) * kHidden, error) ||
+        !s->alloc(s->positions, kBlock, error) ||
+        !s->alloc(s->token, 1U, error)) {
+        return false;
+    }
+    s->position_host.assign(kBlock, 0);
+    s->token_host.assign(1, 0);
+    if (!ok(cudaStreamSynchronize(s->stream), "wait for the drafter upload", error)) return false;
+    state_ = std::move(s);
+    return true;
+}
+
+
+namespace {
+
+// One Q8_0 matrix-vector product on the drafter's stream: the same batched
+// matvec the target's projections use, so a row of the drafter keeps that
+// kernel's arithmetic.
+bool matvec(const void* weights, int rows, int k, const float* x, int m, float* y, cudaStream_t stream,
+            std::string& error) {
+    return ggml_q8_0_matvec_device(weights, rows, k, x, m, y, stream, error);
+}
+
+}  // namespace
+
+bool MtpDevice::reset(std::string& error) {
+    if (!state_) {
+        error = "Inkling 2 drafter is not initialized";
+        return false;
+    }
+    auto& s = *state_;
+    const std::size_t total = s.ctx_bytes / sizeof(std::uint16_t);
+    return ok(cudaMemsetAsync(s.ctx_keys, 0, s.ctx_bytes, s.stream), "clear context", error) &&
+           ok(cudaMemsetAsync(s.ctx_values, 0, s.ctx_bytes, s.stream), "clear context", error) &&
+           total > 0;
+}
+
+bool MtpDevice::write_context(int position, int rows, const std::uint16_t* taps, std::size_t tap_stride,
+                              std::string& error) {
+    if (!state_) {
+        error = "Inkling 2 drafter is not initialized";
+        return false;
+    }
+    auto& s = *state_;
+    if (rows < 1 || position < 0 || position + rows > s.context || taps == nullptr) {
+        error = "Inkling 2 drafter: invalid context rows or position";
+        return false;
+    }
+    // The projection scratch holds kMaxRows rows, so a whole prefill page is
+    // projected in batches of that many.
+    for (int start = 0; start < rows; start += kMaxRows) {
+        const int batch = std::min(kMaxRows, rows - start);
+        upload_positions<<<1, 32, 0, s.stream>>>(s.positions, position + start);
+        for (int layer = 0; layer < kLayers; ++layer) {
+            const auto& w = s.layer[static_cast<std::size_t>(layer)];
+            // Tap t of row r is at taps[t * tap_stride + r * hidden]: the runtime
+            // keeps the taps slot-major, so a page's rows are consecutive inside
+            // each slot and one tap slot covers the whole page.
+            const auto* base = taps + static_cast<std::size_t>(start) * kHidden;
+            mix_norm<<<batch, kThreads, 0, s.stream>>>(
+                base, tap_stride, s.fuse_alpha + static_cast<std::size_t>(layer) * kTaps, w.dflare_norm,
+                s.ctx_in, batch, s.epsilon);
+            if (!ok(cudaGetLastError(), "context mix", error) ||
+                !matvec(w.k_ctx, kKv, kHidden, s.ctx_in, batch, s.ctx_k, s.stream, error) ||
+                !matvec(w.v_ctx, kKv, kHidden, s.ctx_in, batch, s.ctx_v, s.stream, error)) {
+                return false;
+            }
+            ctx_store<<<dim3(batch, kKvHeads), 128, 0, s.stream>>>(
+                s.ctx_keys + s.ctx_offset[static_cast<std::size_t>(layer)],
+                s.ctx_values + s.ctx_offset[static_cast<std::size_t>(layer)], s.ctx_k, s.ctx_v, s.positions,
+                s.slots[static_cast<std::size_t>(layer)], w.k_norm_ctx, s.epsilon,
+                static_cast<float>(s.rope_theta));
+            if (!ok(cudaGetLastError(), "context store", error)) return false;
+        }
+    }
+    return true;
+}
+
+bool MtpDevice::compute_f_rnn(const std::uint16_t* taps, std::size_t tap_stride, float* f_rnn,
+                              std::string& error) {
+    if (!state_ || taps == nullptr || f_rnn == nullptr) {
+        error = "Inkling 2 drafter is not initialized";
+        return false;
+    }
+    auto& s = *state_;
+    mix_norm<<<1, kThreads, 0, s.stream>>>(taps, tap_stride,
+                                          s.fuse_alpha + static_cast<std::size_t>(kLayers) * kTaps,
+                                          s.markov.dflare_norm, f_rnn, 1, s.epsilon);
+    return ok(cudaGetLastError(), "markov context", error);
+}
+
+bool MtpDevice::draft_block(int position, std::uint32_t anchor, const std::uint16_t* anchor_embedding,
+                            const float* f_rnn, std::uint32_t* drafts, float* logits, std::string& error) {
+    if (!state_ || anchor_embedding == nullptr || f_rnn == nullptr || drafts == nullptr) {
+        error = "Inkling 2 drafter: invalid block arguments";
+        return false;
+    }
+    auto& s = *state_;
+    if (position < 0 || position + kBlock > s.context || static_cast<int>(anchor) >= s.vocabulary) {
+        error = "Inkling 2 drafter: block exceeds the context or names an unknown token";
+        return false;
+    }
+    upload_positions<<<1, 32, 0, s.stream>>>(s.positions, position);
+    fill_block<<<kBlock, kThreads, 0, s.stream>>>(s.x, anchor_embedding, s.mask_embed);
+    if (!ok(cudaGetLastError(), "block input", error)) return false;
+    for (int layer = 0; layer < kLayers; ++layer) {
+        const auto& w = s.layer[static_cast<std::size_t>(layer)];
+        rms_norm<<<kBlock, kThreads, 0, s.stream>>>(s.x, w.input_norm, s.normed, kHidden, kBlock, s.epsilon);
+        if (!ok(cudaGetLastError(), "block norm", error) ||
+            !matvec(w.q, kQ, kHidden, s.normed, kBlock, s.q, s.stream, error) ||
+            !matvec(w.k, kKv, kHidden, s.normed, kBlock, s.k, s.stream, error) ||
+            !matvec(w.v, kKv, kHidden, s.normed, kBlock, s.v, s.stream, error)) {
+            return false;
+        }
+        norm_rope_heads<<<dim3(kBlock, kHeads), 128, 0, s.stream>>>(s.q, kBlock, kHeads, w.q_norm, s.positions,
+                                                                   s.epsilon, static_cast<float>(s.rope_theta));
+        norm_rope_heads<<<dim3(kBlock, kKvHeads), 128, 0, s.stream>>>(s.k, kBlock, kKvHeads, w.k_norm, s.positions,
+                                                                    s.epsilon, static_cast<float>(s.rope_theta));
+        if (!ok(cudaGetLastError(), "block qk", error)) return false;
+        const int window = s.local[static_cast<std::size_t>(layer)] ? 1024 : 0;
+        block_attention<<<dim3(kBlock, kHeads), 128, 0, s.stream>>>(
+            s.q, s.ctx_keys + s.ctx_offset[static_cast<std::size_t>(layer)],
+            s.ctx_values + s.ctx_offset[static_cast<std::size_t>(layer)],
+            s.slots[static_cast<std::size_t>(layer)], position, s.k, s.v, position, window, s.attn);
+        if (!ok(cudaGetLastError(), "block attention", error) ||
+            !matvec(w.o, kHidden, kQ, s.attn, kBlock, s.proj, s.stream, error)) {
+            return false;
+        }
+        add_rows<<<(kBlock * kHidden + 255) / 256, 256, 0, s.stream>>>(s.x, s.proj, kBlock * kHidden);
+        rms_norm<<<kBlock, kThreads, 0, s.stream>>>(s.x, w.post_norm, s.normed, kHidden, kBlock, s.epsilon);
+        if (!ok(cudaGetLastError(), "block post norm", error) ||
+            !matvec(w.gate, kIntermediate, kHidden, s.normed, kBlock, s.mlp, s.stream, error) ||
+            !matvec(w.up, kIntermediate, kHidden, s.normed, kBlock, s.up, s.stream, error)) {
+            return false;
+        }
+        silu_mul<<<dim3(kBlock, (kIntermediate + 255) / 256), 256, 0, s.stream>>>(s.mlp, s.up, s.up);
+        if (!ok(cudaGetLastError(), "block mlp", error) ||
+            !matvec(w.down, kHidden, kIntermediate, s.up, kBlock, s.proj, s.stream, error)) {
+            return false;
+        }
+        add_rows<<<(kBlock * kHidden + 255) / 256, 256, 0, s.stream>>>(s.x, s.proj, kBlock * kHidden);
+        if (!ok(cudaGetLastError(), "block residual", error)) return false;
+    }
+    rms_norm<<<kBlock, kThreads, 0, s.stream>>>(s.x, s.norm, s.normed, kHidden, kBlock, s.epsilon);
+    f32_to_bf16<<<(kBlock * kHidden + 255) / 256, 256, 0, s.stream>>>(s.normed, s.hidden, kBlock * kHidden);
+    if (!ok(cudaGetLastError(), "block final norm", error)) return false;
+    // Base logits for the drafts' rows (1..7) through the target's head, one
+    // matvec call so the head is read once.
+    if (!ggml_q8_0_matvec_device(s.head, s.vocab, kHidden, s.normed + kHidden, kDrafts, s.base, s.stream, error)) {
+        return false;
+    }
+    fill_rnn_x<<<kDrafts, kThreads, 0, s.stream>>>(s.normed + kHidden, f_rnn, s.rnn_x);
+    if (!ok(cudaGetLastError(), "markov inputs", error) ||
+        !matvec(s.markov.rnn_hidden, 3U * kRank, 2U * kHidden, s.rnn_x, kDrafts, s.ctx_term, s.stream, error)) {
+        return false;
+    }
+    add_rnn_bias<<<kDrafts, 128, 0, s.stream>>>(s.ctx_term, s.markov.rnn_bias, kDrafts);
+    set_token<<<1, 1, 0, s.stream>>>(s.token, anchor);
+    if (!ok(cudaGetLastError(), "markov context bias", error) ||
+        !ok(cudaMemsetAsync(s.state, 0, kRank * sizeof(float), s.stream), "clear markov state", error)) {
+        return false;
+    }
+    for (int step = 0; step < kDrafts; ++step) {
+        gather_w1<<<1, 128, 0, s.stream>>>(static_cast<const std::uint16_t*>(s.markov.w1), s.token,
+                                          s.rnn_u + kRank);
+        if (!ok(cudaGetLastError(), "markov embedding", error) ||
+            !ok(cudaMemcpyAsync(s.rnn_u, s.state, kRank * sizeof(float), cudaMemcpyDeviceToDevice, s.stream),
+                "markov state copy", error) ||
+            !matvec(s.markov.rnn_state, 3U * kRank, 2U * kRank, s.rnn_u, 1, s.raw, s.stream, error)) {
+            return false;
+        }
+        add_rows<<<(3 * kRank + 255) / 256, 256, 0, s.stream>>>(
+            s.raw, s.ctx_term + static_cast<std::size_t>(step) * 3U * kRank, 3 * kRank);
+        markov_gate<<<1, kRank, 0, s.stream>>>(s.raw, s.state, s.state, s.latent);
+        bias_gemv<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(s.latent, s.markov.fold, s.markov.fold_bias,
+                                                             s.bias, s.vocab);
+        step_logits<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(
+            s.base + static_cast<std::size_t>(step) * s.vocab, s.bias, s.step, s.vocab, s.softcap);
+        argmax_row<<<1, 256, 0, s.stream>>>(s.step, s.vocab, s.token);
+        if (!ok(cudaGetLastError(), "step logits", error)) return false;
+        if (logits != nullptr &&
+            !ok(cudaMemcpyAsync(logits + static_cast<std::size_t>(step) * s.vocab, s.step,
+                                static_cast<std::size_t>(s.vocab) * sizeof(float), cudaMemcpyDeviceToHost,
+                                s.stream), "read step logits", error)) {
+            return false;
+        }
+        if (!ok(cudaMemcpyAsync(drafts + step, s.token, sizeof(std::uint32_t), cudaMemcpyDeviceToHost, s.stream),
+                "read draft token", error)) {
+            return false;
+        }
+    }
+    return ok(cudaStreamSynchronize(s.stream), "wait for the block", error);
+}
+
+bool MtpDevice::read_hidden(std::uint16_t* out, std::size_t elements, std::string& error) {
+    if (!state_ || out == nullptr || elements < static_cast<std::size_t>(kBlock) * kHidden) {
+        error = "Inkling 2 drafter: invalid hidden read";
+        return false;
+    }
+    return ok(cudaMemcpyAsync(out, state_->hidden, static_cast<std::size_t>(kBlock) * kHidden * sizeof(std::uint16_t),
+                              cudaMemcpyDeviceToHost, state_->stream), "read hidden", error) &&
+           ok(cudaStreamSynchronize(state_->stream), "wait for hidden", error);
+}
+
+bool MtpDevice::read_fold(std::uint16_t* out, std::size_t elements, std::string& error) {
+    const std::size_t count = static_cast<std::size_t>(kRank) * static_cast<std::size_t>(state_ ? state_->vocab : 0);
+    if (!state_ || out == nullptr || elements < count) {
+        error = "Inkling 2 drafter: invalid fold read";
+        return false;
+    }
+    return ok(cudaMemcpyAsync(out, state_->markov.fold, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost,
+                              state_->stream), "read fold", error) &&
+           ok(cudaStreamSynchronize(state_->stream), "wait for fold", error);
+}
+
+std::size_t MtpDevice::vram_bytes() const noexcept { return state_ ? state_->bytes : 0; }
+
+}  // namespace strata::inkling2
+
+// ---- inkling2_runtime_device.cu ----
+#include "inkling2_runtime_device.hpp"
+
+#include "strata/models/inkling2/inkling2_kv4.hpp"
+
+#include "strata/kernels/ggml_q8_0.hpp"
+#include "strata/kernels/ggml_quant_device.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <vector>
+
+namespace strata::inkling2 {
+namespace {
+
+bool ok(cudaError_t status, const char* action, std::string& error) {
+    if (status == cudaSuccess) return true;
+    error = std::string("Inkling 2 CUDA: ") + action + ": " + cudaGetErrorString(status);
+    return false;
+}
+
+#include "inkling2_runtime_ops.inc.cuh"
+
+constexpr int kLayers = 24;
+constexpr int kTableEntries = kLayers * kMoeExperts;
+
+// Copy a token-major FP32 activation span into one BF16 tap slot.
+__global__ void capture_taps(const float* source, std::uint16_t* destination, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned bits = __float_as_uint(source[i]);
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+    destination[i] = static_cast<std::uint16_t>(bits);
+}
+
+// One BF16 emission of the embedding stage for `embed_token`.
+__global__ void bf16_row(const float* source, std::uint16_t* destination, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    unsigned bits = __float_as_uint(source[i]);
+    bits = (bits + 0x7FFFu + ((bits >> 16) & 1U)) >> 16;
+    destination[i] = static_cast<std::uint16_t>(bits);
+}
+
+// A hybrid multi-token forward groups the routes it can serve from VRAM and
+// hands the rest to the CPU workers, so the grouped projection needs a table in
+// which a non-resident expert reads as absent: moe_project_grouped skips a group
+// whose matrices are null. The residency of every expert is fixed for the
+// duration of one forward, so this runs once per forward.
+__global__ void mark_hybrid_table(const MoeExpert* table, const std::int8_t* resident, MoeExpert* out,
+                                  int entries) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= entries) return;
+    out[i] = resident[i] ? table[i] : MoeExpert{nullptr, nullptr, 1.0F, 1.0F};
+}
+
+// selected[i] = table[layer][ids[i]]: the VRAM slot or mapped pinned record
+// of every route of one visit.
+__global__ void resolve_routes(const MoeExpert* table, const int* ids, int routes, MoeExpert* selected) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < routes) selected[i] = table[ids[i]];
+}
+
+// Hybrid decode, one token: VRAM residents go to `selected`; the others are
+// listed for the CPU workers with the normed input, then `request` is
+// released with a fresh sequence number. cpu = {count, ranks...} on device.
+__global__ void resolve_hybrid(const MoeExpert* table, const std::int8_t* resident, const int* ids, int layer,
+                               int tokens, const float* x, MoeExpert* selected, CpuMailbox* box, unsigned* seq,
+                               int* cpu, const int* failed) {
+    // A timeout leaves the previous request owned by the CPU. Never write
+    // over it; let the remaining visits drain without issuing new requests.
+    if (*failed) {
+        if (threadIdx.x == 0) {
+            cpu[0] = 0;
+            for (int r = 0; r < tokens * kMoeTop; ++r) selected[r] = table[ids[r]];
+        }
+        return;
+    }
+    __shared__ int count;
+    if (threadIdx.x == 0) {
+        int c = 0;
+        for (int r = 0; r < tokens * kMoeTop; ++r) {
+            const int e = ids[r];
+            if (resident[e]) {
+                selected[r] = table[e];
+            } else {
+                selected[r] = MoeExpert{nullptr, nullptr, 1.0F, 1.0F};
+                box->route[c] = r;
+                box->expert[c] = e;
+                box->token[c] = r / kMoeTop;
+                cpu[1 + c] = r;
+                ++c;
+            }
+        }
+        box->count = static_cast<std::uint32_t>(c);
+        box->layer = static_cast<std::uint32_t>(layer);
+        cpu[0] = c;
+        count = c;
+    }
+    __syncthreads();
+    if (count == 0) return;
+    // Every row's normed input goes over, because the routes of one request can
+    // belong to different sequences.
+    for (int i = threadIdx.x; i < tokens * kMoeHidden; i += blockDim.x) {
+        box->x[i / kMoeHidden][i % kMoeHidden] = x[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned next = *seq + 1U;
+        *seq = next;
+        __threadfence_system();
+        *static_cast<volatile std::uint32_t*>(&box->request) = next;
+    }
+}
+
+// One block per CPU route: wait for the workers' reply, then move that
+// route's down projection into the workspace. A missing reply sets `failed`
+// after about two seconds instead of hanging the stream.
+__global__ void gather_cpu(const CpuMailbox* box, const int* cpu, const unsigned* seq, float* down, int* failed) {
+    const int count = cpu[0];
+    if (static_cast<int>(blockIdx.x) >= count) return;
+    __shared__ bool ready;
+    if (threadIdx.x == 0) {
+        const unsigned want = *seq;
+        const auto* reply = static_cast<const volatile std::uint32_t*>(&box->reply);
+        const long long start = clock64();
+        bool okay = true;
+        while (*reply != want) {
+            if (clock64() - start > 4000000000LL) {
+                atomicExch(failed, 1);
+                okay = false;
+                break;
+            }
+        }
+        ready = okay;
+    }
+    __syncthreads();
+    const auto* src = reinterpret_cast<const float4*>(box->out[blockIdx.x]);
+    auto* dst = reinterpret_cast<float4*>(down + static_cast<std::size_t>(cpu[1 + blockIdx.x]) * kMoeHidden);
+    for (int i = threadIdx.x; i < kMoeHidden / 4; i += blockDim.x) {
+        dst[i] = ready ? __ldcv(src + i) : make_float4(0, 0, 0, 0);
+    }
+}
+
+struct VisitEvents {
+    cudaEvent_t attention_begin{};
+    cudaEvent_t attention_end{};
+    cudaEvent_t moe_begin{};
+    cudaEvent_t project_begin{};
+    cudaEvent_t project_end{};
+    cudaEvent_t moe_end{};
+    cudaEvent_t gather_begin{};
+    cudaEvent_t visit_begin{};
+};
+
+// FFN post-conv history of one sequence: one ring of kMoeConvHistory slots per
+// channel and visit (see inkling2_moe.hpp: it is addressed by position, so a
+// verify that keeps fewer positions than it consumed needs no rewinding).
+constexpr std::size_t ffn_history_bytes() noexcept {
+    return sizeof(float) * kAttentionVisits * kMoeConvHistory * kHidden;
+}
+
+}  // namespace
+
+struct RuntimeDevice::State {
+    explicit State(const RuntimeOptions& o)
+        : device(o.device), profiling(o.profile), chunk(static_cast<int>(o.chunk)),
+          span(static_cast<int>(o.prefill_span > o.chunk ? o.prefill_span : 0)),
+          rows(static_cast<int>(o.prefill_span > o.chunk ? o.prefill_span : o.chunk)),
+          stride(o.chunk * kHidden), route_pitch(rows * kMoeTop),
+          sequences(static_cast<int>(o.sequences)),
+          max_rows(static_cast<int>(std::min<std::uint32_t>(o.sequences, kAttentionDecodeRows))),
+          logit_rows(o.speculation ? kAttentionDecodeRows : max_rows), speculation(o.speculation),
+          ffn_stride(static_cast<int>(o.sequences) * kMoeConvHistory * kHidden) {}
+    ~State() {
+        (void)cudaSetDevice(device);
+        if (stream) (void)cudaStreamSynchronize(stream);
+        if (copy_stream) (void)cudaStreamSynchronize(copy_stream);
+        attention.reset(); // stream remains live until S4 releases its state
+        for (auto event : events) if (event) (void)cudaEventDestroy(event);
+        if (copy_done) (void)cudaEventDestroy(copy_done);
+        if (table_ready) (void)cudaEventDestroy(table_ready);
+        for (auto ptr : vram) if (ptr) (void)cudaFree(ptr);
+        for (auto ptr : pinned) if (ptr) (void)cudaFreeHost(ptr);
+        if (table_host) (void)cudaFreeHost(table_host);
+        if (resident_host) (void)cudaFreeHost(resident_host);
+        if (box) (void)cudaFreeHost(box);
+        if (failed_host) (void)cudaFreeHost(failed_host);
+        if (logits_host) (void)cudaFreeHost(logits_host);
+        if (routes_host) (void)cudaFreeHost(routes_host);
+        if (copy_stream) (void)cudaStreamDestroy(copy_stream);
+        if (stream) (void)cudaStreamDestroy(stream);
+    }
+
+    const int device;
+    const bool profiling;
+    const int chunk;
+    // Visit-major page length (0: chunked path) and the row count of the
+    // page-sized buffers: residual streams, FFN input, router and expert
+    // workspace, and the route log. `chunk`-sized buffers keep the same row
+    // count as before. `span` must agree with PrefillSpanPlan::visit_major().
+    const int span;
+    const int rows;
+    const int stride;       // row stride of the chunk-sized buffers
+    const int route_pitch;  // route-log row stride per visit
+    // Independent sequences this device holds (RuntimeOptions::sequences) and
+    // the widest decode batch it accepts, one row per sequence.
+    const int sequences;
+    const int max_rows;
+    // Rows of logits the forward can report. The speculative verify needs one
+    // row per candidate (up to kAttentionDecodeRows) for one sequence.
+    const int logit_rows;
+    // Whether this device writes the speculation taps every forward.
+    const bool speculation;
+    // Floats of FFN post-conv history per logical visit: every sequence's
+    // [hidden][taps - 1] taps, sequence-major, so a one-sequence device keeps
+    // today's layout and a batched combine finds a sequence's taps at
+    // history + sequence * hidden * (taps - 1). One visit per stride, so the
+    // whole history is kAttentionVisits * ffn_stride floats -- not the other way
+    // round: a stride that already counted the visits would reserve 48x the
+    // memory this model has (a quarter of a GiB of arena at four slots).
+    const int ffn_stride;    cudaStream_t stream{};
+    std::unique_ptr<Inkling2Attention> attention;
+    std::vector<void*> vram;
+    std::vector<void*> pinned;
+    std::vector<cudaEvent_t> events;
+    std::array<VisitEvents, kAttentionVisits> visit_events{};
+    cudaEvent_t begin{}, end{};
+    RuntimeProfile totals;
+    std::uint32_t* ids{};
+    float* current{};
+    float* other{};
+    std::array<float*, kMaxStreams - 1> blocks{};
+    float* bank_first{};
+    float* bank_last{};
+    float* attn_inputs{};
+    float* ffn_input{};   // [rows, hidden]: normalized MoE input of the page
+    float* attn_out{};    // [chunk, hidden]: one tile's attention output
+    float* rank{};
+    float* ffn_history{};
+    int* row_sequence{};   // [max_rows]: the sequence of each batched decode row
+    // [sequences]: each sequence's next position, uploaded per batched step for
+    // the MoE post-conv ring (docs/models/inkling2-mtp.md, "State rollback").
+    int* seq_positions{};
+    std::vector<int> seq_position_staging;
+    MoeWorkspace moe;
+    // Expert residency. table[layer * 128 + expert] is read by resolve_routes;
+    // table_host is its pinned staging mirror, uploaded before a forward when
+    // it changed. mapped[] holds every expert's pinned-RAM entry.
+    MoeExpert* table{};
+    MoeExpert* table_host{};
+    // Same table with every non-resident expert nulled, for the grouped
+    // projection of a hybrid multi-token forward.
+    MoeExpert* hybrid_table{};
+    std::int8_t* resident{};       // device [24 * 128], uploaded with the table
+    std::int8_t* resident_host{};  // pinned staging
+    // Hybrid decode handshake (see CpuMailbox).
+    CpuMailbox* box{};             // host address; mapped
+    CpuMailbox* box_device{};
+    unsigned* seq{};
+    int* cpu{};
+    int* failed{};
+    int* failed_host{};
+    float* logits_host{};   // pinned staging for the forward's outputs
+    int* routes_host{};
+    bool hybrid{};
+    MoeExpert* selected{};
+    std::vector<MoeExpert> mapped;
+    std::array<std::vector<std::byte*>, 2> slot_base;
+    std::array<std::size_t, 2> record_bytes{};
+    std::vector<std::int8_t> active;
+    struct Copy {
+        int key;
+        MoeExpert entry;
+    };
+    std::vector<Copy> in_flight;
+    cudaStream_t copy_stream{};
+    cudaEvent_t copy_done{};
+    cudaEvent_t table_ready{};
+    bool copying{};
+    bool table_dirty{};
+    bool grouped{};
+    MoeGroup* groups{};    // [128] per visit, expert order
+    int* route_list{};     // [chunk * top-k]
+    int* route_log{};  // [visit][chunk][top-k]; moe.ids points into it per visit
+    std::vector<std::int32_t> routes;
+    int route_tokens{};
+    float* logits{};
+    // BF16 [5][rows][hidden]: see RuntimeDevice::taps(). Allocated only when
+    // RuntimeOptions::speculation asked for it.
+    std::uint16_t* taps{};
+    std::vector<float> trace_buffer;
+    // Positions of every sequence: the tokens each one has consumed, i.e. where
+    // its next forward starts. forward()/forward_span()/forward_batch() are the
+    // only writers.
+    std::vector<std::uint32_t> positions;
+    // The FFN post-conv history of one visit: [sequence][hidden][taps - 1].
+    [[nodiscard]] float* ffn_history_of(int visit) noexcept {
+        return ffn_history + static_cast<std::size_t>(visit) * static_cast<std::size_t>(ffn_stride);
+    }
+    // Shared inventory for planning and allocating the runtime's device buffers.
+    // Attention allocates and accounts for its own visit caches and workspace.
+    // A visit-major page carries the per-token state (the residual streams, the
+    // normalized FFN input, the router and expert workspace and the route log)
+    // for `rows` = max(span, page) tokens, while everything consumed inside one
+    // chunk of a visit stays `page`-sized, so the admission loop is what keeps
+    // the page honest against real VRAM.
+    template<typename Reserve>
+    bool workspace(std::size_t page, Reserve reserve) {
+        const std::size_t rows = span > 0 && static_cast<std::size_t>(span) > page
+                                     ? static_cast<std::size_t>(span) : page;
+        const std::size_t elements = rows * kHidden, tile = page * kHidden, routes = rows * kMoeTop;
+        auto& m = moe;
+        if (!reserve(ids, rows) || !reserve(current, elements) || !reserve(other, elements) ||
+            !reserve(bank_first, elements) || !reserve(bank_last, elements) ||
+            !reserve(attn_inputs, 3 * tile) || !reserve(rank, 3 * page * kRank) ||
+            !reserve(logits, static_cast<std::size_t>(logit_rows) * 200058) ||
+            // Five BF16 slots of `rows` hidden values each; the reserve counts
+            // float-sized elements for the footprint report, so this
+            // over-counts, which is the safe direction.
+            (!speculation || !reserve(taps, static_cast<std::size_t>(rows) * kHidden * 5U)) ||
+            !reserve(ffn_history, static_cast<std::size_t>(ffn_stride) * kAttentionVisits) ||
+            !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
+            !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
+            !reserve(m.down, routes * kHidden)) return false;
+        for (auto& block : blocks) if (!reserve(block, elements)) return false;
+        // Only the visit-major page path uses these; without a span the
+        // chunked path's footprint and arena are exactly what they were.
+        if (span > 0 && (!reserve(ffn_input, elements) || !reserve(attn_out, tile))) return false;
+        return reserve(row_sequence, kAttentionDecodeRows) && reserve(seq_positions, sequences) &&
+               reserve(table, kTableEntries) && reserve(hybrid_table, kTableEntries) &&
+               reserve(selected, routes) && reserve(resident, kTableEntries) &&
+               reserve(seq, 1) && reserve(groups, kMoeExperts) && reserve(route_list, routes) &&
+               reserve(cpu, 1 + kMoeMaxRoutes) && reserve(failed, 1);
+    }
+
+    template<typename T>
+    bool alloc(T*& out, std::size_t count, std::string& error) {
+        vram.push_back(nullptr);
+        if (!ok(cudaMalloc(&vram.back(), count * sizeof(T)), "allocate device buffer", error)) return false;
+        out = static_cast<T*>(vram.back());
+        totals.vram_bytes += count * sizeof(T);
+        return true;
+    }
+
+    bool event(cudaEvent_t& out, std::string& error) {
+        events.push_back(nullptr);
+        if (!ok(cudaEventCreate(&events.back()), "allocate timing event", error)) return false;
+        out = events.back();
+        return true;
+    }
+    bool mark(cudaEvent_t e, std::string& error) const {
+        return !profiling || ok(cudaEventRecord(e, stream), "record timing event", error);
+    }
+    bool sum(double& ms, cudaEvent_t a, cudaEvent_t b, std::string& error) const {
+        float duration{};
+        if (!ok(cudaEventElapsedTime(&duration, a, b), "read timing events", error)) return false;
+        ms += duration;
+        return true;
+    }
+
+    bool upload_table(std::string& error) {
+        table_dirty = false;
+        return ok(cudaMemcpyAsync(table, table_host, kTableEntries * sizeof(MoeExpert), cudaMemcpyHostToDevice,
+                                  stream), "upload expert table", error) &&
+               ok(cudaMemcpyAsync(resident, resident_host, kTableEntries, cudaMemcpyHostToDevice, stream),
+                  "upload residency table", error);
+    }
+    bool copy(float* dst, const float* src, int n, std::string& error) const {
+        return ok(cudaMemcpyAsync(dst, src, static_cast<std::size_t>(n) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream), "copy residual stream", error);
+    }
+    bool trace(const ResidualTrace& cb, ResidualStage stage, int visit, int pos,
+               const float* data, int n, std::string& error) {
+        if (!cb) return true;
+        trace_buffer.resize(n);
+        if (!ok(cudaMemcpyAsync(trace_buffer.data(), data, trace_buffer.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream), "read residual trace", error) ||
+            !ok(cudaStreamSynchronize(stream), "wait for residual trace", error)) return false;
+        cb(stage, visit, pos, trace_buffer);
+        return true;
+    }
+    void mix(MixInputs src, const float* query, int rows, float* out, int tokens, float eps,
+             const float* norm_weight = nullptr) const {
+        MixProblems problems{};
+        problems.p[0] = {query, out};
+        mix_fused<<<dim3(tokens, rows, 1), kReduction, 0, stream>>>(src, problems, stride, eps, norm_weight);
+    }
+    void mix2(MixInputs src, const float* q0, float* out0, const float* q1, float* out1, int rows, int tokens,
+              float eps) const {
+        MixProblems problems{};
+        problems.p[0] = {q0, out0};
+        problems.p[1] = {q1, out1};
+        mix_fused<<<dim3(tokens, rows, 2), kReduction, 0, stream>>>(src, problems, stride, eps, nullptr);
+    }
+    void control3(const ControlProblems& problems, int count, int tokens, float eps) const {
+        controller_down_multi<<<dim3(tokens, kRank, count), kReduction, 0, stream>>>(problems, rank, tokens, eps);
+        controller_apply_multi<<<dim3(kHidden / (kReduction / 32), tokens, count), kReduction, 0, stream>>>(
+            problems, rank, tokens);
+    }
+    void control(const ControllerWeights& w, const float* x, const float* msg, float* out,
+                 int tokens, float eps) const {
+        ControlProblems c{};
+        c.p[0] = {x, msg, w.down, w.gain, w.forget, out};
+        control3(c, 1, tokens, eps);
+    }
+};
+
+RuntimeDevice::RuntimeDevice() = default;
+RuntimeDevice::~RuntimeDevice() = default;
+int RuntimeDevice::count() noexcept { return ggml_quant_device_count(); }
+
+bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error) {
+    int major{}, minor{};
+    if (!ggml_quant_device_initialize(options.device, major, minor, error)) return false;
+    std::size_t free_start{}, capacity{};
+    if (!ok(cudaMemGetInfo(&free_start, &capacity), "read VRAM capacity", error)) return false;
+    // Exact budget: the context (and its FP16 KV) is fixed by the request; only
+    // the prefill page may shrink. A page is admitted when, after attention's
+    // real allocation, the rest of the workspace, the spine weights and the
+    // configured reserve still fit. The remainder becomes the expert arena.
+    const auto reserve = static_cast<std::uint64_t>(options.vram_headroom_gib * 1073741824.0);
+    std::unique_ptr<State> s;
+    std::string attention_error;
+    for (auto page = options.chunk;; page /= 2) {
+        auto trial = options;
+        trial.chunk = page;
+        s = std::make_unique<State>(trial);
+        std::size_t free_before{}, free_after{};
+        s->attention = std::make_unique<Inkling2Attention>();
+        std::uint64_t workspace = 0;
+        s->workspace(page, [&](auto*&, std::size_t count) { workspace += count * sizeof(float); return true; });
+        if (ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error) &&
+            ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) &&
+            s->attention->initialize(static_cast<int>(options.context), static_cast<int>(page),
+                                     s->sequences, s->stream, attention_error, options.kv4) &&            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
+            // workspace() counts float-sized elements; the few int/pointer-width
+            // buffers are no larger than 4 bytes per element, except the table.
+            workspace += kTableEntries * (sizeof(MoeExpert) - sizeof(float));
+            if (free_after >= spine_bytes + workspace + reserve) {
+                s->totals.vram_bytes = free_before - free_after;
+                s->totals.attention_bytes = free_before - free_after;
+                // The eight full-attention visits' ring: kKvHeads * 128 halves
+                // per token, or the four-bit vector when the compressed cache
+                // is on.
+                const std::uint64_t full_rows = 8ULL * options.context;
+                s->totals.full_kv_bytes = options.kv4
+                    ? 2U * full_rows * kAttentionKvHeads * kKv4VectorBytes
+                    : full_rows * (kAttentionKvHeads * kAttentionHeadSize) * 2 * sizeof(std::uint16_t);
+                options.chunk = page;
+                break;
+            }
+            attention_error = "spine, scratch and reserve do not fit";
+        }
+        if (page <= 1) {
+            error = "Inkling 2: context " + std::to_string(options.context) + " does not fit in " +
+                    std::to_string(free_start >> 20) + " MiB of free VRAM with " +
+                    std::to_string(spine_bytes >> 20) + " MiB spine weights and a " +
+                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error +
+                    "); lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
+            return false;
+        }
+        s.reset();
+    }
+    s->totals.prefill_chunk_tokens = options.chunk;
+    s->positions.assign(static_cast<std::size_t>(s->sequences), 0U);
+    if (!s->workspace(options.chunk, [&](auto*& ptr, std::size_t count) { return s->alloc(ptr, count, error); }))
+        return false;
+    s->totals.workspace_bytes = s->totals.vram_bytes - s->totals.attention_bytes;
+    s->moe.ids = s->route_log;
+    s->grouped = options.grouped_prefill;
+    const std::size_t routes = static_cast<std::size_t>(s->rows) * kMoeTop;
+    if (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
+            "allocate residency table", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
+            "allocate status word", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->logits_host),
+                          static_cast<std::size_t>(s->logit_rows) * 200058 * sizeof(float),
+                          cudaHostAllocDefault),
+            "allocate logits staging", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->routes_host), kAttentionVisits * routes * sizeof(int),
+                          cudaHostAllocDefault), "allocate route staging", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->box), sizeof(CpuMailbox), cudaHostAllocMapped),
+            "allocate CPU mailbox", error) ||
+        !ok(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->box_device), s->box, 0), "map CPU mailbox", error) ||
+        !ok(cudaMemset(s->seq, 0, sizeof(unsigned)), "clear mailbox sequence", error) ||
+        !ok(cudaMemset(s->failed, 0, sizeof(int)), "clear status word", error) ||
+        !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->table_host), kTableEntries * sizeof(MoeExpert),
+                          cudaHostAllocDefault), "allocate expert table", error) ||
+        !ok(cudaStreamCreateWithFlags(&s->copy_stream, cudaStreamNonBlocking), "create copy stream", error) ||
+        !ok(cudaEventCreateWithFlags(&s->copy_done, cudaEventDisableTiming), "create copy event", error) ||
+        !ok(cudaEventCreateWithFlags(&s->table_ready, cudaEventDisableTiming), "create table event", error)) {
+        return false;
+    }
+    if (s->profiling) {
+        if (!s->event(s->begin, error) || !s->event(s->end, error)) return false;
+        for (auto& ev : s->visit_events) {
+            if (!s->event(ev.attention_begin, error) || !s->event(ev.attention_end, error) ||
+                !s->event(ev.moe_begin, error) || !s->event(ev.project_begin, error) ||
+                !s->event(ev.project_end, error) || !s->event(ev.moe_end, error) ||
+                !s->event(ev.gather_begin, error) || !s->event(ev.visit_begin, error)) return false;
+        }
+    }
+    state_ = std::move(s);
+    return reset(error);
+}
+
+void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool mapped, std::string& error,
+                                bool expert) {
+    auto& s = *state_;
+    if (mapped) {
+        s.pinned.push_back(nullptr);
+        if (!ok(cudaHostAlloc(&s.pinned.back(), bytes, cudaHostAllocMapped), "allocate mapped experts", error)) return nullptr;
+        void* address{};
+        if (!ok(cudaHostGetDevicePointer(&address, s.pinned.back(), 0), "map expert address", error)) return nullptr;
+        std::memcpy(s.pinned.back(), source, bytes);
+        (expert ? s.totals.pinned_expert_bytes : s.totals.pinned_other_bytes) += bytes;
+        return address;
+    }
+    std::byte* dest{};
+    if (!s.alloc(dest, bytes, error) ||
+        !ok(cudaMemcpy(dest, source, bytes, cudaMemcpyHostToDevice), "upload weight", error)) return nullptr;
+    s.totals.spine_bytes += bytes;
+    return dest;
+}
+
+bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOptions& options,
+                                     std::array<std::size_t, 2>& slots, std::string& error) {
+    auto& s = *state_;
+    slots = {0, 0};
+    s.mapped.assign(kTableEntries, MoeExpert{});
+    s.active.assign(kTableEntries, 0);
+    std::array<std::size_t, 2> traffic{};
+    for (int p = 0; p < kLayers; ++p) {
+        const auto& l = w.layer[p];
+        const int cls = l.experts.format == MoeExpertFormat::Nvfp4 ? 0 : 1;
+        std::vector<float> gu(kMoeExperts, 1.0F), dn(kMoeExperts, 1.0F);
+        if (cls == 0 && (!ok(cudaMemcpy(gu.data(), l.experts.gate_up_scales, sizeof(float) * kMoeExperts,
+                                        cudaMemcpyDeviceToHost), "read expert scales", error) ||
+                         !ok(cudaMemcpy(dn.data(), l.experts.down_scales, sizeof(float) * kMoeExperts,
+                                        cudaMemcpyDeviceToHost), "read expert scales", error))) return false;
+        const auto record = l.gate_up_bytes + l.down_bytes;
+        if (s.record_bytes[cls] != 0 && s.record_bytes[cls] != record) {
+            error = "Inkling 2: expert record sizes differ within a format";
+            return false;
+        }
+        s.record_bytes[cls] = record;
+        int visits = 0;
+        for (const int phys : w.physical) visits += phys == p;
+        traffic[cls] += static_cast<std::size_t>(visits) * record;
+        for (int e = 0; e < kMoeExperts; ++e) {
+            s.mapped[p * kMoeExperts + e] = {static_cast<const std::byte*>(l.experts.gate_up) + e * l.gate_up_bytes,
+                                             static_cast<const std::byte*>(l.experts.down) + e * l.down_bytes,
+                                             gu[e], dn[e]};
+        }
+    }
+    std::copy(s.mapped.begin(), s.mapped.end(), s.table_host);
+    std::memset(s.resident_host, 0, kTableEntries);
+    std::memset(s.box, 0, sizeof(CpuMailbox));
+    s.table_dirty = true;
+    std::size_t free{}, capacity{};
+    if (!ok(cudaMemGetInfo(&free, &capacity), "read free VRAM", error)) return false;
+    const double headroom = options.vram_headroom_gib * 1073741824.0;
+    double budget = static_cast<double>(free) - headroom;
+    if (options.expert_cache_gib >= 0.0) budget = std::min(budget, options.expert_cache_gib * 1073741824.0);
+    if (budget < 0.0) budget = 0.0;
+    // Split by each class's share of a token's expert bytes.
+    const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
+    std::array<std::size_t, 2> want{
+        static_cast<std::size_t>(budget * (1.0 - share1) / static_cast<double>(s.record_bytes[0])),
+        static_cast<std::size_t>(budget * share1 / static_cast<double>(s.record_bytes[1]))};
+    for (int cls = 0; cls < 2; ++cls) {
+        want[cls] = std::min<std::size_t>(want[cls], static_cast<std::size_t>(kTableEntries));
+        // Allocate in chunks so a fragmented heap still yields most slots.
+        constexpr std::size_t kChunkSlots = 32;
+        for (std::size_t done = 0; done < want[cls];) {
+            const auto n = std::min(kChunkSlots, want[cls] - done);
+            std::byte* base{};
+            if (cudaMalloc(&base, n * s.record_bytes[cls]) != cudaSuccess) {
+                (void)cudaGetLastError();
+                break;
+            }
+            s.vram.push_back(base);
+            s.totals.vram_bytes += n * s.record_bytes[cl

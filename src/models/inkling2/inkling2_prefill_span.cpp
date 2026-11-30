@@ -19,7 +19,7 @@ constexpr int kDyn = kAttentionKvHeads * 4;
 constexpr int kTable = kAttentionExtent + 1;
 constexpr int kSplitStride = kAttentionHeadSize + 2;          // 130
 constexpr int kMaxSplits = 1024 / kAttentionKvHeads;          // 128
-constexpr int kHistoryFloats = 3 * (2 * kKv + kEmb);          // per visit
+constexpr int kHistoryFloats = kAttentionHistorySlots * (2 * kKv + kEmb);  // per visit
 
 // Expert storage. Every Mini expert record is one gate/up matrix plus one
 // down matrix; the block's format decides the per-value byte counts.

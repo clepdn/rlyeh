@@ -21,7 +21,9 @@ int main(int argc, char** argv) {
             std::cout << "SKIP " << test.name << ": " << skip.what() << '\n';
         } catch (const std::exception& error) {
             ++failures;
-            std::cerr << "FAIL " << test.name << ": " << error.what() << '\n';
+            const std::string_view what = error.what();
+            std::cerr << "FAIL " << test.name << ": "
+                      << (what.empty() ? "<no message: a failing call did not set one>" : what) << '\n';
         } catch (...) {
             ++failures;
             std::cerr << "FAIL " << test.name << ": unknown exception\n";

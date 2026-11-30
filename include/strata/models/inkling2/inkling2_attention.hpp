@@ -21,6 +21,12 @@ inline constexpr int kAttentionMaxSequences = 64;
 // sequence, and the Q8_0 projections keep the decode accumulating order only
 // up to eight rows (the batched matvec specializations).
 inline constexpr int kAttentionDecodeRows = 8;
+// Short-conv history slots per channel, a ring indexed by the absolute position
+// (docs/models/inkling2-mtp.md, "State rollback"). Wider than a verify's row
+// count plus the three positions a convolution reads back, so the rows a
+// speculative rewind rejects cannot displace the taps the next forward reads;
+// a power of two keeps the index a mask.
+inline constexpr int kAttentionHistorySlots = 16;
 
 // Device pointers to native GGUF payloads of ONE physical block. Norm weights
 // are shared (same pointer) across Q/K/V on SWA layers. Dynamic taps are null
@@ -76,12 +82,32 @@ struct AttentionTrace {
     int cache_slots{};
     // This visit's FP32 short-conv history after the call, [2*1024 + 2304, 3].
     const float* history{};
+    // Sparse paging: the pages this call attended, ascending, as device
+    // int[kAttentionDecodeRows x kKvHeads x kSparseMaxTopPages]; null when the
+    // visit ran dense. page_count is how many of each KV head's entries are set,
+    // and the pages are kSparsePageTokens (64) tokens each.
+    const int* pages{};
+    int page_count{};
 };
 
 // One-token forwards use fused decode kernels (Optimized) or the original
 // launch sequence (Reference, kept for bit-exact equivalence tests). Both
 // produce bit-identical outputs, traces, KV and history.
 enum class AttentionDecodePath { Optimized, Reference };
+
+// Opt-in sparse paging of the eight full-attention visits at decode
+// (docs/models/inkling2-sparse.md): a decode token attends the pages of each
+// full visit whose sketch matches its query (plus a sink page and a recent
+// window) instead of the whole context, while the 40 sliding visits, prompt
+// prefill and the Reference path stay exact. Default off: with it off nothing
+// below allocates or runs.
+struct AttentionSparseConfig {
+    bool enabled{false};
+    // Selected pages per decode row and KV head, the always-on sink and recent
+    // pages included. 0 selects kSparseTopPages (125); the limit is
+    // kSparseMaxTopPages (256), the most one page merge carries.
+    int top_pages{};
+};
 
 // Mini, one device/stream, holding a fixed number of independent sequences.
 // Owns KV (exact FP16, or four-bit for the full visits when asked) and FP32
@@ -103,16 +129,20 @@ public:
     // stream is a cudaStream_t, or nullptr for the default stream. This
     // overload holds one sequence. With kv4 the eight full-attention visits
     // keep their ring as four-bit rotated groups (inkling2_kv4.hpp) instead of
-    // FP16; the default keeps every visit exact.
+    // FP16; the default keeps every visit exact. `sparse` (default off) pages
+    // the eight full-attention visits at decode.
     [[nodiscard]] bool initialize(int context, int max_chunk, void* stream, std::string& error,
-                                  bool kv4 = false);
+                                  bool kv4 = false, const AttentionSparseConfig& sparse = {});
     // As above, with room for `sequences` independent sequences (1 to
     // kAttentionMaxSequences). Each sequence owns its KV rings, short-conv
     // histories and position counters, so KV memory and the cost of reset()
     // scale with this number. Sequence 0 stores exactly what the one-sequence
-    // overload stores. The kv4 flag applies to every sequence.
+    // overload stores. The kv4 flag applies to every sequence, and `sparse`
+    // pages the eight full-attention visits at decode (see
+    // AttentionSparseConfig); it is refused, not ignored, for a context whose
+    // page count exceeds the selection kernel's limit.
     [[nodiscard]] bool initialize(int context, int max_chunk, int sequences, void* stream, std::string& error,
-                                  bool kv4 = false);
+                                  bool kv4 = false, const AttentionSparseConfig& sparse = {});
     // Reset the positions and short-conv histories of every sequence.
     [[nodiscard]] bool reset(std::string& error);
     // Reset one sequence, leaving every other sequence's state untouched.
@@ -131,10 +161,16 @@ public:
     // sequence and point into that sequence's own KV ring and history.
     // Async: keep buffers alive and synchronize the stream to check completion.
     // If a launch fails after enqueueing work, reset before reusing the state.
+    // `exact_rows` makes a multi-token call partition its keys the way a
+    // one-token call at each row's own position would (the split shape of
+    // `position + tokens - 1` with one query) and never take the tensor-core
+    // tile, so every row keeps the bits a one-token forward of that row
+    // produces. The speculative verify sets it; prefill does not, because its
+    // rows are not compared against one-token forwards.
     [[nodiscard]] bool forward(int visit, int position, int tokens,
                                const AttentionWeights& weights, AttentionInputs inputs,
                                float* output, std::string& error, AttentionTrace* trace = nullptr,
-                               int sequence = 0);
+                               int sequence = 0, bool exact_rows = false);
 
     // One visit, one token per sequence: row i is the next token of
     // sequences[i] at positions[i], which must equal that sequence's next
@@ -168,11 +204,42 @@ public:
     // 1.6 GiB. A sliding-window visit is a ring whose live slots are the whole
     // ring, so those are copied whole. state_bytes(position) is the exact size
     // for a sequence at `position`, and save/restore require that size.
+    // Move one sequence's position counters back to `position`, which must be at
+    // most where it stands. Everything else the object carries across tokens is
+    // addressed by position (the KV rings and the short-conv ring slots), so the
+    // rows past `position` are never read again and the next forward overwrites
+    // them; nothing else has to be undone. This is what lets a speculative
+    // verify that consumes more positions than it keeps rewind to its accepted
+    // prefix. The counters are advanced by forward()/forward_decode() only.
+    [[nodiscard]] bool rewind(int sequence, int position, std::string& error);
+
     [[nodiscard]] std::size_t state_bytes(int sequence, int position) const noexcept;
     [[nodiscard]] bool save_state(std::span<std::byte> out, int sequence, int position,
                                   std::string& error) const;
     [[nodiscard]] bool restore_state(std::span<const std::byte> in, int sequence, int position,
                                      std::string& error);
+
+    // --- KV cartridges (docs/models/inkling2-cartridges.md) ----------------
+    // A cartridge is the state of a span written in the cartridge layout of
+    // inkling2_cartridge.hpp (full-visit rows for the span, the sliding visits'
+    // last min(tokens, 1024) rows ordered oldest first, and the short-conv
+    // history), and a mount writes it back at any position. The layout is
+    // chunk-free on purpose: the device ring has min(context, 1024 + chunk - 1)
+    // slots and the chunk is admitted per machine, so a slot-ordered window
+    // would not be portable.
+    [[nodiscard]] bool kv4() const noexcept;
+    // Bytes of cartridge_state_bytes(tokens, {kv4, rings}) for this object.
+    [[nodiscard]] std::size_t cartridge_bytes(int tokens, bool rings) const noexcept;
+    // Writes the span that ends at this sequence's position: `prefix` tokens
+    // were consumed before it, `tokens` are the span. Every visit must be at
+    // prefix + tokens.
+    [[nodiscard]] bool save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                      bool rings, std::string& error) const;
+    // Places a `tokens`-long cartridge span at position `at` (the sequence must
+    // be there). Rows the cartridges does not carry -- a rows-only window -- are
+    // left as the prefix left them, so the caller must prefill the window back.
+    [[nodiscard]] bool mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                       bool rings, std::string& error);
 
 private:
     struct State;

@@ -74,3 +74,51 @@ TEST_CASE("expert frequency: invalid policies and layers are rejected") {
     const std::vector<ExpertLayerSpec> bad{{8U, 2U, 3U, 1U}};
     REQUIRE(!cache.configure(bad, slots).ok());
 }
+
+TEST_CASE("expert frequency: reserved slots leave the plan and come back empty and warm") {
+    const std::vector<ExpertLayerSpec> layers{{8U, 2U, 0U, 1U}};
+    const std::array<std::size_t, 1> slots{4U};
+    strata::ExpertFrequencyCache cache;
+    REQUIRE(cache.configure(layers, slots, {1.0, 1.0, 0.0}).ok());
+    for (std::uint32_t e = 0; e < 4U; ++e) cache.observe(0, e, 10.0 - e);
+    std::vector<strata::ExpertPromotion> out;
+    REQUIRE(cache.plan(4, out) == 4U);
+    REQUIRE(cache.resident(0) == 4U);
+
+    // Two slots are handed back: their residents are reported and stop being
+    // resident, the scores of every expert stay.
+    std::array<std::size_t, 1> want{2U};
+    std::vector<strata::ExpertSlotRelease> released;
+    REQUIRE(cache.reserve_slots(want, released) == 2U);
+    REQUIRE(released.size() == 2U);
+    REQUIRE(cache.usable_slots(0) == 2U);
+    REQUIRE(cache.resident(0) == 2U);
+    for (const auto& r : released) {
+        REQUIRE(r.layer == 0);
+        REQUIRE(cache.slot_of(r.layer, r.expert) == -1);
+    }
+    REQUIRE(cache.score(0, released.front().expert) > 0.0);
+
+    // Nothing can be promoted while they are reserved: the plan has no slots
+    // left and no resident is at risk.
+    out.clear();
+    REQUIRE(cache.plan(8, out) == 0U);
+
+    // Giving them back makes them available empty, not to their old owners.
+    cache.release_slots();
+    REQUIRE(cache.usable_slots(0) == 4U);
+    out.clear();
+    REQUIRE(cache.plan(8, out) == 2U);
+    REQUIRE(out[0].victim_layer == -1);
+    REQUIRE(out[1].victim_layer == -1);
+    REQUIRE(cache.resident(0) == 4U);
+
+    // Reserving more than is held clamps instead of over-releasing.
+    std::array<std::size_t, 1> too_many{99U};
+    released.clear();
+    REQUIRE(cache.reserve_slots(too_many, released) == 4U);
+    REQUIRE(cache.usable_slots(0) == 0U);
+    REQUIRE(released.size() == 4U);
+    cache.release_slots();
+    REQUIRE(cache.usable_slots(0) == 4U);
+}

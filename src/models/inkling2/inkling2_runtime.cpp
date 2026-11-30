@@ -3,6 +3,7 @@
 #include "inkling2_cpu_workers.hpp"
 #include "inkling2_runtime_device.hpp"
 #include "strata/models/inkling2/inkling2_prefill_span.hpp"
+#include "strata/models/inkling2/inkling2_sparse.hpp"
 #include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
 
@@ -114,8 +115,20 @@ std::uint64_t spine_bytes(const Inkling2Checkpoint& checkpoint) {
     return bytes;
 }
 
-// Bind validated roles once. The experts and embeddings are mapped pinned
-// host memory; scales and routers are on the GPU.
+// Every routed expert record, as stored: the number the all-VRAM admission
+// compares against the card (docs/models/inkling2.md).
+std::uint64_t expert_bytes(const Inkling2Checkpoint& checkpoint) {
+    std::uint64_t bytes = 0;
+    for (const auto& tensor : checkpoint.tensors) {
+        if (weight_tier(tensor.name) == WeightTier::Expert) bytes += tensor.bytes;
+    }
+    return bytes;
+}
+
+// Bind validated roles once. The embeddings are mapped pinned host memory and
+// the scales and routers live on the GPU; the expert records are mapped pinned
+// memory too unless the device admitted all-VRAM mode, in which case save_weight
+// streams them into VRAM and keeps no host copy.
 bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
                   const ReadOnlyMap& map, RuntimeWeights& weights, std::string& error) {
     const auto& c = checkpoint.config;
@@ -241,6 +254,18 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
         value = static_cast<std::uint32_t>(v);
         return true;
     };
+    // A string, not a number: the guidance is `0`, `adaptive` or `fixed:<w>`.
+    auto loopcd = [&] {
+        const char* text = std::getenv("STRATA_INKLING2_LOOPCD");
+        if (text == nullptr) return true;
+        auto spec = parse_loopcd_spec(text);
+        if (!spec.ok()) {
+            error = "STRATA_INKLING2_LOOPCD: " + spec.errors.front();
+            return false;
+        }
+        o.loopcd = spec.value;
+        return true;
+    };
     return number("STRATA_INKLING2_VRAM_HEADROOM_GIB", o.vram_headroom_gib, 0.0, 64.0) &&
            number("STRATA_INKLING2_EXPERT_CACHE_GIB", o.expert_cache_gib, -1.0, 1024.0) &&
            count("STRATA_INKLING2_PROMOTE_DECODE", o.decode_promotions, 4096) &&
@@ -248,10 +273,27 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
            number("STRATA_INKLING2_SNAPSHOT_GIB", o.snapshot_gib, 0.0, 64.0) &&
+           [&] {
+               const char* text = std::getenv("STRATA_INKLING2_VRAM_EXPERTS");
+               if (!text || !*text) return true;
+               if (parse_vram_expert_mode(text, o.vram_experts)) return true;
+               error = std::string("STRATA_INKLING2_VRAM_EXPERTS must be auto, on or off, not '") +
+                       text + "'";
+               return false;
+           }() &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
+           flag("STRATA_INKLING2_TC_EXPERTS", o.tensor_core_experts) &&
+           number("STRATA_INKLING2_STAGING_GIB", o.staging_gib, 0.0, 64.0) &&
+           count("STRATA_INKLING2_LEND_TAILS", o.lend_page_tails, 4294967295.0) &&
+           count("STRATA_INKLING2_STAGE_SYNC", o.stage_sync, 1) &&
+           flag("STRATA_INKLING2_PROFILE", o.profile) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
-           flag("STRATA_INKLING2_KV4", o.kv4);
+           count("STRATA_INKLING2_SPARSE_TOPK", o.sparse_top_pages, kSparseMaxTopPages) &&
+           flag("STRATA_INKLING2_KV4", o.kv4) &&
+           flag("STRATA_INKLING2_SPARSE", o.sparse) && loopcd() &&
+           flag("STRATA_INKLING2_SPEC", o.speculation) &&
+           flag("STRATA_INKLING2_SPEC_EXACT", o.spec_exact);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {
@@ -281,6 +323,65 @@ struct Inkling2Runtime::State {
     std::uint64_t expert_vram_uses{};
     std::vector<double> token_weight;
     double residency_ms{};
+    // The arena slots a prefill page borrows as its staging ring, and whether it
+    // holds the borrow now. The cache hands over the highest-indexed slots of
+    // each record class for the page and takes them back -- empty, still scored --
+    // for decode, so decode sees the arena it would have with staging off.
+    std::array<std::size_t, 2> staged_slots{};
+    bool staged_now{};
+    std::vector<ExpertSlotRelease> released;
+    bool begin_staging(std::string& error) {
+        auto& s = *this;
+        if (s.staged_now || s.staged_slots[0] + s.staged_slots[1] == 0) return true;
+        // A promotion copy in flight may be writing a slot the ring is about to
+        // take: land it and let its activation happen before the slots change
+        // hands, or the activation would resurrect a resident in the ring.
+        bool idle{};
+        if (!s.device.wait_promotions(error) || !s.device.promotions_idle(idle, error)) return false;
+        if (!idle) {
+            error = "Inkling 2: expert copies still in flight before a staging page";
+            return false;
+        }
+        s.released.clear();
+        const std::array<std::size_t, 2> counts{s.staged_slots[0], s.staged_slots[1]};
+        s.cache.reserve_slots(counts, s.released);
+        if (!s.device.drop_slots(s.released, error) || !s.device.begin_staging(error)) return false;
+        s.staged_now = true;
+        return true;
+    }
+    // Hand the borrow back. `refill` plans a promotion wave into the slots that
+    // were just released: they come back empty, and a decode step promotes only
+    // eight records per token, so without this a prompt would leave the arena it
+    // lent out half empty for dozens of tokens. The copies go on the device's
+    // copy stream, so they land under the first decode steps.
+    bool end_staging(bool refill, std::string& error) {
+        if (!staged_now) return true;
+        staged_now = false;
+        device.end_staging();
+        cache.release_slots();
+        if (!refill || released.empty()) return true;
+        // Land the last page's promotions first: promote() refuses to start while
+        // copies are in flight, and the refill is worth the few milliseconds.
+        bool idle{};
+        if (!device.wait_promotions(error) || !device.promotions_idle(idle, error) || !idle) return true;
+        promotions.clear();
+        cache.plan(released.size(), promotions);
+        released.clear();
+        if (!device.promote(weights, promotions, error)) return false;
+        // Land them before the caller's first decode step: a decode step only
+        // promotes eight records per token, so a prompt that walked away with the
+        // arena warm would lose the first dozens of tokens to mapped reads (the
+        // CPU workers in the hybrid path). Two hundred milliseconds of prompt
+        // latency buys that back.
+        if (!device.wait_promotions(error) || !device.promotions_idle(idle, error)) return false;
+        return true;
+    }
+    void end_staging() noexcept {
+        if (!staged_now) return;
+        staged_now = false;
+        device.end_staging();
+        cache.release_slots();
+    }
     // Count the chunk's routed uses, then plan the next promotions if the
     // previous batch has landed. Residency only changes between forwards.
     // `budget` is how many expert records this step may plan to promote.
@@ -304,6 +405,9 @@ struct Inkling2Runtime::State {
                 s.expert_vram_uses += s.device.vram_resident(p, e) ? 1U : 0U;
             }
         }
+        // All-VRAM: the uses above are the whole residency story. Nothing can
+        // be promoted, and the cache has no capacity to plan into.
+        if (s.vram_experts) return true;
         bool idle{};
         if (!s.device.promotions_idle(idle, error)) return false;
         if (!idle) return true;
@@ -312,15 +416,26 @@ struct Inkling2Runtime::State {
         return s.device.promote(s.weights, s.promotions, error);
     }
 
+    // The DSpark drafter (speculation only): owns its weights, its context K/V
+    // and the verify step's scratch.
+    std::unique_ptr<MtpDevice> drafter;
     // Per slot (RuntimeOptions::sequences): [slots][vocab] logits, the position
     // each slot has consumed, and whether a slot's logits row belongs to it. A
     // reset or a restore makes that slot's logits stale and logits(slot) hides
     // them. batch_logits stages one decode_batch step's rows before they are
     // scattered into `logits`.
     std::vector<float> logits;
+    bool vram_experts{};  // the whole record set lives in VRAM (no cache, no workers)
     std::vector<float> batch_logits;
+    // LoopCD: the reference logits and guidance weight of each slot's last
+    // forward, so first_loop_logits(slot) answers without a second device call.
+    std::vector<float> loopcd_logits;
+    std::vector<float> loopcd_weights;
     std::vector<std::uint32_t> slot_position;
     std::vector<char> slot_logits_valid;
+    std::size_t tap_rows{};
+    // Rows the last forward wrote to the tap buffer (a page, a verify's width).
+    std::size_t last_tap_rows{};
     bool failed{};
 };
 
@@ -350,8 +465,32 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     auto state = std::make_unique<State>();
     state->options = options;
     state->options.chunk = std::min(options.chunk, options.context);
+    // Each step records its name in `stage`, and a failure that set no message
+    // of its own is reported *as* its stage. The name deliberately does not go
+    // into `error` while the step runs: several steps treat a non-empty `error`
+    // as "a previous call already failed" (load_weights skips every save once it
+    // is set), so seeding it made the step that reads it fail by construction.
     std::string error;
-    if (!apply_environment(state->options, error)) return failure(std::move(error));
+    std::string stage = "environment";
+    auto step = [&stage](const char* name) { stage = name; };
+    auto fail = [&error, &stage]() {
+        if (error.empty()) error = "Inkling 2 initialize: " + stage;
+        return failure(std::move(error));
+    };
+    if (!apply_environment(state->options, error)) return fail();
+    // A staged prefill page amortizes the records it copies over the page, so a
+    // page is what staging wants: with staging on and no page asked for, use
+    // 4,096 tokens (the page every measurement in
+    // docs/models/inkling2-moe-tensor-core.md used), clamped to a whole number of
+    // chunks inside the context. Asked-for spans are left alone, including one
+    // pinned to the chunk ("no page"); speculation keeps its own shape.
+    if (state->options.prefill_span == 0 && state->options.staging_gib > 0.0 && state->options.chunk > 1 &&
+        state->options.context >= 2048 && !state->options.speculation) {
+        const auto chunk = state->options.chunk;
+        auto page = std::min<std::uint32_t>(4096U, state->options.context);
+        page -= page % chunk;
+        if (page > chunk) state->options.prefill_span = page;
+    }
     // The visit-major page must be whole chunks; see
     // docs/models/inkling2-prefill-span.md. Checked against the requested chunk
     // first, so a bad shape fails before any VRAM is allocated.
@@ -360,12 +499,77 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     if (!requested.ok()) return {requested.errors};
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
-    if (!map.open(gguf, checkpoint.value.file_size, error) ||
-        !state->device.initialize(state->options, spine_bytes(checkpoint.value), error) ||
-        !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
-        !state->device.configure_experts(state->weights, state->options, slots, error)) {
-        return failure(std::move(error));
+    // Speculation comes first: its refusals, its drafter file, and the device
+    // bytes the drafter will take. The drafter is created after the spine and
+    // before the expert arena, so those bytes have to be out of the arena's and
+    // out of all-VRAM mode's budget *before* the device admits a page -- and the
+    // load itself has to wait for the target head the drafter borrows.
+    if (state->options.speculation) {
+        if (state->options.prefill_span != 0) {
+            return failure("Inkling 2: speculation needs the chunked prefill path; unset "
+                           "STRATA_INKLING2_PREFILL_SPAN or turn --speculative off");
+        }
+        // Staging is on by default; speculation simply turns the default off.
+        // Only a staging budget the caller asked for by name is a conflict.
+        if (state->options.staging_gib > 0.0) {
+            const char* asked = std::getenv("STRATA_INKLING2_STAGING_GIB");
+            if (!asked || !*asked) state->options.staging_gib = 0.0;
+        }
+        if (state->options.staging_gib > 0.0) {
+            return failure("Inkling 2: speculation needs the chunked prefill path, so there is no "
+                           "staged page to loan it; unset STRATA_INKLING2_STAGING_GIB or turn --speculative off");
+        }
+        if (state->options.sparse) {
+            return failure("Inkling 2: speculative decoding cannot use the sparse full-attention paging "
+                           "(STRATA_INKLING2_SPARSE): a verify's rows must read the pages a one-token "
+                           "forward reads, which paging does not guarantee; turn one off");
+        }
+        if (state->options.loopcd.enabled()) {
+            return failure("Inkling 2: speculative decoding cannot carry LoopCD guidance (--loopcd): "
+                           "the guidance reweights the logits a draft is accepted against, so the "
+                           "verify would not compare like with like; turn one off");
+        }
+        const char* env = std::getenv("STRATA_INKLING2_MTP");
+        if (state->options.mtp_path.empty() && env != nullptr && *env != '\0') state->options.mtp_path = env;
+        if (state->options.mtp_path.empty()) {
+            return failure("Inkling 2: speculation needs the drafter file (STRATA_INKLING2_MTP)");
+        }
+        state->options.reserved_bytes = mtp_device_bytes_estimate(state->options.context);
     }
+    step("open the checkpoint");
+    if (!map.open(gguf, checkpoint.value.file_size, error)) return fail();
+    step("allocate the device buffers");
+    if (!state->device.initialize(state->options, spine_bytes(checkpoint.value),
+                                  expert_bytes(checkpoint.value), error)) return fail();
+    step("load the weights");
+    if (!load_weights(state->device, checkpoint.value, map, state->weights, error)) return fail();
+    if (state->options.speculation) {
+        auto drafter_file = load_mtp_checkpoint(state->options.mtp_path);
+        if (!drafter_file.ok()) return {drafter_file.errors};
+        state->drafter = std::make_unique<MtpDevice>();
+        std::string drafter_error;
+        if (!state->drafter->initialize(drafter_file.value, state->weights.output, state->weights.vocab,
+                                        static_cast<int>(state->options.context), state->device.stream(),
+                                        drafter_error)) {
+            return failure("Inkling 2 drafter: " + drafter_error);
+        }
+        // The arena and all-VRAM were sized against the estimate; a drafter that
+        // outgrew it has taken bytes the placement counted as free.
+        if (state->drafter->vram_bytes() > state->options.reserved_bytes) {
+            return failure("Inkling 2 drafter: " +
+                           std::to_string(state->drafter->vram_bytes() >> 20) +
+                           " MiB of device memory, more than the " +
+                           std::to_string(state->options.reserved_bytes >> 20) +
+                           " MiB reserved for it before the expert placement was decided");
+        }
+    }
+
+    // The expert arena is whatever VRAM is left once everything the runtime
+    // must keep is allocated, so the drafter above has to exist before the arena
+    // is sized: its weights come out of the arena, not out of the reserve.
+    step("configure the expert arena");
+    if (!state->device.configure_experts(state->weights, state->options, slots, error)) return fail();
+
     // The VRAM budget may have shrunk the chunk, so the page is re-derived from
     // the chunk the device actually admitted. Halving keeps a whole number of
     // chunks whole; a span that no longer divides is clamped down rather than
@@ -382,10 +586,20 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     } else {
         state->plan = requested.value;
     }
+    // The whole record set in VRAM needs no cache, no promotion and no CPU
+    // workers: every expert is resident from the first forward, and a record
+    // address is a device pointer the host cannot read.
+    state->vram_experts = state->device.vram_experts();
+    if (state->vram_experts) state->options.cpu_threads = 0;
+    state->staged_slots = state->device.staged_slots();
     const auto layers = expert_layers(state->weights);
+    step("configure the residency plan");
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
-        !configured.ok()) return configured;
-    if (state->options.preload_experts && slots[0] + slots[1] > 0) {
+        !configured.ok()) {
+        if (configured.errors.empty()) configured.errors.emplace_back("Inkling 2 initialize: " + stage);
+        return configured;
+    }
+    if (!state->vram_experts && state->options.preload_experts && slots[0] + slots[1] > 0) {
         // Startup prior: a looped layer is read once per pass, so fill the
         // arena with whole layers in order of passes per token. The tiny
         // weight lets the first real uses override it.
@@ -399,7 +613,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         bool idle{};
         if (!state->device.promote(state->weights, state->promotions, error) ||
             !state->device.wait_promotions(error) || !state->device.promotions_idle(idle, error)) {
-            return failure(std::move(error));
+            return fail();
         }
         state->cache.clear_stats();
     }
@@ -408,15 +622,22 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         for (const auto& l : state->weights.layer) formats.push_back(l.experts.format);
         if (!state->workers.start(static_cast<int>(state->options.cpu_threads), state->device.mailbox(),
                                   state->device.mapped_experts(), formats, state->weights.beta,
-                                  state->weights.linear_beta, error)) return failure(std::move(error));
+                                  state->weights.linear_beta, error)) return fail();
         state->device.set_hybrid(true);
     }
     state->options.sequences = std::max<std::uint32_t>(1U, state->options.sequences);
     const auto slots_count = static_cast<std::size_t>(state->options.sequences);
     state->logits.assign(slots_count * c.vocab_size_unpadded, 0.0F);
+    if (state->options.loopcd.enabled()) {
+        state->loopcd_logits.assign(slots_count * c.vocab_size_unpadded, 0.0F);
+        state->loopcd_weights.assign(slots_count, 0.0F);
+    }
     state->batch_logits.assign(static_cast<std::size_t>(kAttentionDecodeRows) * c.vocab_size_unpadded, 0.0F);
     state->slot_position.assign(slots_count, 0U);
     state->slot_logits_valid.assign(slots_count, 0);
+    // The tap buffer of a speculation runtime holds one row per position of the
+    // page (or chunk) the device admitted.
+    state->tap_rows = state->options.speculation ? static_cast<std::size_t>(state->plan.page()) : 0U;
     state_ = std::move(state);
     return {};
 }
@@ -484,6 +705,19 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
     auto slot_logits = [&] {
         return std::span<float>(s.logits.data() + static_cast<std::size_t>(slot) * vocab, vocab);
     };
+    // A prompt borrows the arena's top slots for its staging ring for the whole
+    // call; anything else (a decode token) gives them back first, so decode
+    // always runs against the full arena.
+    std::string stage_error;
+    struct StagingPage {
+        State& s;
+        ~StagingPage() { s.end_staging(); }
+    } staging{s};
+    if (tokens.size() > 1) {
+        if (!s.begin_staging(stage_error)) return failure(std::move(stage_error));
+    } else {
+        s.end_staging();
+    }
     while (!tokens.empty()) {
         // The visit-major page is the chunk when no span was asked for, so this
         // is the runtime's chunked path unless STRATA_INKLING2_PREFILL_SPAN set
@@ -493,7 +727,10 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
         const auto logits = n == tokens.size() ? slot_logits() : std::span<float>{};
         std::string error;
         const bool visit_major = s.plan.visit_major() && n > 1;
-        if (n == 1 && s.workers.running()) {
+        // A one-token step and a short chunk (a speculative verify) both hand
+        // their non-resident expert routes to the CPU workers, so both need them
+        // awake; a wider prefill chunk does not.
+        if (s.workers.running() && n <= static_cast<std::size_t>(kAttentionDecodeRows)) {
             Resume resume(s.workers);
             if (!s.device.forward_sequence(s.weights, slot, static_cast<int>(position), tokens.first(n), logits,
                                            trace, error)) {
@@ -518,9 +755,21 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
         }
         s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
         position += static_cast<std::uint32_t>(n);
+        s.last_tap_rows = n;
         s.slot_logits_valid[static_cast<std::size_t>(slot)] = !logits.empty();
+        if (!logits.empty() && s.options.loopcd.enabled()) {
+            const auto reference = s.device.first_loop_logits(1);
+            if (reference.size() == vocab) {
+                std::copy(reference.begin(), reference.end(),
+                          s.loopcd_logits.begin() + static_cast<std::ptrdiff_t>(slot) * static_cast<std::ptrdiff_t>(vocab));
+                s.loopcd_weights[static_cast<std::size_t>(slot)] = s.device.loopcd_weights(1).front();
+            }
+        }
         tokens = tokens.subspan(n);
     }
+    // The prompt is done with the arena's top slots: give them back and refill
+    // them before decode.
+    if (!s.end_staging(true, stage_error)) return failure(std::move(stage_error));
     s.failed = false;
     return {};
 }
@@ -549,6 +798,9 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
         }
         positions[i] = static_cast<int>(s.slot_position[static_cast<std::size_t>(slot_rows[i])]);
     }
+    // A decode step runs against the whole arena: a prefill page's staging
+    // borrow ends here if it was still held.
+    s.end_staging();
     const auto vocab = static_cast<std::size_t>(s.weights.vocab);
     const auto rows = std::span<float>(s.batch_logits).first(slot_rows.size() * vocab);
     std::string error;
@@ -577,10 +829,92 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
     for (std::size_t i = 0; i < slot_rows.size(); ++i) {
         const auto slot = static_cast<std::size_t>(slot_rows[i]);
         std::copy_n(rows.data() + i * vocab, vocab, s.logits.data() + slot * vocab);
+        if (s.options.loopcd.enabled()) {
+            const auto reference = s.device.first_loop_logits(static_cast<int>(slot_rows.size()));
+            if (reference.size() == slot_rows.size() * vocab) {
+                std::copy_n(reference.begin() + static_cast<std::ptrdiff_t>(i) * static_cast<std::ptrdiff_t>(vocab),
+                            vocab, s.loopcd_logits.begin() + static_cast<std::ptrdiff_t>(slot) * static_cast<std::ptrdiff_t>(vocab));
+                s.loopcd_weights[slot] = s.device.loopcd_weights(static_cast<int>(slot_rows.size()))[i];
+            }
+        }
         s.slot_position[slot] += 1U;
         s.slot_logits_valid[slot] = 1;
     }
     s.failed = false;
+    return {};
+}
+
+ValidationResult Inkling2Runtime::verify(std::span<const std::uint32_t> tokens,
+                                         std::span<float> logits) {
+    return verify(0, tokens, logits);
+}
+
+ValidationResult Inkling2Runtime::verify(int slot, std::span<const std::uint32_t> tokens,
+                                         std::span<float> logits) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    auto& position = s.slot_position[static_cast<std::size_t>(slot)];
+    const auto vocab = static_cast<std::size_t>(s.weights.vocab);
+    if (tokens.size() < 2 || tokens.size() > static_cast<std::size_t>(kAttentionDecodeRows) ||
+        logits.size() != tokens.size() * vocab) {
+        return failure("Inkling 2: verify takes 2 to " + std::to_string(kAttentionDecodeRows) +
+                       " tokens and one vocabulary row per token");
+    }
+    if (tokens.size() > s.options.context - position) {
+        return failure("Inkling 2: verify exceeds context capacity");
+    }
+    for (const auto id : tokens) {
+        if (id >= static_cast<std::uint32_t>(s.weights.vocab)) {
+            return failure("Inkling 2: invalid token ID " + std::to_string(id));
+        }
+    }
+    struct Resume {
+        CpuExpertWorkers& w;
+        explicit Resume(CpuExpertWorkers& workers) : w(workers) { if (w.running()) w.resume(); }
+        ~Resume() { if (w.running()) w.pause(); }
+    };
+    s.failed = true;
+    std::string error;
+    const bool ok = s.workers.running()
+        ? [&] {
+              Resume resume(s.workers);
+              return s.device.forward_verify(s.weights, slot, static_cast<int>(position), tokens, logits, error);
+          }()
+        : s.device.forward_verify(s.weights, slot, static_cast<int>(position), tokens, logits, error);
+    if (!ok) return failure(std::move(error));
+    // A verify is a decode step whatever its row count: promote at the decode
+    // budget, exactly as a one-token append does.
+    const auto residency_start = std::chrono::steady_clock::now();
+    if (!s.update_residency(s.options.decode_promotions, error)) return failure(std::move(error));
+    s.residency_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - residency_start).count();
+    position += static_cast<std::uint32_t>(tokens.size());
+    s.last_tap_rows = tokens.size();
+    std::copy_n(logits.data() + (tokens.size() - 1) * vocab, vocab,
+                s.logits.data() + static_cast<std::size_t>(slot) * vocab);
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 1;
+    s.failed = false;
+    return {};
+}
+
+ValidationResult Inkling2Runtime::rewind(std::uint32_t position, std::span<const float> logits) {
+    return rewind(0, position, logits);
+}
+
+ValidationResult Inkling2Runtime::rewind(int slot, std::uint32_t position,
+                                         std::span<const float> logits) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    const auto vocab = static_cast<std::size_t>(s.weights.vocab);
+    if (logits.size() != vocab) return failure("Inkling 2: rewind takes one vocabulary row of logits");
+    std::string error;
+    if (!s.device.rewind(slot, static_cast<int>(position), error)) return failure(std::move(error));
+    s.slot_position[static_cast<std::size_t>(slot)] = position;
+    std::copy_n(logits.data(), vocab, s.logits.data() + static_cast<std::size_t>(slot) * vocab);
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 1;
     return {};
 }
 
@@ -636,6 +970,91 @@ ValidationResult Inkling2Runtime::restore_sequence(int slot, std::span<const std
     return {};
 }
 
+MtpDevice* Inkling2Runtime::drafter() noexcept { return state_ ? state_->drafter.get() : nullptr; }
+
+const std::uint16_t* Inkling2Runtime::taps() const noexcept {
+    return state_ ? state_->device.taps() : nullptr;
+}
+
+std::size_t Inkling2Runtime::tap_rows() const noexcept {
+    // The tap buffer's row count is the device's page row count, which is what
+    // TapRows reports: one row per position of the last forward's chunk.
+    return state_ ? state_->tap_rows : 0U;
+}
+
+std::size_t Inkling2Runtime::tap_stride() const noexcept {
+    return state_ ? state_->tap_rows * static_cast<std::size_t>(kMtpHidden) : 0U;
+}
+
+std::size_t Inkling2Runtime::tap_last_rows() const noexcept {
+    return state_ ? state_->last_tap_rows : 0U;
+}
+
+ValidationResult Inkling2Runtime::embed_anchor(std::uint32_t token, std::uint16_t* out) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    std::string error;
+    if (!state_->device.embed_token(state_->weights, token, out, error)) return failure(std::move(error));
+    return {};
+}
+
+std::uint64_t Inkling2Runtime::cartridge_bytes(std::uint32_t tokens, bool rings) const noexcept {
+    if (!state_ || tokens == 0U) return 0U;
+    return state_->device.cartridge_bytes(static_cast<int>(tokens), rings);
+}
+
+ValidationResult Inkling2Runtime::save_cartridge(std::span<std::byte> out, std::uint32_t prefix,
+                                                 std::uint32_t tokens, bool rings) const {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    if (state_->failed) return failure("Inkling 2: reset required after CUDA execution error");
+    std::string error;
+    // const_cast: the device copy only reads the sequence, but it synchronizes
+    // the runtime's stream, which is not a const operation on it.
+    if (!const_cast<State&>(*state_).device.save_cartridge(
+            out, 0, static_cast<int>(prefix), static_cast<int>(tokens), rings, error)) {
+        return failure(std::move(error));
+    }
+    return {};
+}
+
+ValidationResult Inkling2Runtime::mount_cartridge(int slot, std::span<const std::byte> in,
+                                                  std::uint32_t tokens, std::uint32_t at) {
+    if (!state_) return failure("Inkling 2 runtime is not initialized");
+    auto& s = *state_;
+    if (slot < 0 || slot >= slots()) return failure("Inkling 2: slot index out of range");
+    if (s.failed) return failure("Inkling 2: reset required after CUDA execution error");
+    if (tokens == 0U ||
+        static_cast<std::uint64_t>(at) + tokens > static_cast<std::uint64_t>(s.options.context)) {
+        return failure("Inkling 2: a cartridge span does not fit the context");
+    }
+    if (s.slot_position[static_cast<std::size_t>(slot)] != at) {
+        return failure("Inkling 2: a cartridge mounts at the slot's current position");
+    }
+    // The buffer's size says whether the cartridge carries its sliding window
+    // and conv histories; anything else is refused rather than guessed at.
+    const auto with_rings = cartridge_bytes(tokens, true);
+    const auto rows_only = cartridge_bytes(tokens, false);
+    bool rings{};
+    if (in.size() == with_rings) {
+        rings = true;
+    } else if (in.size() == rows_only) {
+        rings = false;
+    } else {
+        return failure("Inkling 2: a cartridge buffer does not match its span "
+                       "(" + std::to_string(in.size()) + " bytes for " + std::to_string(tokens) + " tokens)");
+    }
+    s.failed = true;
+    std::string error;
+    if (!s.device.mount_cartridge(in, slot, static_cast<int>(tokens), static_cast<int>(at), rings, error)) {
+        return failure(std::move(error));
+    }
+    s.slot_position[static_cast<std::size_t>(slot)] = at + tokens;
+    // A mount computes no logits.
+    s.slot_logits_valid[static_cast<std::size_t>(slot)] = 0;
+    s.failed = false;
+    return {};
+}
+
 std::span<const float> Inkling2Runtime::logits() const noexcept { return logits(0); }
 
 std::span<const float> Inkling2Runtime::logits(int slot) const noexcept {
@@ -644,6 +1063,27 @@ std::span<const float> Inkling2Runtime::logits(int slot) const noexcept {
     if (state_->slot_position[index] == 0 || state_->slot_logits_valid[index] == 0) return {};
     const auto vocab = static_cast<std::size_t>(state_->weights.vocab);
     return std::span<const float>(state_->logits.data() + index * vocab, vocab);
+}
+
+std::span<const float> Inkling2Runtime::first_loop_logits(int slot) const noexcept {
+    if (!state_ || state_->failed || slot < 0 || slot >= slots()) return {};
+    const auto index = static_cast<std::size_t>(slot);
+    if (!state_->options.loopcd.enabled() || state_->loopcd_logits.empty() ||
+        state_->slot_position[index] == 0 || state_->slot_logits_valid[index] == 0) return {};
+    const auto vocab = static_cast<std::size_t>(state_->weights.vocab);
+    return std::span<const float>(state_->loopcd_logits.data() + index * vocab, vocab);
+}
+
+double Inkling2Runtime::loopcd_weight(int slot) const noexcept {
+    if (!state_ || slot < 0 || slot >= slots()) return 0.0;
+    const auto index = static_cast<std::size_t>(slot);
+    if (!state_->options.loopcd.enabled() || state_->loopcd_weights.empty()) return 0.0;
+    return state_->loopcd_weights[index];
+}
+
+const LoopcdSpec& Inkling2Runtime::loopcd() const noexcept {
+    static const LoopcdSpec off{};
+    return state_ ? state_->options.loopcd : off;
 }
 
 std::uint32_t Inkling2Runtime::position() const noexcept { return position(0); }
@@ -666,6 +1106,7 @@ RuntimeProfile Inkling2Runtime::profile() const noexcept {
     p.cpu_ms = cpu.busy_ms;
     p.residency_ms = state_->residency_ms;
     p.prefill_page_tokens = static_cast<std::uint32_t>(state_->plan.page());
+    if (state_->drafter) p.drafter_bytes = state_->drafter->vram_bytes();
     return p;
 }
 void Inkling2Runtime::clear_timings() noexcept {

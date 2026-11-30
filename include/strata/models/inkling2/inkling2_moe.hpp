@@ -13,6 +13,14 @@ inline constexpr int kMoeTop = 8;
 // (8), so the hybrid CPU-expert mailbox carries at most that many rows' routes.
 inline constexpr int kMoeMaxRoutes = 8 * kMoeTop;
 inline constexpr int kMoeConvTaps = 4;
+// FFN post-conv history slots per channel: a ring indexed by the absolute
+// position (docs/models/inkling2-mtp.md, "State rollback"). It must be wider
+// than the largest number of positions a speculative verify consumes past the
+// prefix it keeps (kAttentionDecodeRows = 8) plus the three positions a
+// convolution reads back, or the rejected rows would overwrite the taps the next
+// forward's convolution reads: 8 + 3 < 16, and a power of two keeps the index a
+// mask.
+inline constexpr int kMoeConvHistory = 16;
 inline constexpr int kMoeMaxBatch = 65535;
 
 enum class MoeExpertFormat { Nvfp4, Q5K_Q8_0 };
@@ -84,32 +92,39 @@ struct MoeTrace {
                                const MoeTrace& trace, void* stream, std::string& error);
 
 // conv_weight [hidden, 4], oldest -> newest (tap 3 = current token).
-// history [hidden, 3], oldest -> newest, zeroed for a new sequence. Supply a
-// DIFFERENT state per logical visit, even for visits sharing physical weights.
-// This can be the FFN channel slice at offset 3 * (2*1024 + 2304) in a shared
-// conv-state allocation. On return it stores the last 3 pre-conv inputs.
-// out [tokens, hidden] is AFTER convolution but BEFORE the caller's residual.
+// history [hidden, kMoeConvHistory], a ring indexed by the absolute position:
+// position q's pre-conv input lives in slot q & (kMoeConvHistory - 1), slots are
+// zero for a new sequence, and `position` is the position of the chunk's first
+// token. Nothing shifts, so a caller that rewinds the position counter (a
+// speculative verify that keeps fewer tokens than it consumed) leaves the state
+// exactly where the kept prefix left it. Supply a DIFFERENT state per logical
+// visit, even for visits sharing physical weights. This can be the FFN channel
+// slice at offset kMoeConvHistory * (2*1024 + 2304) in a shared conv-state
+// allocation. out [tokens, hidden] is AFTER convolution but BEFORE the caller's
+// residual.
 [[nodiscard]] bool moe_combine(const float* conv_weight, float* history, float* out, int tokens,
-                               const MoeWorkspace& workspace, const MoeTrace& trace,
+                               int position, const MoeWorkspace& workspace, const MoeTrace& trace,
                                void* stream, std::string& error);
 
 // Batched decode across sequences: the same arithmetic as moe_combine, with
 // per-sequence taps. Each row is one token of ITS OWN sequence (a continuous
-// batch step), so `history` is a [sequences][hidden][3] table of pre-conv inputs
-// and `row_sequence[row]` names the sequence that row belongs to; each sequence
-// appears at most once per call. A row loads and stores only its own sequence's
-// taps, so it produces the same bits it would as the only row of a batch of
-// one. `out` is [tokens, hidden], after convolution but before the caller's
+// batch step), so `history` is a [sequences][hidden][kMoeConvHistory] table of
+// ring-addressed pre-conv inputs and `row_sequence[row]` names the sequence that
+// row belongs to; each sequence appears at most once per call. A row reads its
+// sequence's position from `positions[sequence * position_stride]` and updates
+// only its own sequence's slots, so it produces the same bits it would as the
+// only row of a batch of one. `out` is [tokens, hidden], after convolution but before the caller's
 // residual. No trace outputs: this path exists for batching, and node-level
 // verification stays on moe_combine.
 [[nodiscard]] bool moe_combine_rows(const float* conv_weight, float* history,
-                                    const int* row_sequence, float* out, int tokens,
+                                    const int* row_sequence, const int* positions,
+                                    int position_stride, float* out, int tokens,
                                     const MoeWorkspace& workspace, void* stream,
                                     std::string& error);
 
 [[nodiscard]] bool moe_forward(const MoeRouterWeights& router, const MoeExpertAccess& experts,
                                const float* x, const float* conv_weight, float* history, float* out,
-                               int tokens, float beta, float linear_beta,
+                               int tokens, int position, float beta, float linear_beta,
                                const MoeWorkspace& workspace, const MoeTrace& trace,
                                void* stream, std::string& error);
 
@@ -128,11 +143,17 @@ struct MoeGroup {
 // pointer null are skipped; the other records follow the alignment/lifetime
 // requirements of moe_project.
 // Unlisted routes are left untouched. No allocation or synchronization.
+// `tensor_cores` picks the SM75 mma.sync variant of the two expert products
+// (FP16 operands, FP32 accumulate) when the device has tensor cores; the
+// default and every device without them take the CUDA-core kernels, which stay
+// the reference. Routing, group bookkeeping and the combine order are identical
+// either way; only the arithmetic inside one expert's products differs
+// (docs/models/inkling2-moe-tensor-core.md).
 [[nodiscard]] bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups,
                                        int group_count, int max_count, const int* route_list,
                                        const float* x, int tokens, float beta, float linear_beta,
                                        const MoeWorkspace& workspace, void* stream,
-                                       std::string& error);
+                                       std::string& error, bool tensor_cores = false);
 
 // Stable expert-major partition of the router's flat IDs. Device table and
 // groups both have kMoeExperts entries; ids and route_list have tokens*kMoeTop

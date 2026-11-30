@@ -63,19 +63,26 @@ __global__ void bf16_project(Bf16Job sink, Bf16Job k, Bf16Job v) {
     bf16_project_row(job, blockIdx.x * 4 + threadIdx.x / 32, blockIdx.y);
 }
 
-// The old state is immutable until all token blocks have read it. The range
-// [-3,-1] addresses that state's oldest-to-newest taps; >=0 is this chunk.
-__device__ float conv_sample(const float* x, const float* state, int channels, int t, int c) {
-    return t < 0 ? state[3 * c + 3 + t] : x[static_cast<std::size_t>(t) * channels + c];
+// The short-conv state is a ring of kHistorySlots slots per channel indexed by
+// the absolute position, not a shift register: position q's sample lives in
+// slot q & (kHistorySlots - 1), so a forward never slides the state and a
+// speculative verify that consumes more positions than it keeps rewinds by
+// moving the position counters alone. A slot reads zero until a position writes
+// it (reset zeroes the ring), which is what a sequence starting at 0 sees.
+__device__ float ring_sample(const float* x, const float* state, int channels, int q, int start, int c) {
+    if (q >= start) return x[static_cast<std::size_t>(q - start) * channels + c];
+    return state[static_cast<std::size_t>(c) * kHistorySlots + (q & (kHistorySlots - 1))];
 }
 
+// The convolution of position q: its own value and the three positions before
+// it, oldest tap weight first.
 __device__ float convolve(const float* x, const float* state, const float* taps,
-                          const float* dyn, int channels, int t, int c) {
+                          const float* dyn, int channels, int q, int start, int c) {
     float samples[4];
     float y = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        samples[i] = conv_sample(x, state, channels, t + i - 3, c);
+        samples[i] = ring_sample(x, state, channels, q + i - 3, start, c);
         y = fmaf(samples[i], taps[4 * c + i], y);
     }
     if (dyn) {
@@ -92,9 +99,9 @@ __device__ __forceinline__ void prepare_kv_head(const float* k0, const float* v0
                                                 int start, int slots, int head, int t, bool is_v) {
     const int c = head * kDim + threadIdx.x;
     const auto* dyn = is_v ? v_dyn : k_dyn;
-    const float a = convolve(is_v ? v0 : k0, history + (is_v ? 3 * kKv : 0),
+    const float a = convolve(is_v ? v0 : k0, history + (is_v ? kHistorySlots * kKv : 0),
                              is_v ? v_conv : k_conv,
-                             dyn ? dyn + t * kDyn + 4 * head : nullptr, kKv, t, c);
+                             dyn ? dyn + t * kDyn + 4 * head : nullptr, kKv, start + t, start, c);
     const float sum = block_sum_128(a * a);
     const float scale = is_v ? rsqrtf(sum / kDim + kEps)
                              : fminf(1.0F, kQkClip / (sqrtf(sum) + 1.0e-6F));
@@ -155,14 +162,10 @@ __global__ void prepare_q_bias(float* q, float* rel, const float* sink,
     prepare_q_head(q, rel, sink, q_clip, rel_clip, rel_bias, bias, start, full, blockIdx.x, blockIdx.y);
 }
 
-// One-token history update for a channel whose old taps this thread alone
-// has read: the same values save_history stores for tokens == 1.
-__device__ __forceinline__ void shift_history(float* state, float x) {
-    const float a = state[1];
-    const float b = state[2];
-    state[0] = a;
-    state[1] = b;
-    state[2] = x;
+// Ring write for position q: the slot nothing reads once the position has moved
+// past it (a token block reads only the three positions before its own).
+__device__ __forceinline__ void store_history(float* state, int q, float x) {
+    state[q & (kHistorySlots - 1)] = x;
 }
 
 // Decode: prepare_kv (blocks 0..15, K heads then V heads), prepare_q_bias
@@ -185,30 +188,32 @@ __global__ void decode_prepare(const float* k0, const float* v0, float* history,
     prepare_kv_head(k0, v0, history, k_conv, v_conv, k_dyn, v_dyn, k, v, keys, values,
                     start, slots, head, 0, is_v);
     const int c = head * kDim + threadIdx.x;
-    shift_history(history + (is_v ? 3 * kKv : 0) + 3 * c, (is_v ? v0 : k0)[c]);
+    store_history(history + (is_v ? kHistorySlots * kKv : 0) + kHistorySlots * c, start,
+                  (is_v ? v0 : k0)[c]);
 }
 
-__global__ void post_convolve(const float* x, const float* history, const float* taps, float* out) {
+__global__ void post_convolve(const float* x, const float* history, const float* taps, float* out,
+                              int start) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (c < kEmb) out[static_cast<std::size_t>(t) * kEmb + c] =
-        convolve(x, history + 6 * kKv, taps, nullptr, kEmb, t, c);
+        convolve(x, history + 2 * kHistorySlots * kKv, taps, nullptr, kEmb, start + t, start, c);
 }
 
+// Every position of the chunk stores its own sample, so the ring keeps every
+// position this chunk wrote -- including the ones a speculative rewind rejects,
+// which is why it is 16 slots wide (inkling2_attention.cu: kHistorySlots).
 __global__ void save_history(float* history, const float* k0, const float* v0,
-                             const float* post0, int tokens, int* position) {
+                             const float* post0, int tokens, int start, int* position) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i == 0) *position += tokens;
     if (i >= kConvChannels) return;
     const int c = i < 2 * kKv ? i % kKv : i - 2 * kKv;
     const int channels = i < 2 * kKv ? kKv : kEmb;
     const float* x = i < kKv ? k0 : i < 2 * kKv ? v0 : post0;
-    const float* old = history + 3 * (i - c);
-    float tail[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) tail[j] = conv_sample(x, old, channels, tokens + j - 3, c);
-#pragma unroll
-    for (int j = 0; j < 3; ++j) history[3 * i + j] = tail[j];
+    float* state = history + kHistorySlots * i;
+    for (int t = 0; t < tokens; ++t)
+        store_history(state, start + t, x[static_cast<std::size_t>(t) * channels + c]);
 }
 
 // Row -> sequence map of a batched decode step. It travels by value because a
@@ -252,22 +257,27 @@ __global__ void decode_prepare_rows(const float* k0, const float* v0, float* his
                     k + row_kv, v + row_kv, ring_keys, ring_values,
                     start, slots, head, 0, is_v);
     const int c = head * kDim + threadIdx.x;
-    shift_history(row_history + (is_v ? 3 * kKv : 0) + 3 * c, (is_v ? v0 + row_kv : k0 + row_kv)[c]);
+    store_history(row_history + (is_v ? kHistorySlots * kKv : 0) + kHistorySlots * c, start,
+                  (is_v ? v0 + row_kv : k0 + row_kv)[c]);
 }
 
 // decode_post for several rows; each row's first thread advances that row's
 // own sequence position, so every row advances exactly once.
+// Each row's position travels by value: the counters this kernel advances are
+// read by the next forward, and a block must not observe a half-advanced row.
 __global__ void decode_post_rows(const float* post0, float* history, const float* taps, float* out,
-                                 int* positions, DecodeRows rows, std::size_t history_stride) {
+                                 int* positions, DecodeRows rows, DecodeRows row_positions,
+                                 std::size_t history_stride) {
     const auto row = static_cast<std::size_t>(blockIdx.y);
     const auto sequence = static_cast<std::size_t>(rows.ids[blockIdx.y]);
+    const int start = row_positions.ids[blockIdx.y];
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     int* position = positions + sequence * kAttentionVisits;
     if (c == 0) ++*position;
     if (c >= kEmb) return;
-    float* state = history + sequence * history_stride + 6 * kKv;
-    out[row * kEmb + c] = convolve(post0 + row * kEmb, state, taps, nullptr, kEmb, 0, c);
-    shift_history(state + 3 * c, post0[row * kEmb + c]);
+    float* state = history + sequence * history_stride + 2 * kHistorySlots * kKv;
+    out[row * kEmb + c] = convolve(post0 + row * kEmb, state, taps, nullptr, kEmb, start, start, c);
+    store_history(state + kHistorySlots * c, start, post0[row * kEmb + c]);
 }
 
 
