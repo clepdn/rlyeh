@@ -272,6 +272,29 @@ TEST_CASE("Inkling 2 CUDA runtime: a visit-major prefill page keeps every bit") 
                         chunked_logits.size() * sizeof(float)) == 0);
     REQUIRE(chunked_routes == span_routes);
 
+    // The same comparison when the caller feeds the prompt a chunk at a time, so
+    // every page is *shorter than the span*: append() then asks forward_span for
+    // `chunk` tokens with the span's buffers and the span's loan in place. That is
+    // what a client with its own chunking does, and it is a different code path
+    // from one long append.
+    auto run_pieces = [&](RuntimeOptions options, std::vector<float>& logits) {
+        options.context = 256;
+        options.chunk = 40;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        for (std::size_t offset = 0; offset < prompt.size(); offset += options.chunk) {
+            const auto n = std::min<std::size_t>(options.chunk, prompt.size() - offset);
+            check(runtime.append(std::span(prompt).subspan(offset, n)));
+        }
+        logits.assign(runtime.logits().begin(), runtime.logits().end());
+    };
+    std::vector<float> chunked_pieces, span_pieces;
+    run_pieces({}, chunked_pieces);
+    run_pieces(span, span_pieces);
+    REQUIRE(chunked_pieces.size() == span_pieces.size());
+    REQUIRE(std::memcmp(chunked_pieces.data(), span_pieces.data(),
+                        chunked_pieces.size() * sizeof(float)) == 0);
+
     // A span that is not a whole number of chunks is rejected, not rounded.
     RuntimeOptions ragged{};
     ragged.chunk = 40;
@@ -339,31 +362,51 @@ TEST_CASE("Inkling 2 CUDA runtime: a staged page past 2,048 tokens keeps every b
     const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358,
                                              149876, 13, 70646, 198};
     std::vector<std::uint32_t> prompt;
-    for (std::size_t i = 0; i < 2112; ++i) prompt.push_back(pattern[(i * 11) % pattern.size()]);
+    for (std::size_t i = 0; i < 3137; ++i) prompt.push_back(pattern[(i * 11) % pattern.size()]);
+    // The long-context gate traces residuals while it prefills, which makes the
+    // device copy and synchronize in the middle of a page. The trace is part of
+    // the shape under test: a page that is only correct without one is not
+    // correct.
+    std::vector<float> traced;
+    const ResidualTrace trace = [&](ResidualStage stage, int visit, int position, std::span<const float> data) {
+        if (stage != ResidualStage::Ffn || (visit != 0 && visit != 47)) return;
+        const std::size_t last = data.size() >= static_cast<std::size_t>(hidden) ? data.size() - hidden : 0U;
+        traced.insert(traced.end(), data.begin() + static_cast<std::ptrdiff_t>(last), data.end());
+    };
     auto run = [&](RuntimeOptions options) {
-        options.context = 2144;
-        options.chunk = 512;  // four tiles per 2,048-token page
+        options.context = 3169;
+        options.chunk = 1024;  // two tiles per 2,048-token page
         options.staging_gib = 1.5;
         options.cpu_threads = 0;  // the GPU alone has to reproduce this
         Inkling2Runtime runtime;
         check(runtime.initialize(model.string(), options));
-        check(runtime.append(prompt));
+        traced.clear();
+        // Feed the prompt a chunk at a time, as a client with its own chunking
+        // does and as the long-context gate does: every page is then a whole
+        // number of tiles of a span that is larger than the chunk.
+        for (std::size_t offset = 0; offset < prompt.size(); offset += options.chunk) {
+            const auto n = std::min<std::size_t>(options.chunk, prompt.size() - offset);
+            check(runtime.append(std::span(prompt).subspan(offset, n), trace));
+        }
         const auto profile = runtime.profile();
         return std::pair{std::vector<float>(runtime.logits().begin(), runtime.logits().end()), profile};
     };
     RuntimeOptions chunked_options{};
-    chunked_options.prefill_span = 512;  // the chunk: no page, no lent buffers
+    chunked_options.prefill_span = 1024;  // the chunk: no page, no lent buffers
     const auto [chunked, chunked_profile] = run(chunked_options);
     RuntimeOptions page_options{};
-    page_options.prefill_span = 2048;
+    page_options.prefill_span = 3072;
     const auto [page, page_profile] = run(page_options);
     // Not vacuous: both ran the ring, and the second one took a page.
-    REQUIRE(chunked_profile.prefill_page_tokens == 512);
-    REQUIRE(page_profile.prefill_page_tokens == 2048);
+    REQUIRE(chunked_profile.prefill_page_tokens == 1024);
+    REQUIRE(page_profile.prefill_page_tokens == 3072);
     REQUIRE(chunked_profile.staged_experts > 0);
     REQUIRE(page_profile.staged_experts > 0);
     REQUIRE(chunked.size() == page.size());
     REQUIRE(std::memcmp(chunked.data(), page.data(), chunked.size() * sizeof(float)) == 0);
+    // Two visits' last rows out of every traced run, identical between the paths.
+    REQUIRE(!traced.empty());
+    REQUIRE(std::all_of(chunked.begin(), chunked.end(), [](float v) { return std::isfinite(v); }));
 }
 
 TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {

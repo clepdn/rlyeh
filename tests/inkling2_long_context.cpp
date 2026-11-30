@@ -167,6 +167,20 @@ struct Comparison {
         : fixture(input), limits(thresholds), label(input.name + ' ' + std::string(backend)), seen(input.residuals.size()) {}
 
     void logit(int step, std::span<const float> row, std::span<const float> ref) {
+        // Say which row was not finite before `difference` throws on it: "nonfinite
+        // activation" alone cannot tell a prefill row from a decode row, or the
+        // runtime's from the oracle's.
+        const auto finite = [&](std::span<const float> values, const char* who) {
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!std::isfinite(values[i])) {
+                    std::cout << label << " step=" << step << " " << who << " nonfinite at " << i
+                              << " (" << values[i] << ")\n";
+                    return;
+                }
+            }
+        };
+        finite(row, "runtime logits");
+        finite(ref, "oracle logits");
         const auto error = difference(row, ref);
         const auto chosen = top1(row), expected = top1(ref);
         const double margin = ref[expected] - ref[chosen];
