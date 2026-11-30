@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/models/inkling2/inkling2_vram_experts.hpp"
 #include "strata/platform/result.hpp"
 
 #include <cstdint>
@@ -71,6 +72,13 @@ struct RuntimeOptions {
     // 0 selects the runtime's default (kSparseTopPages, 125); the limit is
     // kSparseMaxTopPages (256), which trades decode time for context coverage.
     std::uint32_t sparse_top_pages{0};
+    // Where the routed expert records live (STRATA_INKLING2_VRAM_EXPERTS).
+    // Auto, the default, puts the whole record set in VRAM when the card holds
+    // it beside the reserve and otherwise keeps the mapped pinned copy plus the
+    // VRAM arena every earlier build had. All-VRAM mode pins no experts, keeps
+    // every expert resident from the first forward and turns the CPU workers
+    // off, because their record addresses would be device pointers.
+    VramExpertMode vram_experts{VramExpertMode::Auto};
 };
 
 struct RuntimeProfile {
@@ -93,6 +101,10 @@ struct RuntimeProfile {
     std::uint32_t prefill_page_tokens{};
     std::uint64_t pinned_expert_bytes{};
     std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
+    // Routed expert records that live in VRAM instead of a pinned host copy
+    // (all-VRAM mode; 0 when the mapped pinned copy is in use). These are part
+    // of expert_cache_bytes below and are resident from the first forward.
+    std::uint64_t vram_expert_bytes{};
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
     std::uint64_t expert_cache_slots{};
     std::uint64_t expert_uses{};          // routed (visit, token, rank) uses

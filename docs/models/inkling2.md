@@ -67,6 +67,35 @@ validation procedure, and it defaults off pending a measurement on SM75+.
 Both paths preserve selection, FP32 expert arithmetic and combine order.
 There is no expert substitution or reduced-precision activation mode.
 
+### All-VRAM expert placement
+
+When the card holds the whole record set beside the spine, the reserve and the
+workspace, the experts do not need a host copy at all: `STRATA_INKLING2_VRAM_EXPERTS`
+(`RuntimeOptions::vram_experts`, default `auto`) streams the 13.76 GiB of expert
+records from the mmapped checkpoint into their final VRAM address in bounded
+64 MiB chunks at load and keeps no mapped pinned copy. Every expert is then
+resident from the first forward, the residency table is filled at load, there is
+nothing to promote and the CPU workers are switched off (they read record
+addresses through host pointers). The logits are bit-identical either way: the
+synthetic device test
+`Inkling 2 device: all-VRAM expert placement is bit-identical and pins nothing`
+runs the same 24-block model through both layouts and compares the bits.
+
+`auto` decides from the numbers, not from the card's name: free VRAM after
+attention's allocation must cover the spine, the workspace, the reserve and
+every expert record. On a 22 GB card it turns on; on an 8 GiB card it stays off
+and the mapped pinned copy plus the VRAM arena is exactly what earlier builds
+did, so nothing changes for a card the record set does not fit. `on` makes the
+load fail with the shortfall instead of falling back; `off` forces the pinned
+copy even when the records would fit.
+
+The reason this matters for serving is that the pinned copy is host RAM: four
+replicas on four GPUs is 55 GiB of pinned memory, which is most of a rented
+box's headroom, and it buys nothing once the records fit in VRAM. With `auto`
+on a 22 GB card, such a deployment pins only the token embedding table
+(0.46 GiB per replica). See [deploy/vast](../../deploy/vast) for the 4x RTX
+2080 Ti kit.
+
 ### Cross-request prefix reuse
 
 The one sequence a runtime owns survives between requests. A request whose
@@ -155,6 +184,7 @@ reserved device memory and pinned expert weights.
 | `STRATA_INKLING2_CACHE_DECAY` | `0.99` | Score multiplier per token. Set to `1` to count all uses equally. |
 | `STRATA_INKLING2_SNAPSHOT_GIB` | `2` | Host budget for one prompt-boundary snapshot of the live sequence state. `0` disables cross-request reuse by snapshot (exact extension still applies); a prompt whose state exceeds it is prefilled in full. |
 | `STRATA_INKLING2_CPU_THREADS` | `8` | CPU expert worker count (`0`–`64`). `0` serves all decode misses on the GPU through mapped RAM. |
+| `STRATA_INKLING2_CPU_BACKEND` | `auto` | CPU expert projection backend. `auto` picks AVX-512, then AVX2, then the scalar reference; `scalar`, `avx2` or `avx512` forces one (an unsupported choice falls back to the next best available). All three produce bit-identical results. |
 | `STRATA_INKLING2_GROUPED_PREFILL` | `1` | `0` uses the slower per-route projection for prefill, for comparison. |
 | `STRATA_INKLING2_PREFILL_SPAN` | `0` | Visit-major prompt prefill page in tokens: a whole number of `--prefill-page-tokens` chunks runs every visit over the whole page before the next visit, so one host expert read serves the page instead of one chunk. `0` keeps the chunked path; the logits are identical either way. See [prefill spans](inkling2-prefill-span.md). |
 | `STRATA_INKLING2_KV4` | `0` | `1` keeps the eight full-attention visits' KV as four-bit rotated groups instead of FP16. See below. |
@@ -182,6 +212,7 @@ the dense path. It works with `STRATA_INKLING2_KV4=1` (the compressed rows are
 already rotated, so their sketch needs no extra transform) and with the batched
 decode rows, and it is refused rather than silently ignored above a 262144-token
 context. Default off.
+| `STRATA_INKLING2_VRAM_EXPERTS` | `auto` | `auto` puts the whole expert record set in VRAM (and drops the mapped pinned copy) when it fits beside the spine, the workspace and the reserve; `on` requires that and fails the load otherwise; `off` keeps the pinned copy and the VRAM arena. See [all-VRAM expert placement](#all-vram-expert-placement). |
 
 ### Compressed full-attention KV (opt-in)
 

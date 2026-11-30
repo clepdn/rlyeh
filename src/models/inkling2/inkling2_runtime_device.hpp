@@ -84,7 +84,12 @@ public:
     RuntimeDevice& operator=(const RuntimeDevice&) = delete;
 
     [[nodiscard]] static int count() noexcept;
-    [[nodiscard]] bool initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error);
+    // `spine_bytes` are the native non-expert weights, `expert_bytes` every
+    // routed expert record. Both come from the validated checkpoint before
+    // anything is uploaded, which is what lets the admission loop decide whether
+    // the whole expert set fits in VRAM (RuntimeOptions::vram_experts).
+    [[nodiscard]] bool initialize(RuntimeOptions& options, std::uint64_t spine_bytes,
+                                  std::uint64_t expert_bytes, std::string& error);
     // Weight bytes stay in their original GGUF representation. S5 reads the
     // host allocations through CUDA's mapped addresses, not a staging tier.
     [[nodiscard]] void* save_weight(const void* source, std::size_t bytes, bool mapped,
@@ -110,6 +115,10 @@ public:
     [[nodiscard]] bool wait_promotions(std::string& error);
     // Whether (layer, expert) is currently read from VRAM.
     [[nodiscard]] bool vram_resident(int layer, int expert) const noexcept;
+    // Whether the whole expert record set lives in VRAM (all-VRAM mode), in
+    // which case every expert is resident, there are no slots to promote into
+    // and the CPU workers must stay off.
+    [[nodiscard]] bool vram_experts() const noexcept;
     [[nodiscard]] bool reset(std::string& error);
     // Reset one sequence of a multi-sequence device (RuntimeOptions::sequences),
     // leaving every other sequence's KV rings, short-conv histories and position

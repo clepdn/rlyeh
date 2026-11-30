@@ -226,6 +226,8 @@ struct RuntimeDevice::State {
     float* logits_host{};   // pinned staging for the forward's outputs
     int* routes_host{};
     bool hybrid{};
+    // All-VRAM mode: the record set itself is the resident copy.
+    bool vram_experts{};
     MoeExpert* selected{};
     std::vector<MoeExpert> mapped;
     std::array<std::vector<std::byte*>, 2> slot_base;
@@ -364,7 +366,8 @@ RuntimeDevice::RuntimeDevice() = default;
 RuntimeDevice::~RuntimeDevice() = default;
 int RuntimeDevice::count() noexcept { return ggml_quant_device_count(); }
 
-bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error) {
+bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes,
+                               std::uint64_t expert_bytes, std::string& error) {
     int major{}, minor{};
     if (!ggml_quant_device_initialize(options.device, major, minor, error)) return false;
     std::size_t free_start{}, capacity{};
@@ -393,7 +396,15 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
             // workspace() counts float-sized elements; the few int/pointer-width
             // buffers are no larger than 4 bytes per element, except the table.
             workspace += kTableEntries * (sizeof(MoeExpert) - sizeof(float));
-            if (free_after >= spine_bytes + workspace + reserve) {
+            // All-VRAM is a placement decision, not a cache policy: it needs
+            // room for every record beside the spine, the workspace and the
+            // reserve, and it costs the page nothing, because a smaller page
+            // only hands the arena's VRAM to the records. Auto keeps the old
+            // admission exactly when the records do not fit.
+            const VramExpertPlan plan = plan_vram_experts(
+                {options.vram_experts, free_after, spine_bytes, workspace, reserve, expert_bytes});
+            if (plan.base_fits && (options.vram_experts != VramExpertMode::On || plan.records_fit)) {
+                s->vram_experts = plan.enabled;
                 s->totals.vram_bytes = free_before - free_after;
                 s->totals.attention_bytes = free_before - free_after;
                 // The eight full-attention visits' ring: kKvHeads * 128 halves
@@ -406,14 +417,20 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
                 options.chunk = page;
                 break;
             }
-            attention_error = "spine, scratch and reserve do not fit";
+            attention_error = plan.base_fits
+                ? "the whole expert set must fit beside the spine, scratch and reserve"
+                : "spine, scratch and reserve do not fit";
         }
         if (page <= 1) {
             error = "Inkling 2: context " + std::to_string(options.context) + " does not fit in " +
                     std::to_string(free_start >> 20) + " MiB of free VRAM with " +
                     std::to_string(spine_bytes >> 20) + " MiB spine weights and a " +
-                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error +
-                    "); lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
+                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error + ")" +
+                    (options.vram_experts == VramExpertMode::On
+                         ? "; STRATA_INKLING2_VRAM_EXPERTS=on needs room for all " +
+                               std::to_string(expert_bytes >> 20) + " MiB of expert records"
+                         : std::string()) +
+                    "; lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
             return false;
         }
         s.reset();
@@ -465,6 +482,26 @@ void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool map
                                 bool expert) {
     auto& s = *state_;
     if (mapped) {
+        if (expert && s.vram_experts) {
+            // All-VRAM: stream the records from the mmapped checkpoint into
+            // their final VRAM address in bounded chunks. No pinned copy is
+            // made, so the resident set is the only copy and there is nothing
+            // to promote later; N replicas then pin nothing.
+            std::byte* dest{};
+            if (!s.alloc(dest, bytes, error)) return nullptr;
+            const auto chunk = static_cast<std::size_t>(
+                std::min<std::uint64_t>(kExpertUploadChunkBytes, static_cast<std::uint64_t>(bytes)));
+            const auto* src = static_cast<const std::byte*>(source);
+            for (std::size_t off = 0; off < bytes; off += chunk) {
+                const auto n = std::min(chunk, bytes - off);
+                if (!ok(cudaMemcpyAsync(dest + off, src + off, n, cudaMemcpyHostToDevice, s.stream),
+                        "upload expert records", error)) return nullptr;
+            }
+            if (!ok(cudaStreamSynchronize(s.stream), "wait for expert records", error)) return nullptr;
+            s.totals.vram_expert_bytes += bytes;
+            s.totals.expert_cache_bytes += bytes;
+            return dest;
+        }
         s.pinned.push_back(nullptr);
         if (!ok(cudaHostAlloc(&s.pinned.back(), bytes, cudaHostAllocMapped), "allocate mapped experts", error)) return nullptr;
         void* address{};
@@ -514,17 +551,41 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
     std::memset(s.resident_host, 0, kTableEntries);
     std::memset(s.box, 0, sizeof(CpuMailbox));
     s.table_dirty = true;
+    if (s.vram_experts) {
+        // The records are already at their final VRAM addresses, so the table
+        // points at them and every expert is resident from the first forward.
+        // There is no arena and no slot: the whole record set is the resident
+        // copy, and promote() refuses a plan over it. The CPU workers stay off
+        // (the runtime clears cpu_threads), because these are device pointers.
+        std::memset(s.resident_host, 1, kTableEntries);
+        std::fill(s.active.begin(), s.active.end(), 1);
+        s.totals.expert_cache_slots = 0;
+        s.totals.expert_cache_bytes = s.totals.vram_expert_bytes;
+        std::size_t free{}, capacity{};
+        if (!ok(cudaMemGetInfo(&free, &capacity), "read remaining VRAM", error)) return false;
+        s.totals.free_vram_bytes = free;
+        return true;
+    }
     std::size_t free{}, capacity{};
     if (!ok(cudaMemGetInfo(&free, &capacity), "read free VRAM", error)) return false;
     const double headroom = options.vram_headroom_gib * 1073741824.0;
     double budget = static_cast<double>(free) - headroom;
     if (options.expert_cache_gib >= 0.0) budget = std::min(budget, options.expert_cache_gib * 1073741824.0);
     if (budget < 0.0) budget = 0.0;
-    // Split by each class's share of a token's expert bytes.
-    const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
-    std::array<std::size_t, 2> want{
-        static_cast<std::size_t>(budget * (1.0 - share1) / static_cast<double>(s.record_bytes[0])),
-        static_cast<std::size_t>(budget * share1 / static_cast<double>(s.record_bytes[1]))};
+    // Split by each class's share of a token's expert bytes. A class no layer
+    // uses has no record size (`traffic` and `record_bytes` are both zero), and
+    // dividing by it used to produce a NaN whose cast to size_t is a huge count:
+    // a model stored entirely in one format then asked for a full arena of
+    // zero-byte slots in the other class. Give it none.
+    std::array<std::size_t, 2> want{};
+    if (traffic[0] + traffic[1] != 0) {
+        const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
+        for (int cls = 0; cls < 2; ++cls) {
+            if (s.record_bytes[cls] == 0 || traffic[cls] == 0) continue;
+            const double share = cls == 1 ? share1 : 1.0 - share1;
+            want[cls] = static_cast<std::size_t>(budget * share / static_cast<double>(s.record_bytes[cls]));
+        }
+    }
     for (int cls = 0; cls < 2; ++cls) {
         want[cls] = std::min<std::size_t>(want[cls], static_cast<std::size_t>(kTableEntries));
         // Allocate in chunks so a fragmented heap still yields most slots.
@@ -574,6 +635,11 @@ bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
 bool RuntimeDevice::promote(const RuntimeWeights& w, std::span<const ExpertPromotion> promotions,
                             std::string& error) {
     auto& s = *state_;
+    if (s.vram_experts) {
+        if (promotions.empty()) return true;
+        error = "Inkling 2: the whole expert set is already in VRAM; there is nothing to promote";
+        return false;
+    }
     if (promotions.empty()) return true;
     if (s.copying) {
         error = "Inkling 2: expert promotion while copies are in flight";
@@ -619,6 +685,8 @@ bool RuntimeDevice::wait_promotions(std::string& error) {
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return state_->box; }
 std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return state_->mapped; }
 void RuntimeDevice::set_hybrid(bool enabled) noexcept { state_->hybrid = enabled; }
+
+bool RuntimeDevice::vram_experts() const noexcept { return state_ && state_->vram_experts; }
 
 bool RuntimeDevice::vram_resident(int layer, int expert) const noexcept {
     const auto& s = *state_;
