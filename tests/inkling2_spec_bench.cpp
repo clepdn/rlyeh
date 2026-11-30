@@ -202,13 +202,19 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     // The control: a second plain decode, after the speculative run has moved the
     // expert residency. If these two disagree the target's own bits depend on
     // residency and the identity comparison above is between two moving targets.
-    const auto second = decode_plain(decode_tokens);
-    std::size_t control = 0;
-    for (std::size_t i = 0; i < std::min(plain.size(), second.first.size()); ++i) {
-        control += plain[i] == second.first[i] ? 1U : 0U;
+    // A reset the CPU expert handshake refuses (a reply still in flight) is
+    // reported rather than fatal: the identity line matters more.
+    try {
+        const auto second = decode_plain(decode_tokens);
+        std::size_t control = 0;
+        for (std::size_t i = 0; i < std::min(plain.size(), second.first.size()); ++i) {
+            control += plain[i] == second.first[i] ? 1U : 0U;
+        }
+        std::cout << "control " << control << "/" << std::min(plain.size(), second.first.size())
+                  << " plain-vs-plain tokens match\n";
+    } catch (const std::exception& error) {
+        std::cout << "control unavailable: " << error.what() << '\n';
     }
-    std::cout << "control " << control << "/" << std::min(plain.size(), second.first.size())
-              << " plain-vs-plain tokens match\n";
     std::cout << "identity " << matching << "/" << std::min(plain.size(), spec.size()) << " tokens match";
     if (matching != std::min(plain.size(), spec.size())) {
         for (std::size_t i = 0; i < matching; ++i) std::cout << ' ';

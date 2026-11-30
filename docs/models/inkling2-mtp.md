@@ -439,3 +439,53 @@ works on the RTX 2080 SUPER and faults on Pascal, so the tests now upload it.
    prompt are the flag-off/flag-on pair, and `accepted/block` is the acceptance;
    the block cost is `(1 + accepted/block) / spec tok/s`. Fill the cost table
    above with 1k/10k/32k and label SM61 numbers as such.
+
+### The gate's first real result (2026-11-30, RTX 2080 SUPER)
+
+`scripts/inkling2-mtp-gate.sh`, 96 greedy tokens per prompt, one process per
+prompt (`strata-inkling2-spec-bench spec`, which decodes the prompt plainly and
+then through the drafter and diffs the ids):
+
+| Prompt | context | identity | plain | spec (decode) | accepted/block |
+| --- | ---: | --- | ---: | ---: | ---: |
+| prose | 1024 | 96/96 | 33.7 tok/s | 24.6 tok/s | 0 of 2 |
+| code | 1024 | 96/96 | 36.3 tok/s | 30.6 tok/s | 0 of 2 |
+| tool-style | 1024 | **65/96** (differs at 65) | 31.7 tok/s | 22.6 tok/s | 0 of 2 |
+| prose | 10240 | **41/96** (differs at 41) | 33.5 tok/s | 1.6 tok/s | 0 of 2 |
+
+So two things are wrong, and the gate did its job by finding them:
+
+1. **The drafter proposes nothing usable on the real path.**
+   `STRATA_INKLING2_SPEC_DEBUG=1` prints each turn's first blocks. On the
+   tool-style prompt at 1k:
+
+   ```
+   [spec] block 0 at 1028 width 2 anchor 149862: drafts 1 11 | target 220 92 | kept 0
+   ```
+
+   Tokens 1 and 11 against the target's 220 and 92: the proposals are garbage,
+   not merely weak, which points at how the runtime conditions the drafter (the
+   taps, the anchor embedding, or f_rnn) rather than at the block's arithmetic -
+   the device test validates the block against the reference with synthetic taps
+   and agrees 7/7. The first cross-check to run: tap slot 4 is the *embedding*
+   tap, so for every consumed row `embed_anchor(token at that row)` must equal it
+   bit for bit; then the same for the four slots' row/position addressing.
+2. **The identity gate fails on two of four prompts.** Both runs are plain
+   one-token appends by then (the block accepted nothing and the plan stayed at
+   width 0), so a divergence 60 positions later cannot come from the block's own
+   output - either the target's bits depend on the run's history (expert
+   residency chooses between the GPU and the CPU worker path) or the rewind left
+   something behind. The bench now decodes the prompt plainly a second time after
+   the speculative pass and prints `control N/N plain-vs-plain tokens match`: if
+   that control fails, the identity comparison is between two moving targets and
+   the gate needs a fixed-residency run before it can judge speculation at all.
+
+Until 1 and 2 are explained, `--speculative` is not worth enabling: acceptance 0
+makes it slower (the block costs about 0.9 s cold), and the identity failure
+makes it wrong.
+
+The ASan device cases skipped on megatron ("no Inkling 2 CUDA device"): the ASan
+tree's binary resolves the stub drafter, so the 200058 load-time corruption was
+confirmed fixed only through the normal build (692 MiB, PASS). Its cause was the
+Markov bias row being freed twice - once explicitly, once by the state destructor
+- which corrupts the driver's host heap.
