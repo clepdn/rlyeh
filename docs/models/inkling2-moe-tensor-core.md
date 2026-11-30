@@ -100,6 +100,18 @@ A first version carved the ring out of free VRAM instead, and the measurements
 below show what that cost: the arena halved permanently, which is a 22% decode
 regression and is not shippable.
 
+A tail is cut where a *chunk-sized* forward stops reading, and for the
+route-indexed buffers (`moe.situ`, `moe.down`, `moe.weights`) that is
+`chunk * kMoeTop` rows, not `chunk`: a chunk of tokens owns eight routes per token
+there. Cutting at `chunk` route rows lends memory that a decode step *writes* -- the
+loop messages sit in `moe.down`'s first `6 * chunk` rows, the routed projections in
+its first `chunk * kMoeTop` -- so once the loan's refill promoted an expert record
+into that memory, the next decode steps read an expert's quantized bytes where they
+expected the FFN's routed output: NaN two decode steps after the prompt,
+deterministically, and only with the tails lent. The gate caught it (3,137 tokens,
+chunk 1,024, page 3,072 against the page pinned to the chunk, residuals traced, six
+decode steps compared, all bit-identical).
+
 Most of the loan is not the ring at all. A visit-major page also needs the
 page-sized sweep buffers -- the residual streams, the FFN input, the `situ`/`down`
 workspace for `span x top-k` routes -- and a *chunk-sized* forward or a decode token
@@ -167,7 +179,7 @@ load — the loan's whole point is that it is the same with the flags on.
 | 1,024 | 1024 | off | 202.1 | 33.8 | 953 |
 | 1,024 | 1024 | on | 388.2 | 40.5 | 956 |
 | 10,273 | 4096 | off | 189.4 | 43.1 | 862 |
-| 10,273 | 4096 | on | 518.8 | 44.1 | 869 |
+| 10,273 | 4096 | on | 512.5 | 43.4 | 840 |   (measured again on the merged tree, 30715b4)
 | 32,801 | 4096 | off | 182.7 | 37.3 | 704 |
 | 32,801 | 4096 | on | 493.1 | 38.0 | 709 |
 
