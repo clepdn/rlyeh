@@ -396,7 +396,35 @@ Still open:
 
 # Handoff notes
 
-## Round 4 (lead-mtp4): the drafter's taps were read at the wrong pitch
+## Round 4 (lead-mtp4): identity passes; the drafter was never the problem
+
+Three conditioning faults and one rollback hole, all of them "the thing the doc
+says is true is not what the code does". In order of what they cost:
+
+1. **The conv history rings could not survive a rewind** (the identity gate's
+   65/96 at tool-1k and 41/96 at prose-10k). They were 4-slot position rings,
+   justified by "a row reads three positions back". True inside one forward, false
+   across a rewind: a width-2 block writes `p+1, p+2` and keeps neither, which
+   overwrote the taps of `p-2, p-3` that the *next* forward's convolution reads.
+   Wrong residual from the first token after the block, flipping a near-tie tens
+   of tokens later. Both rings are 16 slots now (see "State rollback"), with a
+   device regression case (reject all eight candidates, then require the plain
+   trajectory bit for bit) and a host case for the invariant. **After this the gate
+   passes**: prose-10k 96/96, code-1k 96/96, code-10k 96/96, prose-32k 64/64, and
+   plain-vs-plain controls 96/96 throughout.
+2. **The taps were read at the wrong pitch** (why the drafter proposed garbage:
+   `drafts 1 11` against the target's `220 92`). Details below.
+3. **A block wrote more drafts than it was asked for**: `draft_block` always ran
+   the geometry's seven Markov steps and memcpy'd seven ids into the plan's
+   `vector(drafts)` — up to 20 bytes past a host allocation, surfacing as
+   `free(): invalid size` in the *next* decode of the process. The count is a
+   parameter now, which also stops paying for five steps nobody reads (draft_ms
+   12.4 -> ~5 ms at width 2).
+4. Two conditioning faults around the plan: a plain append (width 0) never wrote
+   its context row, and a reused prompt could hand the drafter another request's
+   rows (`DrafterLedger` now gates both reuse paths).
+
+## Round 4: the drafter's taps were read at the wrong pitch
 
 The tap buffer is `[5][page][hidden]` on the device, where `page` is the prefill
 page the buffer was sized for (`RuntimeDevice::rows` = `max(prefill_span,

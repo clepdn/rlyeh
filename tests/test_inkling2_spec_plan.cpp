@@ -83,7 +83,11 @@ TEST_CASE("Inkling 2 speculation plan backs off to plain appends and probes agai
     for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms);
     REQUIRE(plan.drafts(0, 256U) == 2);
     // A block that lands nothing costs 1 token for the draft plus a three-row
-    // verify: worse than one plain append, so the width goes to zero.
+    // verify, worse than one plain append -- but one block is a sample, so the
+    // first bad one keeps the width and the second one backs off. (The whole gain
+    // on the tool-style prompt was lost when one marginal block dropped it.)
+    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    REQUIRE(plan.drafts(0, 256U) == 2);
     plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
     REQUIRE(plan.drafts(0, 256U) == 0);
     // Plain appends accumulate until the probe, which retries with two drafts.

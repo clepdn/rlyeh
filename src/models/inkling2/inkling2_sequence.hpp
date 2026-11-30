@@ -400,6 +400,7 @@ struct SpeculationPlan {
     double plain_ms{0.0};         // one-token append, an EMA
     int probes{0};
     int threshold{kCalibration};
+    int bad{0};                   // consecutive blocks below kBackOff
     // STRATA_INKLING2_SPEC_WIDTH pins the width instead of adapting it: 0 forbids
     // blocks, 1..kMaximum forces that many. It exists to measure the cost and the
     // acceptance of a width directly, without the plan's own feedback deciding
@@ -429,13 +430,26 @@ struct SpeculationPlan {
         if (spent <= 0.0 || plain_ms <= 0.0) return;
         const double block_rate = static_cast<double>(1 + landed) / spent;
         const double plain_rate = 1.0 / plain_ms;
+        // One block is a sample of two or three tokens, and its cost carries a
+        // cold-start term (the drafter's weights and the folded bias are cold in
+        // L2 on the first block of a turn): a block that lands every draft can
+        // still measure 0.97x the plain rate. Backing off on that single sample
+        // cost the whole gain on the tool-style prompt, where the drafter landed
+        // 15 of 17 drafts and the plan dropped to plain appends for 128 tokens.
+        // Two consecutive bad blocks are a rate, so that is what backs off.
         if (width > 0 && block_rate < kBackOff * plain_rate) {
-            width = width > 2 ? width - 2 : 0;
-            if (width == 0) {
-                probes = 0;
-                threshold = kProbeTokens;
+            if (++bad >= 2) {
+                width = width > 2 ? width - 2 : 0;
+                bad = 0;
+                if (width == 0) {
+                    probes = 0;
+                    threshold = kProbeTokens;
+                }
             }
-        } else if (block_rate > kGrow * plain_rate && landed == proposed && width < kMaximum) {
+        } else {
+            bad = 0;
+        }
+        if (width > 0 && block_rate > kGrow * plain_rate && landed == proposed && width < kMaximum) {
             ++width;
         }
     }
