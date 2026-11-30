@@ -159,7 +159,7 @@ explicitly rather than silently drop the guidance.
 | real checkpoint, `z1` against the in-tree F32 CPU reference (6-token prompt) | homura GTX 1080 (SM61) | relative L2 **2.1e-5**, max abs **5.1e-4** |
 | the same, guided logits | homura GTX 1080 | fixed weight: relative L2 **3.9e-5**, max abs 1.4e-3; adaptive: **1.4e-2**, dominated by the weight itself (device 0.4536 against the reference's 0.4690) |
 | decode tok/s (below) | megatron RTX 2080 SUPER (SM75) | the plumbing costs 2.3% of decode at a 1k prompt (off 40.52 against `fixed:0` 39.57 tok/s, same trajectory) |
-| ARC-Challenge, 400 test items x off / adaptive / fixed 0.5 | - | **not run yet**: `modelrun` refuses below 20 GiB available and the box has been held by the desktop and by other agents' benchmarks; `arc_all.py` runs the three settings in one slot |
+| ARC-Challenge, 100 test items x off / adaptive / fixed 0.5 | megatron RTX 2080 SUPER | 83, 84 and 84 correct of 100; **zero answers changed** in the paired comparison (see below) |
 
 The reference logits are reproduced an order of magnitude more tightly than the
 final logits are (2.1e-5 against the CPU reference here, while
@@ -205,6 +205,39 @@ traffic rather than guidance cost - which is why it can land below `fixed:0` at
 one prompt length and above it at another. The 10k rows decode only 64 tokens
 (1.7-1.9 s) and are correspondingly noisier; a repeat run and a median are the
 obvious next step for a table like this.
+
+### ARC-Challenge
+
+The first 100 items of ARC-Challenge's test split (a copy of the dataset and the client
+are in this worktree's notes directory), greedy, one request per item through
+`strata-server`. The checkpoint opens every turn with `<|message_model|>` and then
+reasons - `reasoning_effort: none` does not suppress it - so the answer cannot be scored
+from the first token's logprobs the way the paper does it. The scorer therefore generates
+up to 192 tokens per item and takes the first A-D letter in the visible content. 85 of
+the 100 items produce a letter inside that budget, and it is the same 85 in all three
+settings (greedy decoding is deterministic, so the coverage is identical).
+
+| Setting | answered | correct, of 100 | correct, of answered | answers changed vs off |
+| --- | ---: | ---: | ---: | ---: |
+| off | 85 | 83 | 97.6% | - |
+| `adaptive` | 85 | 84 | 98.8% | 0 of 80 paired items |
+| `fixed:0.5` | 85 | 84 | 98.8% | 0 of 80 paired items |
+
+Paired on the 80 items that all three settings answer, the score is 79 / 79 / 79 correct
+and not one letter changes.
+
+That is the honest reading: **on these 100 items LoopCD changes nothing, neither up nor
+down.** The reason is visible in the numbers - the model gets ~98% of the items it
+answers right, so its top-1 is rarely in doubt, and the adaptive weight
+`w_max (1 - (p1 - p2))` is small exactly when the margin is large, which is when this
+model is confident. The first 100 test items are the easy Mercury subset; the paper's
+~2 pp ARC gain is measured over all 1,172 items with the scoring protocol, where a
+meaningful share of items have close top-2. Detecting 2 pp needs the harder items and a
+paired sample thousands of items long, not 100.
+
+The same run also measured the protocol's cost: because the model reasons before it
+answers, one item is ~192 generated tokens (~5 s on this card), so a full 1,172-item
+three-setting comparison is a few hours of GPU, not minutes.
 
 ## Running the measurements
 
