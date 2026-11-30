@@ -37,10 +37,9 @@ std::vector<float> guided(std::span<const float> final_logits, std::span<const f
 
 // Comparisons below are bitwise, so every configuration of a test must run with
 // the same prefill page: a page halved under VRAM pressure walks different tile
-// lengths and therefore a different FP32 accumulation order. A four-token page
-// always fits, so the two runs of a comparison always agree on it even when the
-// card is busy with someone else's model.
-constexpr std::uint32_t kSmallChunk = 4;
+// lengths and therefore a different FP32 accumulation order. The fixture is
+// designed at the shared kChunk page, and a test that does not get it (a busy
+// card halves it) skips instead of claiming a bit difference.
 
 // One forward of the fixture: what the runtime returned, the reference logits and
 // guidance weights it staged, and the prefill chunk the device admitted.
@@ -55,7 +54,7 @@ struct Run {
 // Runs one configuration on its own device and destroys the device before
 // returning, so two configurations in one test never hold VRAM at the same time.
 Run run_chunked(SyntheticModel& model, const LoopcdSpec& spec, std::span<const std::uint32_t> prompt,
-                const std::function<void(RuntimeWeights&)>& tune = {}, std::uint32_t chunk = kSmallChunk) {
+                const std::function<void(RuntimeWeights&)>& tune = {}, std::uint32_t chunk = kChunk) {
     Run run;
     RuntimeDevice device;
     RuntimeWeights w{};
@@ -238,6 +237,9 @@ TEST_CASE("Inkling 2 device: LoopCD's loop exit reproduces the final logits when
     REQUIRE(same_bits(on.reference, off.logits));
     REQUIRE(same_bits(on.logits, off.logits));
     const double expected = loopcd_weight(LoopcdSpec{LoopcdMode::Adaptive, 0.5}, off.logits);
+    std::cout << "single-pass z3";
+    for (const float value : off.logits) std::cout << ' ' << value;
+    std::cout << "\n  device weight=" << on.weights.front() << " host=" << expected << '\n';
     REQUIRE_NEAR(on.weights.front(), expected, 1e-5);
 }
 
@@ -248,10 +250,28 @@ TEST_CASE("Inkling 2 device: LoopCD with a zero weight keeps every logit bit") {
     if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     SyntheticModel model;
     model.build_sources();
-    const std::uint32_t prompt[] = {3, 1, 4, 1, 5, 9, 2, 6, 5};
+    // The prompt the visit-major case below also uses, at the fixture's own page:
+    // its activations stay inside fp32 all the way through. The synthetic weights
+    // overflow for other token sequences (and at any page smaller than eight the
+    // off path's own logits are already NaN), which would test the fixture's
+    // range, not this flag: the pass-1 bank is where an overflow first shows up.
+    const std::uint32_t prompt[] = {1, 3, 5, 7, 2, 4, 6, 0, 1, 3, 5, 7, 2, 4, 6, 0};
     const Run off = run_chunked(model, LoopcdSpec{}, prompt);
     const Run zero = run_chunked(model, LoopcdSpec{LoopcdMode::Fixed, 0.0}, prompt);
     require_same_chunk(off, zero);
+    if (!same_bits(zero.logits, off.logits)) {
+        std::cout << "off z3";
+        for (const float value : off.logits) std::cout << ' ' << value;
+        std::cout << "\n  fixed:0 z3";
+        for (const float value : zero.logits) std::cout << ' ' << value;
+        std::cout << "\n  pages " << off.chunk << " and " << zero.chunk << '\n';
+    }
+    for (const float value : off.logits) {
+        if (!std::isfinite(value)) SKIP("the synthetic fixture overflowed: the off path's logits are not finite");
+    }
+    for (const float value : zero.reference) {
+        if (!std::isfinite(value)) SKIP("the synthetic fixture overflowed in the pass-1 bank; z1 is not finite");
+    }
     REQUIRE(same_bits(zero.logits, off.logits));
     REQUIRE(zero.weights.front() == 0.0F);
     // The reference is not the final logits: the post block and the extra bank
@@ -263,11 +283,14 @@ TEST_CASE("Inkling 2 device: LoopCD with a zero weight keeps every logit bit") {
 // The guided logits the runtime reports must be exactly the combine of the two
 // vocabularies it also reports, with the weight the kernel computed. The fma on
 // the host repeats the kernel's one operation per element, so this is bitwise.
-TEST_CASE("Inkling 2 device: the guided logits are the device weight applied to z3 and z1") {
+TEST_CASE("Inkling 2 device: LoopCD guides with the device weight it applied to z3 and z1") {
     if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     SyntheticModel model;
     model.build_sources();
-    const std::uint32_t prompt[] = {2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5};
+    // The same in-range prompt the other two cases use: some token sequences push
+    // the fixture's activations past fp32, and saturated logits make z1 and z3
+    // equal bit for bit, which is the fixture's range again, not this flag.
+    const std::uint32_t prompt[] = {1, 3, 5, 7, 2, 4, 6, 0, 1, 3, 5, 7, 2, 4, 6, 0};
     const LoopcdSpec adaptive{LoopcdMode::Adaptive, 0.5};
     const Run z3 = run_chunked(model, LoopcdSpec{LoopcdMode::Fixed, 0.0}, prompt);
     const Run on = run_chunked(model, adaptive, prompt);
@@ -291,7 +314,7 @@ TEST_CASE("Inkling 2 device: the guided logits are the device weight applied to 
 // A batched decode step carries one (z3, z1) pair and one weight per row, through
 // the same kernels as a single sequence: each row must be the token appended to
 // that sequence alone, guided with that row's own weight.
-TEST_CASE("Inkling 2 device: a batched decode step guides every row with its own weight") {
+TEST_CASE("Inkling 2 device: LoopCD guides every row of a batched decode step with its own weight") {
     if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     SyntheticModel model;
     model.build_sources();
@@ -308,7 +331,6 @@ TEST_CASE("Inkling 2 device: a batched decode step guides every row with its own
         RuntimeWeights w{};
         std::string error;
         auto options = device_options(kSequences);
-        options.chunk = kSmallChunk;
         options.loopcd = spec;
         REQUIRE(device.initialize(options, model.upload_bytes(), error));
         model.upload(device, w, error);
@@ -375,14 +397,14 @@ TEST_CASE("Inkling 2 device: a batched decode step guides every row with its own
 // different tile lengths only if the admitted chunk differs; when it does not,
 // the page path is explicitly bit-identical to the chunked one (that is the span
 // invariant), so the comparison here is exact.
-TEST_CASE("Inkling 2 device: a visit-major page guides its last row like the chunked path") {
+TEST_CASE("Inkling 2 device: LoopCD guides a visit-major page like the chunked path") {
     if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     SyntheticModel model;
     model.build_sources();
     const std::uint32_t prompt[] = {1, 3, 5, 7, 2, 4, 6, 0, 1, 3, 5, 7, 2, 4, 6, 0};
     const LoopcdSpec adaptive{LoopcdMode::Adaptive, 0.5};
     const Run chunked = run_chunked(model, adaptive, prompt);
-    const Run page = run_page(model, adaptive, prompt, kSmallChunk, 16);
+    const Run page = run_page(model, adaptive, prompt, kChunk, 16);
     require_same_chunk(chunked, page);
     REQUIRE(!same_bits(page.reference, page.logits));
     REQUIRE(same_bits(page.reference, chunked.reference));

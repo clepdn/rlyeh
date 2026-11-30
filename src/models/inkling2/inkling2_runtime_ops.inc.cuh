@@ -198,21 +198,35 @@ __device__ float block_max(float x) {
 
 // LoopCD guidance weight per row (docs/models/inkling2-loopcd.md): the paper's
 // Eq. (4), w = w_max (1 - (p1 - p2)) over p = softmax(z3) of that row, or the
-// fixed constant. One block per row, scanning the unpadded vocabulary twice so
-// the top-2 gap and the normaliser come from the same values; the top two
-// logits are found across the block's per-thread candidates, so the weight does
-// not depend on the thread count. mode 0 is fixed, 1 adaptive.
-__global__ void loopcd_weight_rows(const float* logits, float* weight, int vocab, int mode, float strength) {
-    const float* z = logits + static_cast<std::size_t>(blockIdx.x) * vocab;
-    if (mode == 0) {
+// fixed constant. One block per row, three phases separated by explicit
+// barriers, and every value that crosses one lives in this kernel's own shared
+// arrays: a __shared__ array inside an inlined __device__ helper is not a safe
+// place to keep a value across another helper's barrier (mixing block_max,
+// block_sum and two kernel-scope arrays silently read the *same* top-1 twice,
+// which pins the weight at w_max). `adaptive` 0 stores `strength`.
+__global__ void loopcd_weight_rows(const float* logits, float* weight, int vocab, int adaptive,
+                                   float strength) {
+    constexpr int warps = kReduction / 32;
+    __shared__ float per_warp[warps];      // the block maximum, then the block sum
+    __shared__ float thread_first[kReduction];   // each thread's largest logit ...
+    __shared__ float thread_second[kReduction];  // ... and its second largest
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    if (adaptive == 0) {
         if (threadIdx.x == 0) weight[blockIdx.x] = strength;
         return;
     }
+    const float* z = logits + static_cast<std::size_t>(blockIdx.x) * vocab;
     float local_max = -INFINITY;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) local_max = fmaxf(local_max, z[i]);
-    const float mx = block_max(local_max);
-    __shared__ float first[kReduction];
-    __shared__ float second[kReduction];
+    for (int offset = 16; offset > 0; offset /= 2) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffffU, local_max, offset));
+    }
+    if (lane == 0) per_warp[warp] = local_max;
+    __syncthreads();
+    float mx = per_warp[0];
+    for (int w = 1; w < warps; ++w) mx = fmaxf(mx, per_warp[w]);
+    __syncthreads();  // per_warp is about to hold the sums instead
     float top1 = -INFINITY;
     float top2 = -INFINITY;
     float total = 0.0F;
@@ -226,29 +240,34 @@ __global__ void loopcd_weight_rows(const float* logits, float* weight, int vocab
         }
         total += expf(value - mx);
     }
-    first[threadIdx.x] = top1;
-    second[threadIdx.x] = top2;
-    const float sum = block_sum(total);
+    float sum = total;
+    for (int offset = 16; offset > 0; offset /= 2) sum += __shfl_down_sync(0xffffffffU, sum, offset);
+    thread_first[threadIdx.x] = top1;
+    thread_second[threadIdx.x] = top2;
+    if (lane == 0) per_warp[warp] = sum;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float best1 = -INFINITY;
-        float best2 = -INFINITY;
-        for (int i = 0; i < static_cast<int>(blockDim.x); ++i) {
-            const float a = first[i];
-            const float b = second[i];
-            if (a > best1) {
-                best2 = best1 > b ? best1 : b;
-                best1 = a;
-            } else if (a > best2) {
-                best2 = a;
-            }
-            if (b > best2) best2 = b;
+    if (threadIdx.x != 0) return;
+    float all = 0.0F;
+    for (int w = 0; w < warps; ++w) all += per_warp[w];
+    // Merge the per-thread candidates in thread 0. The top two of a *warp* are
+    // not the top two of its lane 0, so the scan is over every thread.
+    float best1 = -INFINITY;
+    float best2 = -INFINITY;
+    for (int t = 0; t < kReduction; ++t) {
+        const float a = thread_first[t];
+        const float b = thread_second[t];
+        if (a > best1) {
+            best2 = best1 > b ? best1 : b;
+            best1 = a;
+        } else if (a > best2) {
+            best2 = a;
         }
-        const float p1 = 1.0F / sum;
-        const float p2 = expf(best2 - mx) / sum;
-        const float w = strength * (1.0F - (p1 - p2));
-        weight[blockIdx.x] = w < 0.0F ? 0.0F : (w > strength ? strength : w);
+        if (b > best2) best2 = b;
     }
+    const float p1 = 1.0F / all;
+    const float p2 = expf(best2 - mx) / all;
+    const float w = strength * (1.0F - (p1 - p2));
+    weight[blockIdx.x] = w < 0.0F ? 0.0F : (w > strength ? strength : w);
 }
 
 // z' = z3 + w (z3 - z1) per vocabulary entry, w taken per row. With w == 0 the
