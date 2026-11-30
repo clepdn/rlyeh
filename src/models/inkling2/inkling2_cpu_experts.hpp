@@ -12,10 +12,19 @@ struct CpuExpertRecord {
     float down_scale{1.0F};     // NVFP4 only
 };
 
-// Explicit backends are for equivalence tests and benchmarks. Avx512 falls
-// back to Scalar if the required CPU features are not available.
-enum class CpuExpertBackend { Auto, Scalar, Avx512 };
+// Explicit backends are for equivalence tests and benchmarks. Avx512 and
+// Avx2 fall back to the next best available backend when their CPU features
+// are not available.
+enum class CpuExpertBackend { Auto, Scalar, Avx2, Avx512 };
 [[nodiscard]] bool cpu_expert_avx512_available() noexcept;
+[[nodiscard]] bool cpu_expert_avx2_available() noexcept;
+// Parses STRATA_INKLING2_CPU_BACKEND (auto|scalar|avx2|avx512); anything else
+// or unset yields Auto. Auto picks Avx512, then Avx2, then Scalar at dispatch.
+[[nodiscard]] CpuExpertBackend cpu_expert_backend_from_env() noexcept;
+// Resolves a requested backend against the CPU features and the environment
+// override: Auto prefers Avx512 over Avx2 over Scalar; an explicit backend
+// that the CPU lacks falls back to the next best available one.
+[[nodiscard]] CpuExpertBackend cpu_expert_resolve_backend(CpuExpertBackend requested) noexcept;
 
 // Allocation-free with disjoint row ranges safe to run concurrently. Input
 // and output don't alias; gate/up must finish before down consumes SiTU.
