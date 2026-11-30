@@ -45,9 +45,13 @@ if [[ "${action}" == "stop" ]]; then
 fi
 [[ "${action}" == "start" ]] || { echo "usage: $0 [start|stop|--dry-run]" >&2; exit 2; }
 
-[[ -x "${BUILD}/strata-server" ]] || { echo "error: ${BUILD}/strata-server not built; run deploy/vast/setup.sh" >&2; exit 1; }
-[[ -f "${GGUF}" ]] || { echo "error: ${GGUF} not found; run deploy/vast/download-model.sh" >&2; exit 1; }
-mkdir -p "${LOG_DIR}"
+if (( ! dry_run )); then
+    [[ -x "${BUILD}/strata-server" ]] || {
+        echo "error: ${BUILD}/strata-server not built; run deploy/vast/setup.sh" >&2; exit 1; }
+    [[ -f "${GGUF}" ]] || {
+        echo "error: ${GGUF} not found; run deploy/vast/download-model.sh" >&2; exit 1; }
+fi
+(( dry_run )) || mkdir -p "${LOG_DIR}"
 
 say "replicas"
 for ((i = 0; i < REPLICAS; i++)); do

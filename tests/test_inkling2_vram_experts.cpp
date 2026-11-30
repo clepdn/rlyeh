@@ -1,9 +1,14 @@
 #include "test.hpp"
 
+#include "strata/models/inkling2/inkling2_checkpoint.hpp"
 #include "strata/models/inkling2/inkling2_vram_experts.hpp"
 
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -124,4 +129,51 @@ TEST_CASE("Inkling2 all-VRAM mode parsing") {
     REQUIRE(vram_expert_mode_name(VramExpertMode::Auto) == "auto");
     REQUIRE(vram_expert_mode_name(VramExpertMode::On) == "on");
     REQUIRE(vram_expert_mode_name(VramExpertMode::Off) == "off");
+}
+
+// The placement decision on the real checkpoint, when it is on this machine: the
+// sizes the admission compares (docs/models/inkling2.md quotes 13.76 GiB of
+// expert records and a 1.24 GiB spine) and the two cards this work targets.
+TEST_CASE("Inkling2 all-VRAM plan on the real checkpoint's sizes") {
+    const char* path = std::getenv("STRATA_INKLING2_GGUF");
+    std::string tried = "<unset>";
+    if (path == nullptr) path = "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf";
+    tried = path;
+    if (!std::filesystem::is_regular_file(tried)) {
+        SKIP("Inkling-2-Mini-UD-Q4_K_M.gguf not found; set STRATA_INKLING2_GGUF (tried " + tried + ")");
+    }
+    const auto checkpoint = strata::inkling2::open_inkling2_checkpoint(path);
+    if (!checkpoint.ok()) {
+        std::string why;
+        for (const auto& error : checkpoint.errors) why += error + "; ";
+        throw std::runtime_error("cannot open the checkpoint: " + why);
+    }
+    std::uint64_t spine = 0, experts = 0;
+    for (const auto& tensor : checkpoint.value.tensors) {
+        const bool is_expert = tensor.name.ends_with(".ffn_gate_up_exps.weight") ||
+                               tensor.name.ends_with(".ffn_down_exps.weight");
+        (is_expert ? experts : spine) += tensor.bytes;
+    }
+    // 13.76 GiB of records and a 1.24 GiB spine, to within the file's padding.
+    REQUIRE(experts > 13ULL * kGiB);
+    REQUIRE(experts < 15ULL * kGiB);
+    REQUIRE(spine > kGiB);
+    REQUIRE(spine < 2ULL * kGiB);
+
+    // A 22 GB 2080 Ti holds them beside the spine, the workspace and a 0.5 GiB
+    // reserve; an 8 GiB card does not, which is why the default layout stays the
+    // mapped pinned copy there.
+    auto budget = fits();
+    budget.expert_bytes = experts;
+    budget.spine_bytes = spine;
+    budget.free_vram_bytes = 21ULL * kGiB;
+    const auto big = plan_vram_experts(budget);
+    REQUIRE(big.base_fits);
+    REQUIRE(big.enabled);
+    budget.free_vram_bytes = 7ULL * kGiB;
+    const auto small = plan_vram_experts(budget);
+    REQUIRE(!small.enabled);
+    std::cout << "real checkpoint: spine " << spine / (1024 * 1024) << " MiB, expert records "
+              << experts / (1024 * 1024) << " MiB; 22 GB card all-VRAM " << (big.enabled ? "on" : "off")
+              << ", 8 GiB card " << (small.enabled ? "on" : "off") << '\n';
 }
