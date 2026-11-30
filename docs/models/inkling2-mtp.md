@@ -489,3 +489,31 @@ tree's binary resolves the stub drafter, so the 200058 load-time corruption was
 confirmed fixed only through the normal build (692 MiB, PASS). Its cause was the
 Markov bias row being freed twice - once explicitly, once by the state destructor
 - which corrupts the driver's host heap.
+
+### `STRATA_INKLING2_SPEC_EXACT`: the exact verify
+
+The tiled verify is only *empirically* token-identical (it scored 65/96 and 41/96
+on two of four gate prompts while the plain-vs-plain control was 96/96, so the
+divergence is the verify's, not the target's). `STRATA_INKLING2_SPEC_EXACT=1`
+turns the verify into the plain path itself: the candidates are consumed one at a
+time with the ordinary append, the accept rule reads the logits each append
+leaves behind, and the rewind keeps the first mismatch's logits:
+
+```
+pending = L(p); keep = 0
+for i = 0..drafts:
+    append(candidates[i])              # one plain forward, position p+i
+    pending = logits()                 # predicts p+i+1
+    write_context(p+i, 1, taps)        # that row's taps for the drafter
+    if i < drafts and argmax(pending) == candidates[i+1]: ++keep else break
+rewind(p + keep + 1, pending)
+```
+
+Every position is computed by exactly the forward a plain decode runs, so the
+emitted stream is token-identical by construction; what it costs is one forward
+per candidate, so this mode cannot be faster than plain decode. It exists to (a)
+hold the accept/rollback machinery to a token-identical stream and (b) measure
+what the drafter proposes without the fast verify's noise. The fast mode stays
+the default, and the principled fix for it is the per-row partition the doc
+already describes (`attention_splits`, `split_shape(position + tokens - 1, 1,
+full)`, no band straddling).

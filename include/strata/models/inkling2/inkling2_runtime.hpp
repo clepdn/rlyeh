@@ -61,6 +61,14 @@ struct RuntimeOptions {
     // one multi-token forward (docs/models/inkling2-mtp.md). Requires greedy
     // sampling and one sequence. Reserves the verify step's logits rows.
     bool speculation{};
+    // Verify a draft block with one plain append per candidate instead of one
+    // multi-token forward. That is bit-identical to plain decode by construction
+    // (it *is* the plain path) and costs a forward per candidate, so it does not
+    // pay for itself: it exists to hold the accept/rewind machinery to a
+    // token-identical stream, and to measure what the drafter proposed. The tiled
+    // verify is the fast, empirically-identical mode
+    // (STRATA_INKLING2_SPEC_EXACT=1 turns this on).
+    bool spec_exact{};
     // The drafter file (STRATA_INKLING2_MTP); required when speculation is on.
     std::string mtp_path;
     // Keep the eight full-attention visits' KV as four-bit Walsh-Hadamard

@@ -603,20 +603,64 @@ struct SpeculationPlan {
         const auto verify_rows = static_cast<std::size_t>(drafts) + 1;
         const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - draft_started).count();
         const auto verify_started = Clock::now();
-        checked = runtime.verify(std::span(candidates).first(verify_rows),
-                                 std::span(rows).first(verify_rows * vocab));
-        if (!checked.ok()) {
-            result.errors = std::move(checked.errors);
-            break;
+        const bool exact = runtime.options().spec_exact;
+        std::vector<float> pending;
+        std::size_t keep = 0;
+        if (exact) {
+            // The exact verify: consume the candidates one at a time with the
+            // ordinary append, so every position is computed by the same forward
+            // a plain decode runs. That is bit-identical by construction (it *is*
+            // the plain path) and costs one forward per candidate, so it exists to
+            // hold the accept/rewind machinery to a token-identical stream and to
+            // measure the block's proposals - not to be faster.
+            pending.assign(vocab, 0.0F);
+            int consumed = 0;
+            for (int i = 0; i <= drafts; ++i) {
+                checked = runtime.append(std::span(candidates).subspan(static_cast<std::size_t>(i), 1));
+                if (!checked.ok()) break;
+                ++consumed;
+                // The logits after consuming candidate i are the ones that predict
+                // position p + i + 1.
+                std::copy(runtime.logits().begin(), runtime.logits().end(), pending.begin());
+                // One row per append: the drafter's context is written from the
+                // tap row that append just produced.
+                if (!drafter->write_context(static_cast<int>(start_position) + i, 1, runtime.taps(),
+                                            runtime.tap_stride(), error)) {
+                    result.errors.push_back(error);
+                    break;
+                }
+                if (i < drafts) {
+                    if (argmax(pending) == candidates[static_cast<std::size_t>(i) + 1]) {
+                        ++keep;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (!checked.ok()) {
+                result.errors = std::move(checked.errors);
+                break;
+            }
+            (void)consumed;
+            // `pending` is the logits at the kept position: the loop stopped either
+            // after the last candidate or at the first mismatch, and both leave the
+            // sequence exactly one position past the kept prefix.
+            checked = runtime.rewind(static_cast<std::uint32_t>(start_position + keep + 1), pending);
+        } else {
+            checked = runtime.verify(std::span(candidates).first(verify_rows),
+                                     std::span(rows).first(verify_rows * vocab));
+            if (!checked.ok()) {
+                result.errors = std::move(checked.errors);
+                break;
+            }
+            while (keep < static_cast<std::size_t>(drafts) &&
+                   argmax(std::span(rows).subspan(keep * vocab, vocab)) == candidates[keep + 1]) {
+                ++keep;
+            }
+            checked = runtime.rewind(static_cast<std::uint32_t>(start_position + keep + 1),
+                                     std::span(rows).subspan(keep * vocab, vocab));
         }
         const double verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - verify_started).count();
-        std::size_t keep = 0;
-        while (keep < static_cast<std::size_t>(drafts) &&
-               argmax(std::span(rows).subspan(keep * vocab, vocab)) == candidates[keep + 1]) {
-            ++keep;
-        }
-        checked = runtime.rewind(static_cast<std::uint32_t>(start_position + keep + 1),
-                                 std::span(rows).subspan(keep * vocab, vocab));
         if (!checked.ok()) {
             result.errors = std::move(checked.errors);
             break;
@@ -630,20 +674,26 @@ struct SpeculationPlan {
                          static_cast<unsigned long long>(blocks), start_position,
                          static_cast<std::size_t>(drafts), best);
             for (int i = 0; i < drafts; ++i) std::fprintf(stderr, " %u", candidates[static_cast<std::size_t>(i) + 1]);
-            std::fprintf(stderr, " | target");
-            for (int i = 0; i < drafts; ++i) {
-                std::fprintf(stderr, " %u", argmax(std::span(rows).subspan(static_cast<std::size_t>(i) * vocab, vocab)));
+            if (!exact) {
+                std::fprintf(stderr, " | target");
+                for (int i = 0; i < drafts; ++i) {
+                    std::fprintf(stderr, " %u",
+                                 argmax(std::span(rows).subspan(static_cast<std::size_t>(i) * vocab, vocab)));
+                }
             }
             std::fprintf(stderr, " | kept %zu\n", keep);
         }
         consumed.push_back(best);
         for (std::size_t i = 0; i < keep; ++i) consumed.push_back(candidates[i + 1]);
-        if (!drafter->write_context(static_cast<int>(start_position), static_cast<int>(keep) + 1, runtime.taps(),
+        // The exact path wrote each consumed row's context as it went (one tap row
+        // per append); the tiled verify has the whole block's rows in one buffer.
+        if (!exact &&
+            !drafter->write_context(static_cast<int>(start_position), static_cast<int>(keep) + 1, runtime.taps(),
                                     runtime.tap_stride(), error)) {
             result.errors.push_back(error);
             break;
         }
-        last_row = keep;
+        last_row = exact ? 0 : keep;
         last_stride = runtime.tap_stride();
         blocks += 1;
         landed_total += keep;

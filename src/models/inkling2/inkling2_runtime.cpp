@@ -252,6 +252,7 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
            flag("STRATA_INKLING2_SPEC", o.speculation) &&
+           flag("STRATA_INKLING2_SPEC_EXACT", o.spec_exact) &&
            flag("STRATA_INKLING2_KV4", o.kv4);
 }
 
