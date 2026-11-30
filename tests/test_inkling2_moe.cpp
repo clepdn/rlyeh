@@ -239,15 +239,24 @@ TEST_CASE("Inkling2 CUDA MoE keeps selection bias out of route weights and track
     REQUIRE_NEAR(out[0], 9.0F/std::sqrt(5.0F), 2e-6F);
     REQUIRE_NEAR(out[kMoeHidden], 22.0F/std::sqrt(5.0F), 2e-6F);
     REQUIRE_NEAR(out[2*kMoeHidden], 37.0F/std::sqrt(5.0F), 2e-6F);
-    // Positions 0, 1 and 2 land in ring slots 0, 1 and 2; slot 3 is untouched.
+    // Positions 0, 1 and 2 land in ring slots 0, 1 and 2; the ring is
+    // kMoeConvHistory slots wide and every other slot is untouched.
     const auto state = s.history.read(kMoeConvHistory);
-    REQUIRE((state == std::vector<float>{1, 2, 3, 0}));
+    REQUIRE(state.size() == static_cast<std::size_t>(kMoeConvHistory));
+    REQUIRE((std::vector<float>(state.begin(), state.begin() + 4) == std::vector<float>{1, 2, 3, 0}));
+    for (std::size_t i = 4; i < state.size(); ++i) REQUIRE(state[i] == 0.0F);
     REQUIRE(!moe_combine(conv.get(), s.history.get(), s.out.get(), 0, 0, workspace, {}, nullptr, error));
     down[0] = 4.0F;
     s.down.put(down);
     ok(moe_combine(conv.get(), s.history.get(), s.out.get(), 1, 3, workspace, {}, nullptr, error), error);
+    // One token at position 3: its oldest, previous and newest samples are the
+    // three taps the first forward wrote (slots 0, 1 and 2, i.e. positions 0, 1 and
+    // 2), so 53/sqrt5 only comes out if the ring is read back in position order.
+    // The ring is kMoeConvHistory slots wide and position 3 writes slot 3 alone.
     REQUIRE_NEAR(s.out.read(1)[0], 53.0F/std::sqrt(5.0F), 3e-6F);
-    REQUIRE((s.history.read(kMoeConvHistory) == std::vector<float>{1, 2, 3, 4}));
+    const auto after = s.history.read(kMoeConvHistory);
+    REQUIRE((std::vector<float>(after.begin(), after.begin() + 4) == std::vector<float>{1, 2, 3, 4}));
+    for (std::size_t i = 4; i < after.size(); ++i) REQUIRE(after[i] == 0.0F);
 #else
     REQUIRE(!moe_cuda_available());
     std::string error;

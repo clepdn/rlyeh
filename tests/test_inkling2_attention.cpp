@@ -1091,7 +1091,10 @@ void check_sparse_paging(bool kv4) {
             const auto at = "sparse all pages" + mode + " position " + std::to_string(pos) + ": ";
             require_same(static_cast<const float*>(out_dense.floats()), static_cast<const float*>(out_paged.floats()),
                          static_cast<std::size_t>(emb) * n, stream.handle, at + "output");
-            require_same(a.history, b.history, 3U * (2 * kv_width + emb), stream.handle, at + "history");
+            // The whole ring, not the three taps a shift register used to keep: the
+        // ring is position-indexed, so every slot is part of the state.
+        require_same(a.history, b.history, static_cast<std::size_t>(kAttentionHistorySlots) * (2 * kv_width + emb),
+                     stream.handle, at + "history");
             if (traced && n == 1) {
                 require_same(a.value_mix, b.value_mix, static_cast<std::size_t>(q_width), stream.handle, at + "mix");
                 REQUIRE(b.pages != nullptr);
@@ -1360,12 +1363,13 @@ void check_sparse_snapshot() {
     for (int pos = 0; pos < cut; pos += batch) step(pos, batch, nullptr, nullptr);
     std::vector<std::byte> snapshot(attn.state_bytes(0, cut));
     require_ok(attn.save_state(snapshot, 0, cut, error), error);
-    // The snapshot is exactly the dense format: paging adds no bytes to it.
-    REQUIRE(snapshot.size() ==
-            static_cast<std::size_t>(8) * static_cast<std::size_t>(cut) * kv_width * 2U * sizeof(std::uint16_t) +
-                static_cast<std::size_t>(40) * (1024 + batch - 1) * kv_width * 2U * sizeof(std::uint16_t) +
-                sizeof(float) * 3U * (2 * kv_width + emb) * kAttentionVisits +
-                2U * sizeof(int) * kAttentionVisits);
+    // The snapshot is exactly the dense format: paging adds no bytes to it. Asked
+    // of a second object with paging off at the same geometry, so the answer does
+    // not depend on this test knowing how wide the conv ring or the KV rows are --
+    // it only has to know that a sparse snapshot is a dense snapshot.
+    Inkling2Attention dense;
+    require_ok(dense.initialize(context, batch, stream.handle, error), error);
+    REQUIRE(snapshot.size() == dense.state_bytes(0, cut));
 
     std::vector<float> uninterrupted;
     int pages_seen = 0;
