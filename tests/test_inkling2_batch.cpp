@@ -770,7 +770,11 @@ TEST_CASE("Inkling 2 device: all-VRAM expert placement is bit-identical and pins
         REQUIRE(error.empty());
         std::array<std::size_t, 2> slots{};
         REQUIRE(device.configure_experts(weights, options, slots, error));
-        REQUIRE(slots[0] + slots[1] == 0);
+        if (slots[0] + slots[1] != 0) {
+            throw std::runtime_error("pinned layout got an arena of " + std::to_string(slots[0]) +
+                                     " + " + std::to_string(slots[1]) + " slots with expert_cache_gib " +
+                                     std::to_string(options.expert_cache_gib));
+        }
         REQUIRE(device.profile().pinned_expert_bytes == model.expert_bytes());
         REQUIRE(device.profile().vram_expert_bytes == 0);
         reset_slot(device, 0);
@@ -795,7 +799,10 @@ TEST_CASE("Inkling 2 device: all-VRAM expert placement is bit-identical and pins
         std::array<std::size_t, 2> slots{};
         REQUIRE(device.configure_experts(weights, options, slots, error));
         // The record set is the resident copy: no slot is left to promote into.
-        REQUIRE(slots[0] + slots[1] == 0);
+        if (slots[0] + slots[1] != 0) {
+            throw std::runtime_error("all-VRAM layout got an arena of " + std::to_string(slots[0]) +
+                                     " + " + std::to_string(slots[1]) + " slots");
+        }
         const auto profile = device.profile();
         REQUIRE(profile.pinned_expert_bytes == 0);
         REQUIRE(profile.vram_expert_bytes == model.expert_bytes());

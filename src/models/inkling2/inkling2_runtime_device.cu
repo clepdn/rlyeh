@@ -567,11 +567,20 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
     double budget = static_cast<double>(free) - headroom;
     if (options.expert_cache_gib >= 0.0) budget = std::min(budget, options.expert_cache_gib * 1073741824.0);
     if (budget < 0.0) budget = 0.0;
-    // Split by each class's share of a token's expert bytes.
-    const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
-    std::array<std::size_t, 2> want{
-        static_cast<std::size_t>(budget * (1.0 - share1) / static_cast<double>(s.record_bytes[0])),
-        static_cast<std::size_t>(budget * share1 / static_cast<double>(s.record_bytes[1]))};
+    // Split by each class's share of a token's expert bytes. A class no layer
+    // uses has no record size (`traffic` and `record_bytes` are both zero), and
+    // dividing by it used to produce a NaN whose cast to size_t is a huge count:
+    // a model stored entirely in one format then asked for a full arena of
+    // zero-byte slots in the other class. Give it none.
+    std::array<std::size_t, 2> want{};
+    if (traffic[0] + traffic[1] != 0) {
+        const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
+        for (int cls = 0; cls < 2; ++cls) {
+            if (s.record_bytes[cls] == 0 || traffic[cls] == 0) continue;
+            const double share = cls == 1 ? share1 : 1.0 - share1;
+            want[cls] = static_cast<std::size_t>(budget * share / static_cast<double>(s.record_bytes[cls]));
+        }
+    }
     for (int cls = 0; cls < 2; ++cls) {
         want[cls] = std::min<std::size_t>(want[cls], static_cast<std::size_t>(kTableEntries));
         // Allocate in chunks so a fragmented heap still yields most slots.
