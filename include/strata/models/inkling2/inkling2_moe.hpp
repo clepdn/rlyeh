@@ -14,8 +14,13 @@ inline constexpr int kMoeTop = 8;
 inline constexpr int kMoeMaxRoutes = 8 * kMoeTop;
 inline constexpr int kMoeConvTaps = 4;
 // FFN post-conv history slots per channel: a ring indexed by the absolute
-// position (docs/models/inkling2-mtp.md, "State rollback").
-inline constexpr int kMoeConvHistory = 4;
+// position (docs/models/inkling2-mtp.md, "State rollback"). It must be wider
+// than the largest number of positions a speculative verify consumes past the
+// prefix it keeps (kAttentionDecodeRows = 8) plus the three positions a
+// convolution reads back, or the rejected rows would overwrite the taps the next
+// forward's convolution reads: 8 + 3 < 16, and a power of two keeps the index a
+// mask.
+inline constexpr int kMoeConvHistory = 16;
 inline constexpr int kMoeMaxBatch = 65535;
 
 enum class MoeExpertFormat { Nvfp4, Q5K_Q8_0 };

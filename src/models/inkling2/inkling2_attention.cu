@@ -33,9 +33,13 @@ constexpr int kExtent = kAttentionExtent;
 constexpr int kTable = kExtent + 1;
 constexpr int kDyn = kKvHeads * 4;
 constexpr int kConvChannels = 2 * kKv + kEmb;
-// Short-conv history slots per channel: a four-slot ring indexed by the absolute
-// position (docs/models/inkling2-mtp.md, "State rollback").
-constexpr int kHistorySlots = 4;
+// Short-conv history slots per channel: a ring indexed by the absolute position
+// (docs/models/inkling2-mtp.md, "State rollback"). kAttentionHistorySlots is 16,
+// not 4: a speculative verify consumes up to kAttentionDecodeRows positions and
+// keeps only a prefix, and its rejected rows write the slots of the positions
+// they occupy, so a ring of 8 + 3 or fewer slots would have the taps of the next
+// forward's convolution overwritten by the rejections.
+constexpr int kHistorySlots = kAttentionHistorySlots;
 constexpr int kHistory = kHistorySlots * kConvChannels;
 constexpr int kThreads = 128;
 constexpr float kEps = 1.0e-6F;

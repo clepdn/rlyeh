@@ -200,8 +200,9 @@ __global__ void post_convolve(const float* x, const float* history, const float*
         convolve(x, history + 2 * kHistorySlots * kKv, taps, nullptr, kEmb, start + t, start, c);
 }
 
-// Every position of the chunk stores its own sample, so the ring holds the last
-// four positions whatever a later rollback keeps.
+// Every position of the chunk stores its own sample, so the ring keeps every
+// position this chunk wrote -- including the ones a speculative rewind rejects,
+// which is why it is 16 slots wide (inkling2_attention.cu: kHistorySlots).
 __global__ void save_history(float* history, const float* k0, const float* v0,
                              const float* post0, int tokens, int start, int* position) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

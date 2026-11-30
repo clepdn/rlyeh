@@ -75,7 +75,8 @@ __global__ void decode_output_project(const void* weights, const float* input, f
     if (lane != 0) return;
     // The ring slot of every position is `q & (kHistorySlots - 1)`, and the
     // position arrives by value: the counter this kernel advances must not be
-    // read by another block.
+    // read by another block. kHistorySlots is 16 so the rows a speculative
+    // verify rejects cannot displace the three taps the next forward reads.
     float* state = history + 2 * kHistorySlots * kKv + kHistorySlots * row;
     const int q = start;
     float convolution = 0.0F;

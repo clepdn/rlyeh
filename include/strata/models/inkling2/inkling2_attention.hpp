@@ -21,6 +21,12 @@ inline constexpr int kAttentionMaxSequences = 64;
 // sequence, and the Q8_0 projections keep the decode accumulating order only
 // up to eight rows (the batched matvec specializations).
 inline constexpr int kAttentionDecodeRows = 8;
+// Short-conv history slots per channel, a ring indexed by the absolute position
+// (docs/models/inkling2-mtp.md, "State rollback"). Wider than a verify's row
+// count plus the three positions a convolution reads back, so the rows a
+// speculative rewind rejects cannot displace the taps the next forward reads;
+// a power of two keeps the index a mask.
+inline constexpr int kAttentionHistorySlots = 16;
 
 // Device pointers to native GGUF payloads of ONE physical block. Norm weights
 // are shared (same pointer) across Q/K/V on SWA layers. Dynamic taps are null
