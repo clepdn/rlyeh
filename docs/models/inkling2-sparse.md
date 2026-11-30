@@ -8,15 +8,20 @@ everywhere, so prefill logits and the KV the prompt writes are unchanged.
 Default off; with the flag off nothing below runs and every existing golden,
 long gate and bit-identity test is unchanged.
 
-**Status: the mechanism works and makes decode much faster, but the selection
-is not good enough to turn on for a real prompt yet.** At 128k with the
-four-bit cache it lifts decode from 19.50 to 28.98 tok/s (attention 26.10 to
-8.58 ms/token) and leaves prefill byte-identical; on the 10k and 32k
-long-context gates, however, the 125-page selection moves the decode logits by
-rel-L2 0.93-0.97 (top-1 9/17 and 8/17), which is far beyond "some drift". The
-synthetic gates are green and the mechanism is exact when every page is
-selected, so the open question is the sketch's ranking quality on a real
-checkpoint's keys (see [Quality](#quality)).
+**Status: works, and measured end to end on the real checkpoint.** With the
+four-bit cache, decode goes 36.92 -> 39.63 tok/s at 32k, 29.90 -> 33.09 at 64k
+and 23.57 -> 29.96 at 128k, the attention phase falls from 23.05 to 14.04
+ms/token at 128k, and prefill is byte-identical between the arms. The
+long-context gates pass with the flag on (10k 0.071 and 32k 0.161 rel-L2 against
+the llama.cpp goldens, top-1 16/17 and 17/17, no failures), the 3k gate is
+byte-identical to dense because it selects every page, and a 64k needle test
+retrieves the needle in both arms. The first ranking - a two-bit mean-key
+sketch - did not: it measured 0.93 and 0.97 rel-L2 with top-1 9/17 and 8/17,
+which is what the per-coordinate bounds in [Sketch](#sketch) replaced.
+
+Default is still off, because the flag buys decode speed at a measured cost in
+decode fidelity (32k rel-L2 0.161 against 0.080 dense) and nobody has yet judged
+that trade on a real workload.
 
 ## Why the full visits, and why only at decode
 
@@ -254,6 +259,7 @@ steps only.
 | --- | --- | ---: | ---: | ---: | ---: |
 | 32,768 `/` 32 | exact | 3.75 GiB / 867 slots | 181.46 | 36.92 | 9.92 |
 | 32,768 `/` 32 | `SPARSE=1` | 3.74 GiB / 864 slots | 181.37 | 39.63 | 8.24 |
+| 65,536 `/` 32 | exact | 3.46 GiB / 801 slots | 173.25 | 29.90 | 14.23 |
 | 65,536 `/` 32 | `SPARSE=1` | 3.44 GiB / 796 slots | 172.86 | 33.09 | 10.78 |
 | 131,072 `/` 32 | exact | 2.90 GiB / 670 slots | 158.70 | 23.57 | 23.05 |
 | 131,072 `/` 32 | `SPARSE=1` | 2.87 GiB / 663 slots | 158.94 | 29.96 | 14.04 |
