@@ -137,7 +137,8 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     auto profile = runtime.profile();
     std::cout << "context=" << runtime.options().context << " chunk=" << runtime.options().chunk
               << " arena=" << profile.expert_cache_bytes / (1ULL << 20) << "MiB slots="
-              << profile.expert_cache_slots << " drafter=" << (runtime.drafter() != nullptr ? "on" : "off") << '\n';
+              << profile.expert_cache_slots << " drafter=" << (runtime.drafter() != nullptr ? "on" : "off")
+              << " drafter_vram=" << profile.drafter_bytes / (1ULL << 20) << "MiB\n";
     const auto prompt = std::span(ids).first(prefill_tokens);
 
     // One greedy decode of `count` tokens from a fresh sequence: prefill, then

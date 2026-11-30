@@ -249,9 +249,6 @@ public:
     // The block's post-norm hidden rows of the last call, BF16 [block][hidden],
     // for the device/reference comparison.
     [[nodiscard]] bool read_hidden(std::uint16_t* out, std::size_t elements, std::string& error);
-    // The folded Markov projection as this object derived it, BF16 [rank][vocab]
-    // (rows of the vocabulary the target's head has).
-    [[nodiscard]] bool read_fold(std::uint16_t* out, std::size_t elements, std::string& error);
     [[nodiscard]] std::size_t vram_bytes() const noexcept;
 
 private:

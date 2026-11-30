@@ -26,7 +26,6 @@ bool MtpDevice::compute_f_rnn(const std::uint16_t*, std::size_t, float*, std::st
     return unavailable(error);
 }
 bool MtpDevice::read_hidden(std::uint16_t*, std::size_t, std::string& error) { return unavailable(error); }
-bool MtpDevice::read_fold(std::uint16_t*, std::size_t, std::string& error) { return unavailable(error); }
 std::size_t MtpDevice::vram_bytes() const noexcept { return 0; }
 
 }  // namespace strata::inkling2

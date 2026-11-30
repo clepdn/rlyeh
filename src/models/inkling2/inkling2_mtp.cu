@@ -10,6 +10,7 @@
 
 #include "strata/kernels/ggml_quant_device.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -40,6 +41,16 @@ constexpr int kTaps = 4;
 constexpr int kLayers = 3;
 constexpr int kThreads = 256;
 constexpr int kMaxRows = 8;
+// The folded Markov projection is stored Q8_0 along the vocabulary, the format
+// the target's head already ships: one block of 32 consecutive token rows with
+// a shared binary16 scale. It is the drafter's largest per-step read (one pass
+// per draft step), so halving it is the one cost this side of a block can move.
+constexpr int kFoldBlock = 32;
+struct FoldBlock {
+    std::uint16_t d;          // binary16 scale
+    std::int8_t qs[kFoldBlock];
+};
+static_assert(sizeof(FoldBlock) == 34, "a Q8_0 block is 34 bytes");
 
 bool ok(cudaError_t code, const char* operation, std::string& error) {
     if (code == cudaSuccess) return true;
@@ -329,26 +340,56 @@ __global__ void markov_gate(const float* raw, const float* state, float* new_sta
     latent[i] = bf16_to_float(float_to_bf16(tanhf(out_raw)));
 }
 
-// bias[v] = sum_r latent[r] * fold[r][v] for BF16 fold [rank][vocab].
 // bias[v] = fold_bias[v] + sum_r latent[r] * fold[r][v], the reference's
-// head(hidden_out(latent) + hidden_out.bias) with both halves folded.
-__global__ void bias_gemv(const float* latent, const std::uint16_t* fold, const float* fold_bias, float* bias,
-                          int vocab) {
+// head(hidden_out(latent) + hidden_out.bias) with both halves folded. The fold
+// is Q8_0 along the vocabulary: thread v reads its block's scale (all 32 lanes
+// of a warp read the same one, so it broadcasts) and one int8.
+__global__ void bias_gemv(const float* latent, const FoldBlock* fold, const float* fold_bias, float* bias,
+                          int vocab, int blocks) {
     const int v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= vocab) return;
+    const auto block_index = static_cast<std::size_t>(v / kFoldBlock);
+    const int lane = v & (kFoldBlock - 1);
     float sum = fold_bias[v];
-    for (int r = 0; r < kRank; ++r) sum = fmaf(latent[r], bf16_to_float(fold[static_cast<std::size_t>(r) * vocab + v]), sum);
+    for (int r = 0; r < kRank; ++r) {
+        const FoldBlock& block = fold[static_cast<std::size_t>(r) * blocks + block_index];
+        sum = fmaf(latent[r], __half2float(__ushort_as_half(block.d)) * static_cast<float>(block.qs[lane]), sum);
+    }
     bias[v] = sum;
 }
 
 // fold[r][v] = sum_h W_head[v][h] * hidden_out[r][h] over the Q8_0 head: the
 // existing batched matvec writes y[row][columns], i.e. exactly this layout, in
-// row batches of the decode width. Converts to BF16 in place afterwards.
+// row batches of the decode width.
+//
+// The block's post-norm hidden rows are read back to the host as BF16.
 __global__ void f32_to_bf16(const float* in, std::uint16_t* out, std::size_t count) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < count) out[i] = float_to_bf16(in[i]);
 }
 
+// The fold is then quantized Q8_0 along the vocabulary (32 consecutive tokens
+// per scale), the same way ggml quantizes a row: d = amax/127, q = round(x/d).
+// One warp per block, one lane per token; tokens past the vocabulary are zero
+// and the block's scale covers only the real ones.
+__global__ void fold_to_q8_0(const float* in, FoldBlock* out, int vocab, int blocks) {
+    const int row = blockIdx.y;
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x & (kFoldBlock - 1);
+    const int v = b * kFoldBlock + lane;
+    const float x = v < vocab ? in[static_cast<std::size_t>(row) * vocab + v] : 0.0F;
+    float amax = fabsf(x);
+    for (int offset = kFoldBlock / 2; offset > 0; offset /= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, offset));
+    }
+    const float d = amax / 127.0F;
+    FoldBlock& block = out[static_cast<std::size_t>(row) * blocks + b];
+    if (lane == 0) block.d = __half_as_ushort(__float2half(d));
+    const float inverse = d > 0.0F ? 1.0F / d : 0.0F;
+    float q = rintf(x * inverse);
+    q = fminf(fmaxf(q, -127.0F), 127.0F);
+    block.qs[lane] = static_cast<std::int8_t>(q);
+}
 
 // The block's input rows: the anchor's target embedding, then masks.
 __global__ void fill_block(float* x, const std::uint16_t* anchor, const std::uint16_t* mask_embed) {
@@ -486,8 +527,9 @@ struct MtpDevice::State {
         float* rnn_bias{};          // [3 * rank]
         const void* hidden_out{};   // [hidden][rank] BF16
         float* hidden_out_bias{};   // [hidden]
-        std::uint16_t* fold{};      // [rank][vocab] BF16
+        FoldBlock* fold{};          // [rank][fold_blocks] Q8_0 along the vocabulary
         float* fold_bias{};         // [vocab] FP32: the head applied to hidden_out.bias
+        int fold_blocks{};          // Q8_0 blocks per rank row (vocab padded to 32)
     } markov;
 
     // Context K/V: one ring per layer, `slots` rows of [kv_heads][head_dim].
@@ -746,12 +788,17 @@ bool MtpDevice::initialize(const MtpCheckpoint& checkpoint, const void* head_q8,
                 return false;
             }
         }
-        if (!s->alloc(s->markov.fold, static_cast<std::size_t>(kRank) * vocab, error) ||
+        // Q8_0 needs whole 32-token blocks, so the fold's row is padded: the
+        // vocabulary (200058 rows) is not a multiple of 32, and the padding is
+        // zero, which the quantizer's amax then ignores.
+        s->markov.fold_blocks = (vocab + kFoldBlock - 1) / kFoldBlock;
+        if (!s->alloc(s->markov.fold, static_cast<std::size_t>(kRank) *
+                                           static_cast<std::size_t>(s->markov.fold_blocks), error) ||
             !ok(cudaGetLastError(), "fold buffers", error)) {
             return false;
         }
-        f32_to_bf16<<<(static_cast<unsigned>(static_cast<std::size_t>(kRank) * vocab) + 255) / 256, 256, 0, s->stream>>>(
-            fold_f32, s->markov.fold, static_cast<std::size_t>(kRank) * vocab);
+        fold_to_q8_0<<<dim3(static_cast<unsigned>(s->markov.fold_blocks), kRank), kFoldBlock, 0, s->stream>>>(
+            fold_f32, s->markov.fold, vocab, s->markov.fold_blocks);
         if (!ok(cudaGetLastError(), "fold conversion", error) ||
             !ok(cudaStreamSynchronize(s->stream), "wait for the fold", error)) {
             return false;
@@ -1004,7 +1051,7 @@ bool MtpDevice::draft_block(int position, std::uint32_t anchor, const std::uint1
             s.raw, s.ctx_term + static_cast<std::size_t>(step) * 3U * kRank, 3 * kRank);
         markov_gate<<<1, kRank, 0, s.stream>>>(s.raw, s.state, s.state, s.latent);
         bias_gemv<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(s.latent, s.markov.fold, s.markov.fold_bias,
-                                                             s.bias, s.vocab);
+                                                             s.bias, s.vocab, s.markov.fold_blocks);
         step_logits<<<(s.vocab + 255) / 256, 256, 0, s.stream>>>(
             s.base + static_cast<std::size_t>(step) * s.vocab, s.bias, s.step, s.vocab, s.softcap);
         argmax_row<<<1, 256, 0, s.stream>>>(s.step, s.vocab, s.token);
@@ -1031,17 +1078,6 @@ bool MtpDevice::read_hidden(std::uint16_t* out, std::size_t elements, std::strin
     return ok(cudaMemcpyAsync(out, state_->hidden, static_cast<std::size_t>(kBlock) * kHidden * sizeof(std::uint16_t),
                               cudaMemcpyDeviceToHost, state_->stream), "read hidden", error) &&
            ok(cudaStreamSynchronize(state_->stream), "wait for hidden", error);
-}
-
-bool MtpDevice::read_fold(std::uint16_t* out, std::size_t elements, std::string& error) {
-    const std::size_t count = static_cast<std::size_t>(kRank) * static_cast<std::size_t>(state_ ? state_->vocab : 0);
-    if (!state_ || out == nullptr || elements < count) {
-        error = "Inkling 2 drafter: invalid fold read";
-        return false;
-    }
-    return ok(cudaMemcpyAsync(out, state_->markov.fold, count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost,
-                              state_->stream), "read fold", error) &&
-           ok(cudaStreamSynchronize(state_->stream), "wait for fold", error);
 }
 
 std::size_t MtpDevice::vram_bytes() const noexcept { return state_ ? state_->bytes : 0; }
