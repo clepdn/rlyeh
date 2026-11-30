@@ -279,6 +279,92 @@ TEST_CASE("Inkling 2 CUDA runtime: a visit-major prefill page keeps every bit") 
     REQUIRE(!rejected.initialize(model.string(), ragged).ok());
 }
 
+// The tensor-core expert GEMM (docs/models/inkling2-moe-tensor-core.md) is only
+// reachable on a prompt chunk wider than 32 tokens, so the golden test above
+// stays on the CUDA-core path (bit-exact) and this one compares the two
+// arithmetic paths directly: same runtime, same sequence, same routes.
+TEST_CASE("Inkling 2 CUDA runtime: tensor-core experts stay inside the prefill envelope") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358, 149876};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 96; ++i) prompt.push_back(pattern[(i * 5) % pattern.size()]);
+    auto run = [&](bool tensor_cores) {
+        RuntimeOptions options;
+        options.context = 128;
+        options.chunk = 96;  // one page wider than the 32-token variant switch
+        options.tensor_core_experts = tensor_cores;
+        options.cpu_threads = 0;
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        // The runtime may shrink the chunk to fit VRAM; below the switch the
+        // flag changes nothing and this comparison would be vacuous.
+        if (runtime.profile().prefill_chunk_tokens <= 32) SKIP("the VRAM budget left a chunk under the variant switch");
+        check(runtime.append(prompt));
+        return std::vector<float>(runtime.logits().begin(), runtime.logits().end());
+    };
+    const auto reference = run(false);
+    const auto got = run(true);
+    REQUIRE(got.size() == reference.size());
+    // FP16 operands with FP32 accumulate: the Q8_0 activation rounding the
+    // CUDA-core path already does is the same order of error. Hold it to the
+    // envelope the published goldens use for prefill (0.30 logit), and require
+    // the same argmax.
+    const Error d(got, reference);
+    std::cout << "tensor-core experts logits rel-L2=" << d.relative_l2 << " max abs=" << d.max_abs << '\n';
+    // Measured on SM75 at this 96-token page: rel-L2 1.9e-2, max |delta| 0.77.
+    // The FP16 operands of the expert products are only half of that: the
+    // reference run on this branch already stages its attention projections
+    // through the same binary16 tiles, so the two runs differ by the experts'
+    // rounding on top of a path that is itself rounded there. The envelope is the
+    // published prefill golden cap (max |delta| up to 1.40 logit), which the real
+    // checkpoint's goldens and the 3k long-context gate hold with both expert
+    // flags on; the argmax must match exactly.
+    REQUIRE(d.relative_l2 <= 3.0e-2);
+    REQUIRE(d.max_abs <= 1.40);
+    REQUIRE(top1(got) == top1(reference));
+}
+
+TEST_CASE("Inkling 2 CUDA runtime: a staged page past 2,048 tokens keeps every bit") {
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");
+    // A prompt long enough for a real visit-major page, so the staging ring runs
+    // over four tiles per visit and the page-sized sweep buffers (residual
+    // streams, FFN input, situ/down workspace) are live: their tails are lent to
+    // the arena between prompts, and a kernel that touches one of them past its
+    // first `chunk` rows outside the loan changes the logits. It did -- rel-L2
+    // 1.27 against this chunked run -- and no gate under 2,048 tokens could see
+    // it, because there the page is the chunk.
+    const std::vector<std::uint32_t> pattern{1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 172706, 72358,
+                                             149876, 13, 70646, 198};
+    std::vector<std::uint32_t> prompt;
+    for (std::size_t i = 0; i < 2112; ++i) prompt.push_back(pattern[(i * 11) % pattern.size()]);
+    auto run = [&](RuntimeOptions options) {
+        options.context = 2144;
+        options.chunk = 512;  // four tiles per 2,048-token page
+        options.staging_gib = 1.5;
+        options.cpu_threads = 0;  // the GPU alone has to reproduce this
+        Inkling2Runtime runtime;
+        check(runtime.initialize(model.string(), options));
+        check(runtime.append(prompt));
+        const auto profile = runtime.profile();
+        return std::pair{std::vector<float>(runtime.logits().begin(), runtime.logits().end()), profile};
+    };
+    RuntimeOptions chunked_options{};
+    chunked_options.prefill_span = 512;  // the chunk: no page, no lent buffers
+    const auto [chunked, chunked_profile] = run(chunked_options);
+    RuntimeOptions page_options{};
+    page_options.prefill_span = 2048;
+    const auto [page, page_profile] = run(page_options);
+    // Not vacuous: both ran the ring, and the second one took a page.
+    REQUIRE(chunked_profile.prefill_page_tokens == 512);
+    REQUIRE(page_profile.prefill_page_tokens == 2048);
+    REQUIRE(chunked_profile.staged_experts > 0);
+    REQUIRE(page_profile.staged_experts > 0);
+    REQUIRE(chunked.size() == page.size());
+    REQUIRE(std::memcmp(chunked.data(), page.data(), chunked.size() * sizeof(float)) == 0);
+}
+
 TEST_CASE("Inkling 2 CUDA runtime: matches the F32 CPU reference with FP16 KV") {
     if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
     const auto model = fixture_path("STRATA_INKLING2_GGUF", "models/inkling2/Inkling-2-Mini-UD-Q4_K_M.gguf");

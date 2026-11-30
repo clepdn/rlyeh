@@ -712,6 +712,10 @@ if(BUILD_TESTING)
     # `pack` needs the checkpoint; `inspect` and the planning paths do not.
     add_executable(strata-inkling2-cartridge apps/strata_inkling2_cartridge.cpp)
     target_link_libraries(strata-inkling2-cartridge PRIVATE strata_core)
+    # One-shot prefill/decode benchmark that drives Inkling2Runtime directly and
+    # prints the device's CUDA-event profile (apps/strata_inkling2_prefill.cpp).
+    add_executable(strata-inkling2-prefill apps/strata_inkling2_prefill.cpp)
+    target_link_libraries(strata-inkling2-prefill PRIVATE strata_core)
 
     add_executable(strata-inkling2-long-context tests/inkling2_long_context.cpp)
     target_link_libraries(strata-inkling2-long-context PRIVATE strata_core)

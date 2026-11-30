@@ -271,6 +271,10 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            }() &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
+           flag("STRATA_INKLING2_TC_EXPERTS", o.tensor_core_experts) &&
+           number("STRATA_INKLING2_STAGING_GIB", o.staging_gib, 0.0, 64.0) &&
+           count("STRATA_INKLING2_LEND_TAILS", o.lend_page_tails, 4294967295.0) &&
+           flag("STRATA_INKLING2_PROFILE", o.profile) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
            count("STRATA_INKLING2_SPARSE_TOPK", o.sparse_top_pages, kSparseMaxTopPages) &&
            flag("STRATA_INKLING2_KV4", o.kv4) &&
@@ -304,6 +308,65 @@ struct Inkling2Runtime::State {
     std::uint64_t expert_vram_uses{};
     std::vector<double> token_weight;
     double residency_ms{};
+    // The arena slots a prefill page borrows as its staging ring, and whether it
+    // holds the borrow now. The cache hands over the highest-indexed slots of
+    // each record class for the page and takes them back -- empty, still scored --
+    // for decode, so decode sees the arena it would have with staging off.
+    std::array<std::size_t, 2> staged_slots{};
+    bool staged_now{};
+    std::vector<ExpertSlotRelease> released;
+    bool begin_staging(std::string& error) {
+        auto& s = *this;
+        if (s.staged_now || s.staged_slots[0] + s.staged_slots[1] == 0) return true;
+        // A promotion copy in flight may be writing a slot the ring is about to
+        // take: land it and let its activation happen before the slots change
+        // hands, or the activation would resurrect a resident in the ring.
+        bool idle{};
+        if (!s.device.wait_promotions(error) || !s.device.promotions_idle(idle, error)) return false;
+        if (!idle) {
+            error = "Inkling 2: expert copies still in flight before a staging page";
+            return false;
+        }
+        s.released.clear();
+        const std::array<std::size_t, 2> counts{s.staged_slots[0], s.staged_slots[1]};
+        s.cache.reserve_slots(counts, s.released);
+        if (!s.device.drop_slots(s.released, error) || !s.device.begin_staging(error)) return false;
+        s.staged_now = true;
+        return true;
+    }
+    // Hand the borrow back. `refill` plans a promotion wave into the slots that
+    // were just released: they come back empty, and a decode step promotes only
+    // eight records per token, so without this a prompt would leave the arena it
+    // lent out half empty for dozens of tokens. The copies go on the device's
+    // copy stream, so they land under the first decode steps.
+    bool end_staging(bool refill, std::string& error) {
+        if (!staged_now) return true;
+        staged_now = false;
+        device.end_staging();
+        cache.release_slots();
+        if (!refill || released.empty()) return true;
+        // Land the last page's promotions first: promote() refuses to start while
+        // copies are in flight, and the refill is worth the few milliseconds.
+        bool idle{};
+        if (!device.wait_promotions(error) || !device.promotions_idle(idle, error) || !idle) return true;
+        promotions.clear();
+        cache.plan(released.size(), promotions);
+        released.clear();
+        if (!device.promote(weights, promotions, error)) return false;
+        // Land them before the caller's first decode step: a decode step only
+        // promotes eight records per token, so a prompt that walked away with the
+        // arena warm would lose the first dozens of tokens to mapped reads (the
+        // CPU workers in the hybrid path). Two hundred milliseconds of prompt
+        // latency buys that back.
+        if (!device.wait_promotions(error) || !device.promotions_idle(idle, error)) return false;
+        return true;
+    }
+    void end_staging() noexcept {
+        if (!staged_now) return;
+        staged_now = false;
+        device.end_staging();
+        cache.release_slots();
+    }
     // Count the chunk's routed uses, then plan the next promotions if the
     // previous batch has landed. Residency only changes between forwards.
     // `budget` is how many expert records this step may plan to promote.
@@ -379,6 +442,18 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     state->options.chunk = std::min(options.chunk, options.context);
     std::string error;
     if (!apply_environment(state->options, error)) return failure(std::move(error));
+    // A staged prefill page amortizes the records it copies over the page, so a
+    // page is what staging wants: with staging on and no page asked for, use
+    // 4,096 tokens (the page every measurement in
+    // docs/models/inkling2-moe-tensor-core.md used), clamped to a whole number of
+    // chunks inside the context.
+    if (state->options.staging_gib > 0.0 && state->options.prefill_span == 0 && state->options.chunk > 1 &&
+        state->options.context >= 2048) {
+        const auto chunk = state->options.chunk;
+        auto page = std::min<std::uint32_t>(4096U, state->options.context);
+        page -= page % chunk;
+        if (page > chunk) state->options.prefill_span = page;
+    }
     // The visit-major page must be whole chunks; see
     // docs/models/inkling2-prefill-span.md. Checked against the requested chunk
     // first, so a bad shape fails before any VRAM is allocated.
@@ -415,6 +490,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     // address is a device pointer the host cannot read.
     state->vram_experts = state->device.vram_experts();
     if (state->vram_experts) state->options.cpu_threads = 0;
+    state->staged_slots = state->device.staged_slots();
     const auto layers = expert_layers(state->weights);
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
         !configured.ok()) return configured;
@@ -517,6 +593,19 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
     auto slot_logits = [&] {
         return std::span<float>(s.logits.data() + static_cast<std::size_t>(slot) * vocab, vocab);
     };
+    // A prompt borrows the arena's top slots for its staging ring for the whole
+    // call; anything else (a decode token) gives them back first, so decode
+    // always runs against the full arena.
+    std::string stage_error;
+    struct StagingPage {
+        State& s;
+        ~StagingPage() { s.end_staging(); }
+    } staging{s};
+    if (tokens.size() > 1) {
+        if (!s.begin_staging(stage_error)) return failure(std::move(stage_error));
+    } else {
+        s.end_staging();
+    }
     while (!tokens.empty()) {
         // The visit-major page is the chunk when no span was asked for, so this
         // is the runtime's chunked path unless STRATA_INKLING2_PREFILL_SPAN set
@@ -554,6 +643,9 @@ ValidationResult Inkling2Runtime::append(int slot, std::span<const std::uint32_t
         s.slot_logits_valid[static_cast<std::size_t>(slot)] = !logits.empty();
         tokens = tokens.subspan(n);
     }
+    // The prompt is done with the arena's top slots: give them back and refill
+    // them before decode.
+    if (!s.end_staging(true, stage_error)) return failure(std::move(stage_error));
     s.failed = false;
     return {};
 }
@@ -582,6 +674,9 @@ ValidationResult Inkling2Runtime::decode_batch(std::span<const int> slot_rows, s
         }
         positions[i] = static_cast<int>(s.slot_position[static_cast<std::size_t>(slot_rows[i])]);
     }
+    // A decode step runs against the whole arena: a prefill page's staging
+    // borrow ends here if it was still held.
+    s.end_staging();
     const auto vocab = static_cast<std::size_t>(s.weights.vocab);
     const auto rows = std::span<float>(s.batch_logits).first(slot_rows.size() * vocab);
     std::string error;

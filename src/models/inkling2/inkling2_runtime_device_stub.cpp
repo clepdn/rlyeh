@@ -33,6 +33,12 @@ bool RuntimeDevice::promote(const RuntimeWeights&, std::span<const ExpertPromoti
 bool RuntimeDevice::vram_experts() const noexcept { return false; }
 bool RuntimeDevice::vram_resident(int, int) const noexcept { return false; }
 bool RuntimeDevice::wait_promotions(std::string& error) { return unavailable(error); }
+std::array<std::size_t, 2> RuntimeDevice::staged_slots() const noexcept { return {0U, 0U}; }
+bool RuntimeDevice::begin_staging(std::string& error) { return unavailable(error); }
+void RuntimeDevice::end_staging() noexcept {}
+bool RuntimeDevice::drop_slots(std::span<const ExpertSlotRelease>, std::string& error) {
+    return unavailable(error);
+}
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return nullptr; }
 std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return {}; }
 void RuntimeDevice::set_hybrid(bool) noexcept {}
