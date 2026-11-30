@@ -520,6 +520,56 @@ works on the RTX 2080 SUPER and faults on Pascal, so the tests now upload it.
    the block cost is `(1 + accepted/block) / spec tok/s`. Fill the cost table
    above with 1k/10k/32k and label SM61 numbers as such.
 
+### The gate, after the round-4 fixes (2026-11-30, RTX 2080 SUPER)
+
+`scripts/inkling2-mtp-gate.sh` style runs, 96 greedy tokens (64 at 32k), 1024-token
+prefill pages, RTX 2080 SUPER with the desktop holding ~2 GiB. Every run decodes
+its prompt plainly, then through the drafter, then plainly again in one process:
+
+| Prompt | context | identity | plain tok/s | spec tok/s | control tok/s | blocks | kept of proposed |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| code | 1024 | 96/96 | 32.3 | 42.4 | 39.6 | 1 | 1 of 2 |
+| prose | 10240 | 96/96 | 35.7 | 37.2 | 30.3 | 1 | 0 of 2 |
+| code | 10240 | 96/96 | 35.6 | 36.1 | 35.0 | 2 | 3 of 4 |
+| prose | 32640 | 64/64 | 35.2 | 36.5 | 37.7 | 1 | 0 of 2 |
+| tool | 1024 | see below | - | - | - | 15 | 37 of 50 |
+
+(`prose` 1k, `tool` 1k and the exact-mode `tool` 1k aborted at the time of that
+window -- a host heap overflow in the draft block, fixed in the same round -- so
+their identity and rates come from a later window; the tool row is the run that
+measured acceptance, and its own rate was taken while the plan was still at the
+old single-bad-block back-off.)
+
+Every plain-vs-plain control was 256/256 over the same prompts, so the target
+reproduces itself and the identity comparison is between two fixed trajectories.
+The rates are decode only (the prefill is printed separately) and the residual
+spread is the box, which was shared with four other agents throughout: the same
+prompt measures 30-36 tok/s plain across runs.
+
+The drafter itself is good where the prompt suits it: on the tool-style prompt its
+first blocks proposed `220, 100682` against the target's `220, 100682` (kept 2 of
+2), then 7, 18 against 7, 18 (kept 2 of 2), then 26 against 26 -- 15 accepted of 17
+proposed over the turn. What keeps the win small is the cost side:
+
+Measured block cost (the runner prints `draft_ms` and `verify_ms` per block; the
+spec bench does not profile the visits separately, so these are totals):
+
+| Step | ms |
+| --- | ---: |
+| one decode token (the plan's own EMA) | 21.6 - 28.7 |
+| verify, 2 rows | 65 - 75 |
+| verify, 3 rows | 106 (a contended run measured 175) |
+| draft, width 2, before the count fix | 12 - 24 |
+| draft, width 2, after it | not measured yet |
+
+A verify of `1 + w` rows costs about `w` decode steps in expert reads, because
+each row's tokens route to their own experts and the grouped projection only
+shares the records two rows happen to hit. So a block pays only when the drafts
+land: width 2 needs both of two, width 7 needs about six of seven (measured
+acceptance 88% on tool-style, 50-75% elsewhere). With the adaptive plan the
+result is a wash (within the plan's 3% exploration bound); at a pinned width the
+numbers are in "Round 4, the block's economics".
+
 ### The gate's first real result (2026-11-30, RTX 2080 SUPER)
 
 `scripts/inkling2-mtp-gate.sh`, 96 greedy tokens per prompt, one process per
