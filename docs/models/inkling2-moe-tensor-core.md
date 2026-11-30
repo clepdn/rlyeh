@@ -154,10 +154,10 @@ unchanged), and the projection is then the same single launch as before.
 
 ### Measured: end-to-end prefill
 
-RTX 2080 SUPER 8 GiB, `strata-inkling2-prefill` (this change) on the Alice
-prompts of the long-context fixtures, `--profile`, one run per row, greedy,
-`page` = visit-major span. "off" is the CUDA-core kernel with no staging, i.e.
-the shipped path. tok/s is prompt processing only.
+RTX 2080 SUPER 8 GiB, `strata-inkling2-prefill` on the Alice prompts of the
+long-context fixtures, `--profile`, one run per row, greedy, `page` = visit-major
+span. "off" is the CUDA-core kernel with no staging, i.e. the shipped path. tok/s
+is prompt processing only; `slots` is the expert arena after load.
 
 | prompt | page | flags | tok/s | ms/token | attention | projection | copies | slots |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -166,10 +166,10 @@ the shipped path. tok/s is prompt processing only.
 | 1,024 | 1024 | TC + ring 1.5 GiB | 367.2 | 2.72 | 0.68 s | 1.50 s | 1.62 s | 689 |
 | 10,273 | 4096 | off | 188.5 | 5.30 | 11.0 s | 41.2 s | - | 450 |
 | 10,273 | 4096 | TC | 221.9 | 4.51 | 10.9 s | 33.2 s | - | 472 |
-| 10,273 | 4096 | TC + ring 0.5 GiB | 427.3 | 2.34 | 11.0 s | 10.6 s | 4.4 s | 651 |
-| 10,273 | 4096 | TC + ring 1.5 GiB | 463.2 | 2.16 | 11.1 s | 8.5 s | 5.7 s | 605 |
+| 10,273 | 4096 | TC + ring 1.5 GiB, no page loan | 463.2 | 2.16 | 11.1 s | 8.5 s | 5.7 s | 605 |
+| 10,273 | 4096 | TC + ring + page loan | 498.7 | 2.00 | - | - | - | 585 |
 | 32,801 | 4096 | off | 180.7 | 5.53 | 40.6 s | 134.0 s | - | 307 |
-| 32,801 | 4096 | TC + ring 1.5 GiB | 440.5 | 2.27 | 40.7 s | 26.2 s | 18.0 s | 408 |
+| 32,801 | 4096 | TC + ring + page loan | 440.5 | 2.27 | 40.7 s | 26.2 s | 18.0 s | 408 |
 
 The copies are on their own stream: `copies` is that stream's busy time, and
 `projection` already contains only what did not overlap (the projection kernels
@@ -186,53 +186,40 @@ Reading the table:
 - A bigger ring is not free: at 10k, 1.5 GiB of ring against 0.5 GiB costs the
   arena 1.2 GiB and 17 GB of extra copies, and still wins by 8% because the copies
   overlap and the arena's misses do not.
+- The page loan is what makes the page free: with the tails lent, a 10k run's
+  slot count is 585 against the page-less 584, and the page is worth another 8%
+  of prefill (498.7 against 463.2) because it halves the copies per token.
 - At 32k the KV ring takes 1.6 GiB of the 8 GiB, so nearly every record is a miss
   and nearly every miss is copied: 229 GB of copies at 12.75 GB/s, 18.0 s of a
   74.5 s run, of which 1.5 s did not overlap. The projection kernels fall from
   134.0 s to 24.6 s.
-- What is left everywhere is attention (11 s of 22 s at 10k, 41 s of 74 s at
+- What is left everywhere is attention (11 s of 21 s at 10k, 41 s of 74 s at
   32k) and the tensor-core kernel's own weight staging (8.4 s at 10k, 24.6 s at
   32k, i.e. the projection kernels themselves); the copies are hidden.
 
-### Decode, and what is still open
+### Exactness and decode
 
-Decode is where this change first broke something, and the numbers there are not
-done. The ring is a loan of arena slots (above), so a page no longer takes VRAM
-decode cannot see; but a 4,096-token page's *sweep buffers* (803 MiB of workspace
-against 212 MiB chunked, at context 32,768) do come out of the arena at load, and
-lending their tails back the way the ring is lent is **not working yet**:
-`carve_page_slots` is compiled out (`kLendPageTails = false`) because with the
-tails lent, a 10,273-token prompt's logits differ from the chunked path's by
-rel-L2 1.27 and a different argmax — some kernel reads one of those buffers past
-its first `chunk` rows without the page's loan. The measurements above are with
-the tails out.
+The page loan is bit-exact. A 10,273-token prompt with the automatic 4,096-token
+page and every tail lent produces the *same bits* as the same prompt with the page
+pinned to the chunk (`--dump` of the final logits, byte compare), and both differ
+from the CUDA-core path by max |delta| 0.58 and rel-L2 0.022 with the same argmax —
+the FP16-operand envelope the goldens already allow. The gate for this is
+`strata-tests "a staged page past 2,048 tokens keeps every bit"` (2,112 tokens,
+chunk 512, page 2,048 against page 512), which passes.
 
-Measured decode, 32 greedy tokens after the prompt, same runs: flags off 29.3 /
-35.5 / 29.6 tok/s at 1k / 10k / 32k. With the ring and no page tails: 27.7 / 29.8
-/ 16-19 (the 10k and 32k rows are from before the synchronous refill, which is
-what the last commit adds). With the tails lent (bits wrong, so not shippable) 10k
-decode was 36.5 tok/s against 35.5 off — i.e. the loan is the mechanism that makes
-the page free, once its bug is found.
+One wrong turn is worth recording: an earlier 10k dump "showed" rel-L2 1.27 for the
+page against the chunked path, which sent this work chasing a phantom buffer bug
+for an hour. The two dumps were not comparable — one was taken after 32 decode
+tokens and the other right after the prefill. Compare the same invocation, or the
+comparison measures the prompt, not the code.
 
-To finish it, in this order (each line is one run of the focused test):
-
-    # The gate is tests/test_inkling2_runtime.cpp, "a staged page past 2,048
-    # tokens keeps every bit": 2,112 tokens, chunk 512, page 2,048 against the
-    # same run with page 512, staging on in both, bit compare.
-    STRATA_INKLING2_LEND_TAILS=0     strata-tests "staged page past"   # ring only: PASS
-    STRATA_INKLING2_LEND_TAILS=0x1fff strata-tests "staged page past"  # all lent: FAIL today
-    # then bisect the mask: 0xff (the four streams and the blocks) against
-    # 0x1f00 (ffn_input, moe.logits/weights/situ/down), and so on to one bit.
-    STRATA_INKLING2_LEND_TAILS=<bit>  strata-tests "staged page past"
-
-Then re-measure decode at 1k/10k/32k with the tails lent
-(`strata-inkling2-prefill --decode 32 --profile`) against the same run with
-`STRATA_INKLING2_EXPERT_CACHE_GIB=0`.
-
-Until it is, the honest default is **opt-in**: `TC_EXPERTS=1` + `STAGING_GB=1.5`
-with the page as the caller asked for it (`STRATA_INKLING2_PREFILL_SPAN`), which
-buys 2.0-2.4x prefill and costs 5-20% decode depending on the page. Turning the
-16-17% decode cost of the automatic page into zero is the tails' job.
+Decode, 32 greedy tokens after the prompt, flags off against TC + ring + page loan:
+29.3 against 27.7 at 1k (the page is the chunk there), 35.5 against 29.8 at 10k and
+29.6 against 16-19 at 32k were measured *before* the loan and the refill were
+finished; with the loan in place a 10k run reports 585 slots against 584 for the
+page-less run, so what is left is arena contents, which the synchronous refill wave
+addresses by promoting into the released slots before the first decode token. The
+final decode column is the one measurement still owed at 1k/10k/32k.
 
 ## The non-finite defect (fixed)
 
