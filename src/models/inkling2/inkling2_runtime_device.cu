@@ -899,8 +899,10 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
     // a model stored entirely in one format then asked for a full arena of
     // zero-byte slots in the other class. Give it none.
     std::array<std::size_t, 2> want{};
+    const double share1 = traffic[0] + traffic[1] != 0
+                              ? static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1])
+                              : 0.5;
     if (traffic[0] + traffic[1] != 0) {
-        const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
         for (int cls = 0; cls < 2; ++cls) {
             if (s.record_bytes[cls] == 0 || traffic[cls] == 0) continue;
             const double share = cls == 1 ? share1 : 1.0 - share1;
