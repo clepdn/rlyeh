@@ -69,6 +69,12 @@ struct RuntimeOptions {
     // the intent; it is a mask so the one buffer that is read past `chunk` rows
     // can be found, and 0 keeps the ring's loan only.
     std::uint32_t lend_page_tails{0xFFFFFFFFU};
+    // Debug only (STRATA_INKLING2_STAGE_SYNC): drain both streams at the end of
+    // every staged upload and every projection, so a page runs one step at a
+    // time. If a wrong result disappears with it, the defect is an ordering or
+    // overlap edge between the copy stream and the compute stream, not the
+    // arithmetic.
+    std::uint32_t stage_sync{0};
     bool preload_experts{true};
     // Host budget for one prompt-boundary snapshot of the sequence state, which
     // costs the consumed rows of the eight full-attention visits (32 KiB per

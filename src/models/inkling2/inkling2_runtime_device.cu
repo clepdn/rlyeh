@@ -356,6 +356,7 @@ struct RuntimeDevice::State {
     std::array<std::vector<std::byte*>, 2> stage_host{};  // the same, for issuing the copies
     std::array<int, 2> stage_next{};      // the buffer this class's next visit fills
     bool stage_active{};                  // a prefill page holds the borrow right now
+    bool stage_sync{};                    // STRATA_INKLING2_STAGE_SYNC: debug serialization
     // Rows a chunk-sized forward never touches of the page-sized sweep buffers
     // (the residual streams, the FFN input, the routed situ/down workspace and
     // the route log's row-major companions). They are the *tail* of each buffer:
@@ -700,6 +701,7 @@ struct RuntimeDevice::State {
                                 stream), "upload staged slots", error)) {
             return false;
         }
+        if (stage_sync) (void)cudaStreamSynchronize(copy_stream);
         totals.staged_experts += static_cast<std::uint64_t>(copied);
         totals.staged_bytes += static_cast<std::uint64_t>(copied) * (l.gate_up_bytes + l.down_bytes);
         totals.stage_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count();
@@ -745,6 +747,7 @@ struct RuntimeDevice::State {
         }
         if (!ok(cudaEventRecord(stage_freed[cls_l][buffer], stream), "order staged ring reuse", error)) return false;
         stage_busy[cls_l][buffer] = 1;
+        if (stage_sync) (void)cudaStreamSynchronize(stream);
         return true;
     }
 };
@@ -848,20 +851,30 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     if (s->span > 0 && s->rows > s->chunk) {
         const auto row = static_cast<std::size_t>(kHidden);
         const auto live = static_cast<std::size_t>(s->chunk);
-        auto tail = [&](float* base, std::size_t rows, std::size_t stride) {
-            if (base == nullptr || rows <= live) return;
-            s->page_tails.push_back({base + live * stride, (rows - live) * stride});
+        // `live_rows` is what a chunk-sized forward touches, in the buffer's own
+        // row units -- NOT `chunk` for the route-indexed buffers: a chunk of
+        // `chunk` tokens owns `chunk * kMoeTop` route rows of `moe.situ`,
+        // `moe.down`, `moe.weights` and `moe.ids`' companions. Cutting those tails
+        // at `chunk` route rows lends the arena memory that a decode step writes
+        // (the loop messages live in `moe.down`'s first `6 * chunk` rows, and the
+        // routed projections in the first `chunk * kMoeTop`), which turns into a
+        // NaN two decode steps later: it did.
+        auto tail = [&](float* base, std::size_t rows, std::size_t stride, std::size_t live_rows) {
+            if (base == nullptr || rows <= live_rows) return;
+            s->page_tails.push_back({base + live_rows * stride, (rows - live_rows) * stride});
         };
-        tail(s->current, s->rows, row);
-        tail(s->other, s->rows, row);
-        tail(s->bank_first, s->rows, row);
-        tail(s->bank_last, s->rows, row);
-        for (auto* block : s->blocks) tail(block, s->rows, row);
-        tail(s->ffn_input, s->rows, row);
-        tail(s->moe.logits, s->rows, kMoeExperts);
-        tail(s->moe.weights, static_cast<std::size_t>(s->rows) * kMoeTop, 1);
-        tail(s->moe.situ, static_cast<std::size_t>(s->rows) * kMoeTop, kMoeIntermediate);
-        tail(s->moe.down, static_cast<std::size_t>(s->rows) * kMoeTop, kHidden);
+        tail(s->current, s->rows, row, live);
+        tail(s->other, s->rows, row, live);
+        tail(s->bank_first, s->rows, row, live);
+        tail(s->bank_last, s->rows, row, live);
+        for (auto* block : s->blocks) tail(block, s->rows, row, live);
+        // The FFN input exists only on the page path, so none of it is live in a
+        // chunked forward or a decode token.
+        tail(s->ffn_input, s->rows, row, 0);
+        tail(s->moe.logits, s->rows, kMoeExperts, live);
+        tail(s->moe.weights, static_cast<std::size_t>(s->rows) * kMoeTop, 1, live * kMoeTop);
+        tail(s->moe.situ, static_cast<std::size_t>(s->rows) * kMoeTop, kMoeIntermediate, live * kMoeTop);
+        tail(s->moe.down, static_cast<std::size_t>(s->rows) * kMoeTop, kHidden, live * kMoeTop);
     }
     s->moe.ids = s->route_log;
     s->grouped = options.grouped_prefill;
@@ -911,6 +924,7 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     // sizes are known), the slot map the retarget kernel reads, and two events
     // per ring half to order copies against projections.
     s->staged = options.staging_gib > 0.0 && options.grouped_prefill;
+    s->stage_sync = options.stage_sync != 0;
     if (s->staged) {
         if (!s->alloc(s->stage_slot, kMoeExperts, error)) return false;
         for (int cls_idx = 0; cls_idx < 2; ++cls_idx) {

@@ -388,8 +388,20 @@ TEST_CASE("Inkling 2 CUDA runtime: a staged page past 2,048 tokens keeps every b
             const auto n = std::min<std::size_t>(options.chunk, prompt.size() - offset);
             check(runtime.append(std::span(prompt).subspan(offset, n), trace));
         }
+        // Then decode a few tokens, because the long-context gate's 3k arm dies
+        // in decode (step 4, logits index 0) rather than in the prompt.
+        std::vector<float> steps;
+        for (int step = 0; step < 6; ++step) {
+            const auto row = runtime.logits();
+            REQUIRE(!row.empty());
+            steps.insert(steps.end(), row.begin(), row.end());
+            std::uint32_t next = pattern[static_cast<std::size_t>(step) % pattern.size()];
+            check(runtime.append(std::span(&next, 1)));
+        }
         const auto profile = runtime.profile();
-        return std::pair{std::vector<float>(runtime.logits().begin(), runtime.logits().end()), profile};
+        auto out = std::pair{std::vector<float>(runtime.logits().begin(), runtime.logits().end()), profile};
+        out.first.insert(out.first.begin(), steps.begin(), steps.end());
+        return out;
     };
     RuntimeOptions chunked_options{};
     chunked_options.prefill_span = 1024;  // the chunk: no page, no lent buffers
@@ -403,7 +415,31 @@ TEST_CASE("Inkling 2 CUDA runtime: a staged page past 2,048 tokens keeps every b
     REQUIRE(chunked_profile.staged_experts > 0);
     REQUIRE(page_profile.staged_experts > 0);
     REQUIRE(chunked.size() == page.size());
-    REQUIRE(std::memcmp(chunked.data(), page.data(), chunked.size() * sizeof(float)) == 0);
+    // Per row, so a difference is named by the step it appears at instead of
+    // "the vectors differ".
+    const auto vocab = static_cast<std::size_t>(200058);
+    const auto finite_all = [](const std::vector<float>& values) {
+        return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+    };
+    std::cout << "chunked finite=" << finite_all(chunked) << " page finite=" << finite_all(page)
+              << " meters: chunked page=" << chunked_profile.prefill_page_tokens << " staged=" << chunked_profile.staged_experts
+              << ", page page=" << page_profile.prefill_page_tokens << " staged=" << page_profile.staged_experts << '\n';
+    for (std::size_t at = 0, step = 0; at + vocab <= chunked.size(); at += vocab, ++step) {
+        const auto a = std::span(chunked).subspan(at, vocab);
+        const auto b = std::span(page).subspan(at, vocab);
+        float worst = 0.0F;
+        bool finite = true;
+        for (std::size_t i = 0; i < vocab; ++i) {
+            finite = finite && std::isfinite(a[i]) && std::isfinite(b[i]);
+            worst = std::max(worst, std::abs(a[i] - b[i]));
+        }
+        if (!finite || worst != 0.0F) {
+            std::cout << "step " << step << " page vs chunk: max|d|=" << worst
+                      << (finite ? "" : " NONFINITE") << '\n';
+        }
+        REQUIRE(finite);
+        REQUIRE(worst == 0.0F);
+    }
     // Two visits' last rows out of every traced run, identical between the paths.
     REQUIRE(!traced.empty());
     REQUIRE(std::all_of(chunked.begin(), chunked.end(), [](float v) { return std::isfinite(v); }));

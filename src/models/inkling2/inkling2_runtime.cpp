@@ -286,6 +286,7 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_TC_EXPERTS", o.tensor_core_experts) &&
            number("STRATA_INKLING2_STAGING_GIB", o.staging_gib, 0.0, 64.0) &&
            count("STRATA_INKLING2_LEND_TAILS", o.lend_page_tails, 4294967295.0) &&
+           count("STRATA_INKLING2_STAGE_SYNC", o.stage_sync, 1) &&
            flag("STRATA_INKLING2_PROFILE", o.profile) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
            count("STRATA_INKLING2_SPARSE_TOPK", o.sparse_top_pages, kSparseMaxTopPages) &&
