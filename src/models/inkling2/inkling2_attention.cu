@@ -256,7 +256,6 @@ bool Inkling2Attention::initialize(int context, int max_chunk, int sequences, vo
     // are enqueued after the writes in the same stream.
     state->usable = true;
     state_ = state.release();
-    error.clear();
     return true;
 }
 
@@ -273,7 +272,6 @@ bool Inkling2Attention::reset(std::string& error) {
                   "clear positions", error);
     if (!s.usable) return false;
     for (auto& counters : s.next) counters.fill(0);
-    error.clear();
     return true;
 }
 
@@ -290,7 +288,6 @@ bool Inkling2Attention::reset(int sequence, std::string& error) {
                   "clear positions", error);
     if (!s.usable) return false;
     s.next[index].fill(0);
-    error.clear();
     return true;
 }
 
@@ -469,7 +466,6 @@ bool Inkling2Attention::forward(int visit, int position, int tokens, const Atten
         trace->cache_slots = slots;
         trace->history = history;
     }
-    error.clear();
     return true;
 }
 
@@ -533,7 +529,6 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
                 trace[i].value_mix = nullptr;
             }
         }
-        error.clear();
         return true;
     }
     float* next = s.scratch;
@@ -637,7 +632,6 @@ bool Inkling2Attention::forward_decode(int visit, int rows, const int* sequences
             trace[i].history = history + sequence * s.history_stride;
         }
     }
-    error.clear();
     return true;
 }
 
@@ -759,7 +753,6 @@ bool Inkling2Attention::save_state(std::span<std::byte> out, int sequence, int p
         return false;
     }
     std::memcpy(out.data() + offset, s.next[index].data(), sizeof(int) * kAttentionVisits);
-    error.clear();
     return true;
 }
 
@@ -820,7 +813,6 @@ bool Inkling2Attention::restore_state(std::span<const std::byte> in, int sequenc
     }
     std::memcpy(s.next[index].data(), in.data() + offset, sizeof(int) * kAttentionVisits);
     s.usable = true;
-    error.clear();
     return true;
 }
 

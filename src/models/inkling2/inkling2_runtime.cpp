@@ -358,13 +358,19 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     auto state = std::make_unique<State>();
     state->options = options;
     state->options.chunk = std::min(options.chunk, options.context);
-    // Each step seeds `error` with its name: a failure that forgets to set a
-    // message then still says which call failed instead of printing nothing (the
-    // goldens' empty-message failure was exactly that).
+    // Each step records its name in `stage`, and a failure that set no message
+    // of its own is reported *as* its stage. The name deliberately does not go
+    // into `error` while the step runs: several steps treat a non-empty `error`
+    // as "a previous call already failed" (load_weights skips every save once it
+    // is set), so seeding it made the step that reads it fail by construction.
     std::string error;
-    auto step = [&error](const char* name) { error = std::string("Inkling 2 initialize: ") + name; };
-    step("environment");
-    if (!apply_environment(state->options, error)) return failure(std::move(error));
+    std::string stage = "environment";
+    auto step = [&stage](const char* name) { stage = name; };
+    auto fail = [&error, &stage]() {
+        if (error.empty()) error = "Inkling 2 initialize: " + stage;
+        return failure(std::move(error));
+    };
+    if (!apply_environment(state->options, error)) return fail();
     // The visit-major page must be whole chunks; see
     // docs/models/inkling2-prefill-span.md. Checked against the requested chunk
     // first, so a bad shape fails before any VRAM is allocated.
@@ -374,15 +380,11 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     step("open the checkpoint");
-    if (!map.open(gguf, checkpoint.value.file_size, error)) return failure(std::move(error));
+    if (!map.open(gguf, checkpoint.value.file_size, error)) return fail();
     step("allocate the device buffers");
-    if (!state->device.initialize(state->options, spine_bytes(checkpoint.value), error)) {
-        return failure(std::move(error));
-    }
+    if (!state->device.initialize(state->options, spine_bytes(checkpoint.value), error)) return fail();
     step("load the weights");
-    if (!load_weights(state->device, checkpoint.value, map, state->weights, error)) {
-        return failure(std::move(error));
-    }
+    if (!load_weights(state->device, checkpoint.value, map, state->weights, error)) return fail();
     if (state->options.speculation) {
         if (state->options.prefill_span != 0) {
             return failure("Inkling 2: speculation needs the chunked prefill path (STRATA_INKLING2_PREFILL_SPAN=0)");
@@ -407,9 +409,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     // must keep is allocated, so the drafter above has to exist before the arena
     // is sized: its weights come out of the arena, not out of the reserve.
     step("configure the expert arena");
-    if (!state->device.configure_experts(state->weights, state->options, slots, error)) {
-        return failure(std::move(error));
-    }
+    if (!state->device.configure_experts(state->weights, state->options, slots, error)) return fail();
 
     // The VRAM budget may have shrunk the chunk, so the page is re-derived from
     // the chunk the device actually admitted. Halving keeps a whole number of
@@ -431,7 +431,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     step("configure the residency plan");
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
         !configured.ok()) {
-        if (configured.errors.empty()) configured.errors.emplace_back(error);
+        if (configured.errors.empty()) configured.errors.emplace_back("Inkling 2 initialize: " + stage);
         return configured;
     }
     if (state->options.preload_experts && slots[0] + slots[1] > 0) {
@@ -448,7 +448,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         bool idle{};
         if (!state->device.promote(state->weights, state->promotions, error) ||
             !state->device.wait_promotions(error) || !state->device.promotions_idle(idle, error)) {
-            return failure(std::move(error));
+            return fail();
         }
         state->cache.clear_stats();
     }
@@ -457,7 +457,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         for (const auto& l : state->weights.layer) formats.push_back(l.experts.format);
         if (!state->workers.start(static_cast<int>(state->options.cpu_threads), state->device.mailbox(),
                                   state->device.mapped_experts(), formats, state->weights.beta,
-                                  state->weights.linear_beta, error)) return failure(std::move(error));
+                                  state->weights.linear_beta, error)) return fail();
         state->device.set_hybrid(true);
     }
     state->options.sequences = std::max<std::uint32_t>(1U, state->options.sequences);
@@ -824,6 +824,7 @@ RuntimeProfile Inkling2Runtime::profile() const noexcept {
     p.cpu_ms = cpu.busy_ms;
     p.residency_ms = state_->residency_ms;
     p.prefill_page_tokens = static_cast<std::uint32_t>(state_->plan.page());
+    if (state_->drafter) p.drafter_bytes = state_->drafter->vram_bytes();
     return p;
 }
 void Inkling2Runtime::clear_timings() noexcept {

@@ -322,8 +322,13 @@ struct RuntimeDevice::State {
             !reserve(logits, static_cast<std::size_t>(logit_rows) * 200058) ||
             // Five BF16 slots of `rows` hidden values each; the reserve counts
             // float-sized elements for the footprint report, so this
-            // over-counts, which is the safe direction.
-            (!speculation || !reserve(taps, static_cast<std::size_t>(rows) * kHidden * 5U)) ||
+            // over-counts, which is the safe direction. The taps exist only when
+            // speculation asked for them, and this term must then be "the reserve
+            // failed", not "speculation is off": as `!speculation || ...` it was
+            // true for every ordinary runtime and made this whole chain (which
+            // reads "some reserve failed") return false -- the four runtime
+            // goldens' "initialize: allocate the device buffers", at every chunk.
+            (speculation && !reserve(taps, static_cast<std::size_t>(rows) * kHidden * 5U)) ||
             !reserve(ffn_history, static_cast<std::size_t>(ffn_stride) * kAttentionVisits) ||
             !reserve(m.logits, rows * kMoeExperts) || !reserve(route_log, kAttentionVisits * routes) ||
             !reserve(m.weights, routes) || !reserve(m.situ, routes * kMoeIntermediate) ||
@@ -342,9 +347,14 @@ struct RuntimeDevice::State {
     template<typename T>
     bool alloc(T*& out, std::size_t count, std::string& error) {
         vram.push_back(nullptr);
-        if (!ok(cudaMalloc(&vram.back(), count * sizeof(T)), "allocate device buffer", error)) return false;
+        const std::size_t bytes = count * sizeof(T);
+        // The size is the only thing that names a buffer here (workspace() walks
+        // this same inventory in the same order), so a refusal has to carry it.
+        const std::string what = "allocate a device buffer of " + std::to_string(count) + " x " +
+                                 std::to_string(sizeof(T)) + " B (" + std::to_string(bytes >> 20) + " MiB)";
+        if (!ok(cudaMalloc(&vram.back(), bytes), what.c_str(), error)) return false;
         out = static_cast<T*>(vram.back());
-        totals.vram_bytes += count * sizeof(T);
+        totals.vram_bytes += bytes;
         return true;
     }
 
@@ -417,9 +427,18 @@ int RuntimeDevice::count() noexcept { return ggml_quant_device_count(); }
 
 bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error) {
     int major{}, minor{};
-    if (!ggml_quant_device_initialize(options.device, major, minor, error)) return false;
+    // Every stage is named in `stage`, and a failure that left no message of its
+    // own is reported as its stage. The name stays out of `error` while the stage
+    // runs: a non-empty `error` means "something already failed" to callers that
+    // check it as a flag, so writing it here would break the stage it names.
+    std::string stage = "read the device";
+    const auto fail = [&error, &stage]() {
+        if (error.empty()) error = "Inkling 2 CUDA: " + stage;
+        return false;
+    };
+    if (!ggml_quant_device_initialize(options.device, major, minor, error)) return fail();
     std::size_t free_start{}, capacity{};
-    if (!ok(cudaMemGetInfo(&free_start, &capacity), "read VRAM capacity", error)) return false;
+    if (!ok(cudaMemGetInfo(&free_start, &capacity), "read VRAM capacity", error)) return fail();
     // Exact budget: the context (and its FP16 KV) is fixed by the request; only
     // the prefill page may shrink. A page is admitted when, after attention's
     // real allocation, the rest of the workspace, the spine weights and the
@@ -427,6 +446,7 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     const auto reserve = static_cast<std::uint64_t>(options.vram_headroom_gib * 1073741824.0);
     std::unique_ptr<State> s;
     std::string attention_error;
+    stage = "admit a prefill page";
     for (auto page = options.chunk;; page /= 2) {
         auto trial = options;
         trial.chunk = page;
@@ -469,12 +489,14 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     }
     s->totals.prefill_chunk_tokens = options.chunk;
     s->positions.assign(static_cast<std::size_t>(s->sequences), 0U);
+    stage = "allocate the device workspace";
     if (!s->workspace(options.chunk, [&](auto*& ptr, std::size_t count) { return s->alloc(ptr, count, error); }))
-        return false;
+        return fail();
     s->totals.workspace_bytes = s->totals.vram_bytes - s->totals.attention_bytes;
     s->moe.ids = s->route_log;
     s->grouped = options.grouped_prefill;
     const std::size_t routes = static_cast<std::size_t>(s->rows) * kMoeTop;
+    stage = "allocate the host staging";
     if (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
             "allocate residency table", error) ||
         !ok(cudaHostAlloc(reinterpret_cast<void**>(&s->failed_host), sizeof(int), cudaHostAllocDefault),
@@ -495,19 +517,21 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
         !ok(cudaStreamCreateWithFlags(&s->copy_stream, cudaStreamNonBlocking), "create copy stream", error) ||
         !ok(cudaEventCreateWithFlags(&s->copy_done, cudaEventDisableTiming), "create copy event", error) ||
         !ok(cudaEventCreateWithFlags(&s->table_ready, cudaEventDisableTiming), "create table event", error)) {
-        return false;
+        return fail();
     }
     if (s->profiling) {
-        if (!s->event(s->begin, error) || !s->event(s->end, error)) return false;
+        if (!s->event(s->begin, error) || !s->event(s->end, error)) return fail();
         for (auto& ev : s->visit_events) {
             if (!s->event(ev.attention_begin, error) || !s->event(ev.attention_end, error) ||
                 !s->event(ev.moe_begin, error) || !s->event(ev.project_begin, error) ||
                 !s->event(ev.project_end, error) || !s->event(ev.moe_end, error) ||
-                !s->event(ev.gather_begin, error) || !s->event(ev.visit_begin, error)) return false;
+                !s->event(ev.gather_begin, error) || !s->event(ev.visit_begin, error)) return fail();
         }
     }
     state_ = std::move(s);
-    return reset(error);
+    stage = "reset the fresh device";
+    if (!reset(error)) return fail();
+    return true;
 }
 
 void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool mapped, std::string& error,
@@ -1475,7 +1499,6 @@ bool RuntimeDevice::save_sequence(std::span<std::byte> out, int sequence, std::s
                 "copy FFN conv history to host", error)) return false;
     }
     if (!ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) return false;
-    error.clear();
     return true;
 }
 
@@ -1506,7 +1529,6 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position
     }
     if (!ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) return false;
     s.positions[static_cast<std::size_t>(sequence)] = static_cast<std::uint32_t>(position);
-    error.clear();
     return true;
 }
 

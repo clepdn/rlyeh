@@ -719,7 +719,10 @@ TEST_CASE("Inkling 2 device: the workspace reserves what the configuration uses"
         page * kEmb * 3U * 4U +                         // attn_inputs (chunk-sized)
         page * 3U * 64U * 4U +                          // rank
         static_cast<std::uint64_t>(kAttentionDecodeRows) * 200058U * 4U +  // logits staging
-        visits * sequences * (kTaps - 1) * kEmb * 4U +  // FFN post-conv history, one stride per visit
+        // FFN post-conv history: [sequences][hidden][kMoeConvHistory] per visit.
+        // It was a three-tap shift register when this sum was written; the ring is
+        // 16 slots wide now (a rewind must not overwrite the taps it reads back).
+        visits * sequences * kMoeConvHistory * kEmb * 4U +
         rows * kExperts * 4U +                          // router logits
         visits * routes * 4U +                          // route log
         routes * 4U +                                   // moe weights
@@ -743,5 +746,33 @@ TEST_CASE("Inkling 2 device: the workspace reserves what the configuration uses"
     REQUIRE(actual >= expected);
     REQUIRE(actual - expected < 4ULL * 1024ULL * 1024ULL);
     // And the history really is per visit, not per visit squared.
-    REQUIRE(actual < expected + visits * sequences * (kTaps - 1) * kEmb * 4U);
+    REQUIRE(actual < expected + visits * sequences * kMoeConvHistory * kEmb * 4U);
+}
+
+// The goldens run {context 128, chunk 32} and the model's prefill pages are 1024,
+// so the runtime has to initialize across the whole range: a buffer that one
+// geometry sizes and another reserves is not a forward-path bug, it is a refusal
+// before the model is even loaded, and it went unnoticed because every other
+// case here uses a 512-token chunk. No weights are uploaded -- admission and the
+// workspace are decided first -- so this needs no checkpoint.
+TEST_CASE("Inkling 2 device: every accepted chunk initializes") {
+    if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    for (const std::uint32_t context : {128U, 1024U}) {
+        for (const std::uint32_t chunk : {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U, 256U, 512U, 1024U}) {
+            if (chunk > context) continue;
+            auto options = device_options(1);
+            options.context = context;
+            options.chunk = chunk;
+            // The box may be sharing its VRAM with other work; the reserve is
+            // what this test does not need to prove anything about.
+            options.vram_headroom_gib = 0.25;
+            RuntimeDevice device;
+            std::string error;
+            const bool initialized = device.initialize(options, 0, error);
+            if (!initialized) std::cout << "context " << context << " chunk " << chunk << ": " << error << '\n';
+            REQUIRE(initialized);
+            REQUIRE(device.profile().prefill_chunk_tokens == chunk);
+            REQUIRE(device.reset(error));
+        }
+    }
 }

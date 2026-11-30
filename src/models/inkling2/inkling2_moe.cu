@@ -116,7 +116,6 @@ bool launch_status(std::string& error, const char* name) {
         error.append(cudaGetErrorString(status));
         return false;
     }
-    error.clear();
     return true;
 }
 
@@ -193,7 +192,6 @@ bool moe_project(const MoeExpertAccess& a, const float* x, int tokens, float bet
         error.append(cudaGetErrorString(status));
         return false;
     }
-    error.clear();
     return true;
 }
 

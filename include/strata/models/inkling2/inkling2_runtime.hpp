@@ -98,6 +98,9 @@ struct RuntimeProfile {
     std::uint32_t prefill_page_tokens{};
     std::uint64_t pinned_expert_bytes{};
     std::uint64_t pinned_other_bytes{};   // embedding table in mapped pinned RAM
+    // The DSpark drafter's own VRAM (weights, fold, context rings, scratch).
+    // It is allocated before the arena and so comes out of it.
+    std::uint64_t drafter_bytes{};
     std::uint64_t expert_cache_bytes{};   // VRAM arena (included in vram_bytes)
     std::uint64_t expert_cache_slots{};
     std::uint64_t expert_uses{};          // routed (visit, token, rank) uses

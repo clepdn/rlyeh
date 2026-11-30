@@ -354,7 +354,6 @@ bool aligned(const void* p, std::size_t n) {
 bool launch_status(std::string& error, const char* name) {
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) {
-        error.clear();
         return true;
     }
     error.assign(name).append(": ").append(cudaGetErrorString(status));
@@ -383,7 +382,6 @@ bool moe_project_grouped(MoeExpertFormat format, const MoeGroup* groups, int gro
                          std::string& error) {
     const bool nv = format == MoeExpertFormat::Nvfp4;
     if (group_count == 0 && max_count == 0) {
-        error.clear();
         return true;
     }
     if ((!nv && format != MoeExpertFormat::Q5K_Q8_0) || tokens <= 0 || tokens > kMoeMaxBatch ||
