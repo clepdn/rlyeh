@@ -916,12 +916,17 @@ bool MtpDevice::compute_f_rnn(const std::uint16_t* taps, std::size_t tap_stride,
 }
 
 bool MtpDevice::draft_block(int position, std::uint32_t anchor, const std::uint16_t* anchor_embedding,
-                            const float* f_rnn, std::uint32_t* drafts, float* logits, std::string& error) {
+                            const float* f_rnn, int count, std::uint32_t* drafts, float* logits,
+                            std::string& error) {
     if (!state_ || anchor_embedding == nullptr || f_rnn == nullptr || drafts == nullptr) {
         error = "Inkling 2 drafter: invalid block arguments";
         return false;
     }
     auto& s = *state_;
+    if (count < 1 || count > kDrafts) {
+        error = "Inkling 2 drafter: a block proposes between 1 and " + std::to_string(kDrafts) + " drafts";
+        return false;
+    }
     if (position < 0 || position + kBlock > s.context || static_cast<int>(anchor) >= s.vocabulary) {
         error = "Inkling 2 drafter: block exceeds the context or names an unknown token";
         return false;
@@ -972,21 +977,21 @@ bool MtpDevice::draft_block(int position, std::uint32_t anchor, const std::uint1
     if (!ok(cudaGetLastError(), "block final norm", error)) return false;
     // Base logits for the drafts' rows (1..7) through the target's head, one
     // matvec call so the head is read once.
-    if (!ggml_q8_0_matvec_device(s.head, s.vocab, kHidden, s.normed + kHidden, kDrafts, s.base, s.stream, error)) {
+    if (!ggml_q8_0_matvec_device(s.head, s.vocab, kHidden, s.normed + kHidden, count, s.base, s.stream, error)) {
         return false;
     }
-    fill_rnn_x<<<kDrafts, kThreads, 0, s.stream>>>(s.normed + kHidden, f_rnn, s.rnn_x);
+    fill_rnn_x<<<count, kThreads, 0, s.stream>>>(s.normed + kHidden, f_rnn, s.rnn_x);
     if (!ok(cudaGetLastError(), "markov inputs", error) ||
-        !matvec(s.markov.rnn_hidden, 3U * kRank, 2U * kHidden, s.rnn_x, kDrafts, s.ctx_term, s.stream, error)) {
+        !matvec(s.markov.rnn_hidden, 3U * kRank, 2U * kHidden, s.rnn_x, count, s.ctx_term, s.stream, error)) {
         return false;
     }
-    add_rnn_bias<<<kDrafts, 128, 0, s.stream>>>(s.ctx_term, s.markov.rnn_bias, kDrafts);
+    add_rnn_bias<<<count, 128, 0, s.stream>>>(s.ctx_term, s.markov.rnn_bias, count);
     set_token<<<1, 1, 0, s.stream>>>(s.token, anchor);
     if (!ok(cudaGetLastError(), "markov context bias", error) ||
         !ok(cudaMemsetAsync(s.state, 0, kRank * sizeof(float), s.stream), "clear markov state", error)) {
         return false;
     }
-    for (int step = 0; step < kDrafts; ++step) {
+    for (int step = 0; step < count; ++step) {
         gather_w1<<<1, 128, 0, s.stream>>>(static_cast<const std::uint16_t*>(s.markov.w1), s.token,
                                           s.rnn_u + kRank);
         if (!ok(cudaGetLastError(), "markov embedding", error) ||

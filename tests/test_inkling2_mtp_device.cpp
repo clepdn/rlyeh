@@ -228,8 +228,8 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
     error.clear();
     REQUIRE(cudaMemcpy(anchor_device, anchor.data(), kHidden * sizeof(std::uint16_t), cudaMemcpyHostToDevice) ==
             cudaSuccess);
-    const bool drafted = device.draft_block(kContext, anchor_token, anchor_device, f_rnn_device, drafts.data(),
-                                            logits.data(), error);
+    const bool drafted = device.draft_block(kContext, anchor_token, anchor_device, f_rnn_device,
+                                            reference.geometry().drafts(), drafts.data(), logits.data(), error);
     REQUIRE(cudaFree(taps_device) == cudaSuccess);
     REQUIRE(cudaFree(anchor_device) == cudaSuccess);
     REQUIRE(cudaFree(f_rnn_device) == cudaSuccess);
@@ -288,8 +288,9 @@ TEST_CASE("Inkling 2 DSpark drafter: the device block matches the FP32 reference
                 cudaSuccess);
         REQUIRE(cudaMemcpy(bare_f_rnn, f_rnn_reference.data(), kHidden * sizeof(float), cudaMemcpyHostToDevice) ==
                 cudaSuccess);
-        const bool bare_ok = fresh.draft_block(0, anchor_token, bare_anchor, bare_f_rnn, device_drafts.data(),
-                                               nullptr, error);
+        const bool bare_ok = fresh.draft_block(0, anchor_token, bare_anchor, bare_f_rnn,
+                                               reference.geometry().drafts(), device_drafts.data(), nullptr,
+                                               error);
         REQUIRE(cudaFree(bare_anchor) == cudaSuccess);
         REQUIRE(cudaFree(bare_f_rnn) == cudaSuccess);
         if (!bare_ok) throw std::runtime_error(error);

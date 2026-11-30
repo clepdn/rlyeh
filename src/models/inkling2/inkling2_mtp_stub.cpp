@@ -20,7 +20,7 @@ bool MtpDevice::reset(std::string& error) { return unavailable(error); }
 bool MtpDevice::write_context(int, int, const std::uint16_t*, std::size_t, std::string& error) {
     return unavailable(error);
 }
-bool MtpDevice::draft_block(int, std::uint32_t, const std::uint16_t*, const float*, std::uint32_t*, float*,
+bool MtpDevice::draft_block(int, std::uint32_t, const std::uint16_t*, const float*, int, std::uint32_t*, float*,
                             std::string& error) { return unavailable(error); }
 bool MtpDevice::compute_f_rnn(const std::uint16_t*, std::size_t, float*, std::string& error) {
     return unavailable(error);

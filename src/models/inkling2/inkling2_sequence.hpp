@@ -691,9 +691,12 @@ struct SpeculationPlan {
             break;
         }
         candidates[0] = best;
-        std::vector<std::uint32_t> proposed(static_cast<std::size_t>(drafts), 0U);
+        // The drafter writes exactly `drafts` tokens; the buffer is the geometry's
+        // width so a shorter block can never write past a smaller allocation (it
+        // did: a two-draft block wrote seven, straight into the host heap).
+        std::vector<std::uint32_t> proposed(static_cast<std::size_t>(kAttentionDecodeRows), 0U);
         if (!drafter->draft_block(static_cast<int>(start_position), best, anchor.data(), f_rnn.data(),
-                                  proposed.data(), nullptr, error)) {
+                                  drafts, proposed.data(), nullptr, error)) {
             result.errors.push_back(error);
             break;
         }

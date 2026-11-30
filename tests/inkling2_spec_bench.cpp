@@ -233,8 +233,13 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
         for (std::size_t i = 0; i < std::min(plain.size(), second.first.size()); ++i) {
             control += plain[i] == second.first[i] ? 1U : 0U;
         }
+        // The control is also the warm baseline: it runs with the expert arena
+        // exactly as warm as the speculative pass left it, so its rate is what
+        // plain decode costs once the model has seen this prompt.
+        std::cout.precision(4);
         std::cout << "control " << control << "/" << std::min(plain.size(), second.first.size())
-                  << " plain-vs-plain tokens match\n";
+                  << " plain-vs-plain tokens match"
+                  << " warm_tok/s=" << static_cast<double>(second.first.size()) / second.second.second << '\n';
     } catch (const std::exception& error) {
         std::cout << "control unavailable: " << error.what() << '\n';
     }

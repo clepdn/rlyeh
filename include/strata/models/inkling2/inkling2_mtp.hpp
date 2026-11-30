@@ -232,12 +232,16 @@ public:
                                      std::size_t tap_stride, std::string& error);
     // One block. `anchor_embedding` is the target's embedding stage for the
     // anchor (BF16 [hidden]), `f_rnn` the Markov head's context (FP32 [hidden]),
-    // `position` the anchor's position. `drafts` receives drafts() host token
-    // ids; `logits`, when not null, receives [drafts()][vocab] FP32 rows of the
-    // step logits. Synchronizes the stream before touching `drafts`.
+    // `position` the anchor's position. `count` is how many drafts to propose
+    // (1 to drafts()), and only those steps run: the Markov recurrence is
+    // sequential and each step costs a vocabulary-wide folded bias, so a block is
+    // never paid for at the geometry's width when the plan asks for less.
+    // `drafts` therefore receives `count` host token ids; `logits`, when not
+    // null, receives [count][vocab] FP32 rows of the step logits. Synchronizes
+    // the stream before touching `drafts`.
     [[nodiscard]] bool draft_block(int position, std::uint32_t anchor,
                                    const std::uint16_t* anchor_embedding, const float* f_rnn,
-                                   std::uint32_t* drafts, float* logits, std::string& error);
+                                   int count, std::uint32_t* drafts, float* logits, std::string& error);
     // The Markov head's context for one position's taps, BF16 with tap t at
     // taps[t * hidden].
     [[nodiscard]] bool compute_f_rnn(const std::uint16_t* taps, std::size_t tap_stride, float* f_rnn,
