@@ -563,27 +563,58 @@ prompt measures 30-36 tok/s plain across runs.
 
 The drafter itself is good where the prompt suits it: on the tool-style prompt its
 first blocks proposed `220, 100682` against the target's `220, 100682` (kept 2 of
-2), then 7, 18 against 7, 18 (kept 2 of 2), then 26 against 26 -- 15 accepted of 17
-proposed over the turn. What keeps the win small is the cost side:
+2), then 7, 18 against 7, 18 (kept 2 of 2), then 26 against 26. Over a pinned
+width it lands 92% of its first draft and 78% of two (see the curve below), but
+only 33% of the drafts in an eight-row block -- the proposal decays with the slot.
+What keeps the win from arriving is the cost side:
 
-Measured block cost (the runner prints `draft_ms` and `verify_ms` per block; the
-spec bench does not profile the visits separately, so these are totals):
+### What a block costs and lands, per width
 
-| Step | ms |
-| --- | ---: |
-| one decode token (the plan's own EMA) | 21.6 - 28.7 |
-| verify, 2 rows | 65 - 75 |
-| verify, 3 rows | 106 (a contended run measured 175) |
-| draft, width 2, before the count fix | 12 - 24 |
-| draft, width 2, after it | not measured yet |
+`STRATA_INKLING2_SPEC_WIDTH` pins the width, so one run measures one width. The
+tool-style prompt at 1k, 96 greedy tokens, a quiet-ish box (plain 37-38 tok/s),
+RTX 2080 SUPER:
 
-A verify of `1 + w` rows costs about `w` decode steps in expert reads, because
-each row's tokens route to their own experts and the grouped projection only
-shares the records two rows happen to hit. So a block pays only when the drafts
-land: width 2 needs both of two, width 7 needs about six of seven (measured
-acceptance 88% on tool-style, 50-75% elsewhere). With the adaptive plan the
-result is a wash (within the plan's 3% exploration bound); at a pinned width the
-numbers are in "Round 4, the block's economics".
+| width | rows verified | draft ms | verify ms | kept per block | ms/token | vs plain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | - | - | - | - | 26.3 | 1.00x |
+| 1 | 2 | 8.1 | 48.9 | 0.92 of 1 | 29.7 | 1.13x |
+| 2 | 3 | 8.7 | 66.3 | 1.57 of 2 | 29.2 | 1.11x |
+| 4 | 5 | 9.9 | 94.3 | 2.17 of 4 | 32.9 | 1.25x |
+| 7 | 8 | 12.5 | 127.6 | 2.28 of 7 | 42.8 | 1.63x |
+
+Every one of those runs emitted exactly the plain run's tokens.
+
+The shape of it: a verify row costs about **half a decode step** (the grouped
+projection shares each expert record between the rows that hit it, and the
+attention tile is amortized), and the draft costs a tenth of a step. A block of
+`1 + w` rows therefore costs `~1.4 + 0.5 w` steps for `1 + p w` tokens, so it pays
+exactly when `p > (0.4 + 0.5 w) / w` -- 0.9 at width 1, 0.7 at width 2, 0.57 at
+width 7. The drafter's own decay is the other half of the story: 92% of its first
+draft and 78% of two land, but only 33% of the drafts in an eight-row block do, so
+the term is never met. At width 1 it would need 117% acceptance (the 2-row verify
+alone costs 1.86 steps), which is why even a perfect two-draft block is a wash.
+
+So on this target, this drafter and this GPU, speculation does not pay: the fastest
+pinned configuration is 1.11x *slower* than plain decode, and the adaptive plan
+holds the result within its 3% exploration bound of plain decode (it spends one or
+two blocks learning that, then appends one token at a time). What would flip it:
+
+- a cheaper draft step. `draft_ms` is dominated by the folded Markov bias, a
+  [rank][vocab] BF16 gemv of 102 MiB *per draft step*; Q8_0 would halve it, and at
+  width 1 the break-even verify cost drops to `2 - draft`, i.e. 1.69 steps, which
+  is 10% under the measured 1.86.
+- acceptance that does not collapse after the second slot: the first two drafts
+  land 92% / 78%, the fifth to seventh about 30%.
+- a target whose decode step is more expensive relative to a verify row -- a
+  larger model, where the expert reads per visit amortize further, or a batched
+  decode step (one sequence's verify shares nothing with another's; this runtime
+  refuses speculation with `--batch-slots > 1`).
+
+The block cost measured here is also the honest answer to the earlier cost table
+in this doc ("Measured verify cost"): 2 rows cost 1.86 decode steps, not 1.53 --
+the arena is ~350 MiB smaller once the drafter's 228 MiB of Q8_0 projections,
+103 MiB of folded bias and 103 MiB of `markov_w1` are out of it, so a verify row
+misses more often than the table's 700-slot run did.
 
 ### The gate's first real result (2026-11-30, RTX 2080 SUPER)
 
