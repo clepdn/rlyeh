@@ -139,7 +139,28 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
 
     // One greedy decode of `count` tokens from a fresh sequence: prefill, then
     // one-token appends. Run twice, it is the gate's control.
-    const auto decode_plain = [&](std::uint32_t count) {
+    // STRATA_INKLING2_SPEC_DEBUG: the same per-step fingerprint the speculative
+    // loop prints, so the two runs' logits can be compared step by step.
+    const bool debug_steps = [] {
+        const char* value = std::getenv("STRATA_INKLING2_SPEC_DEBUG");
+        return value != nullptr && *value != '\0';
+    }();
+    const auto trace_step = [&](const char* label, std::uint32_t index, std::uint32_t token,
+                                std::span<const float> row) {
+        if (!debug_steps) return;
+        float top = -INFINITY, second = -INFINITY;
+        for (const float value : row) {
+            if (value > top) {
+                second = top;
+                top = value;
+            } else if (value > second) {
+                second = value;
+            }
+        }
+        std::fprintf(stderr, "[%s] step %u token %u top %.9g second %.9g\n", label, index, token,
+                     static_cast<double>(top), static_cast<double>(second));
+    };
+    const auto decode_plain = [&](std::uint32_t count, const char* label) {
         check(runtime.reset());
         auto started = Clock::now();
         check(runtime.append(prompt));
@@ -152,6 +173,7 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
             for (std::uint32_t v = 1; v < logits.size(); ++v) {
                 if (logits[v] > logits[best]) best = v;
             }
+            trace_step(label, i, best, logits);
             tokens.push_back(best);
             check(runtime.append(std::span<const std::uint32_t>(&best, 1)));
         }
@@ -159,7 +181,7 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     };
 
     // 1. plain greedy
-    auto first = decode_plain(decode_tokens);
+    auto first = decode_plain(decode_tokens, "plain");
     const std::vector<std::uint32_t>& plain = first.first;
     const double prefill_seconds = first.second.first;
     const double plain_seconds = first.second.second;
@@ -168,6 +190,7 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     // 2. the same through the drafter
     SequenceLedger ledger;
     PromptSnapshot snapshot(0);
+    DrafterLedger drafter_ledger;
     SequencePresentation presentation;
     presentation.vocabulary = static_cast<std::uint32_t>(runtime.logits().size());
     presentation.keep_frames = true;
@@ -180,7 +203,7 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     gen.maximum_new_tokens = decode_tokens;
     gen.sampling = strata::greedy_sampling();
     started = Clock::now();
-    const auto result = generate_sequence_speculative(runtime, ledger, snapshot, prompt, gen,
+    const auto result = generate_sequence_speculative(runtime, ledger, snapshot, drafter_ledger, prompt, gen,
                                                      presentation, false, {});
     const double spec_seconds = seconds_since(started);
     if (!result.ok()) throw std::runtime_error(result.errors.front());
@@ -205,7 +228,7 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     // A reset the CPU expert handshake refuses (a reply still in flight) is
     // reported rather than fatal: the identity line matters more.
     try {
-        const auto second = decode_plain(decode_tokens);
+        const auto second = decode_plain(decode_tokens, "control");
         std::size_t control = 0;
         for (std::size_t i = 0; i < std::min(plain.size(), second.first.size()); ++i) {
             control += plain[i] == second.first[i] ? 1U : 0U;

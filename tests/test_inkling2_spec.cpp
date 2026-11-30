@@ -69,8 +69,13 @@ TEST_CASE("Inkling 2 runtime: the embedding tap equals the anchor embedding") {
     std::vector<std::uint32_t> prompt;
     for (std::uint32_t i = 0; i < 8; ++i) prompt.push_back(1000U + i * 7919U % 4096U);
     check(runtime.append(prompt));
+    // The slot pitch is the tap buffer's, not the forward's: the device sizes
+    // the slots for the prefill page (the chunk), and a short forward only fills
+    // the rows it consumed. Reading slot 4 at four *rows* would land inside slot
+    // 3 for any chunk wider than the prompt.
     const std::size_t stride = runtime.tap_stride();
-    REQUIRE(stride == prompt.size() * strata::inkling2::kMtpHidden);
+    REQUIRE(stride == runtime.tap_rows() * strata::inkling2::kMtpHidden);
+    REQUIRE(runtime.tap_last_rows() == prompt.size());
     const std::uint16_t* taps = runtime.taps();
     REQUIRE(taps != nullptr);
 
@@ -82,7 +87,8 @@ TEST_CASE("Inkling 2 runtime: the embedding tap equals the anchor embedding") {
     std::size_t worst = 0;
     for (std::size_t row = 0; row < prompt.size(); ++row) {
         check(runtime.embed_anchor(prompt[row], anchor));
-        // Slot 4 is the embedding tap (the runtime's taps are [5][rows][hidden]).
+        // Slot 4 is the embedding tap (the runtime's taps are [5][rows][hidden],
+        // and `stride` is the buffer's slot pitch).
         REQUIRE(cudaMemcpy(tap_row.data(),
                            taps + 4U * stride + row * strata::inkling2::kMtpHidden,
                            tap_row.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);

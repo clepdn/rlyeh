@@ -93,6 +93,40 @@ private:
     bool live_{};
 };
 
+// The tokens the drafter's context K/V already holds, in order.
+//
+// The drafter's context rows are a pure function of the token prefix (each row is
+// that position's taps through the layer's context projection), so the drafter can
+// continue a request exactly when this covers the state the runtime starts from.
+// The runtime's own state can be reused in two ways -- the live sequence by exact
+// extension (SequenceLedger) and the end of the last prompt by snapshot restore --
+// and both hand the drafter a prefix whose rows were written by an earlier
+// request. Nothing can rebuild a missing row (the taps are gone), so the two
+// reuse paths are only taken when this ledger shows the drafter's ring matches;
+// otherwise the request prefills from zero, which is slower and correct.
+class DrafterLedger {
+public:
+    // The drafter's context holds exactly `prefix` when this is true.
+    [[nodiscard]] bool covers(std::span<const std::uint32_t> prefix) const noexcept {
+        return live_ && tokens_.size() >= prefix.size() &&
+               std::equal(prefix.begin(), prefix.end(), tokens_.begin());
+    }
+    void restart(std::span<const std::uint32_t> tokens) {
+        tokens_.assign(tokens.begin(), tokens.end());
+        live_ = true;
+    }
+    void invalidate() noexcept {
+        live_ = false;
+        tokens_.clear();
+    }
+    [[nodiscard]] bool live() const noexcept { return live_; }
+    [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
+
+private:
+    std::vector<std::uint32_t> tokens_;
+    bool live_{};
+};
+
 // At most one host snapshot of the state at the end of the last request's
 // prompt.
 //
@@ -421,9 +455,9 @@ struct SpeculationPlan {
 // at its position (docs/models/inkling2-mtp.md, "Verify and accept").
 [[nodiscard]] inline GenerationResult generate_sequence_speculative(
     Inkling2Runtime& runtime, SequenceLedger& ledger, PromptSnapshot& snapshot,
-    std::span<const std::uint32_t> prompt, const GenerationOptions& options,
-    const SequencePresentation& presentation, bool continuation_enabled,
-    const TokenStreamCallback& on_token) {
+    DrafterLedger& drafter_ledger, std::span<const std::uint32_t> prompt,
+    const GenerationOptions& options, const SequencePresentation& presentation,
+    bool continuation_enabled, const TokenStreamCallback& on_token) {
     using Clock = std::chrono::steady_clock;
     GenerationResult result;
     result.prompt_token_ids.assign(prompt.begin(), prompt.end());
@@ -440,9 +474,21 @@ struct SpeculationPlan {
     // --- prefill, one page at a time, projecting each page's taps ------------
     const auto prefill_started = Clock::now();
     auto reused = continuation_enabled ? ledger.prefill_offset(prompt) : 0U;
+    // A reused runtime state is only useful to the drafter if its context ring
+    // already holds that prefix's rows: the rows come from the taps of a forward
+    // that is over, so neither the live sequence nor a snapshot can rebuild one.
+    // A snapshot restore with a cold drafter is the case an agent client hits
+    // (its replay rewrites the prompt tail), and a full prefill is the correct
+    // answer there -- a stale ring proposes garbage.
+    if (reused != 0U && !drafter_ledger.covers(prompt.first(reused))) {
+        ledger.invalidate();
+        snapshot.clear();
+        reused = 0U;
+    }
     ValidationResult checked;
     if (reused == 0U && continuation_enabled) {
         reused = snapshot.reusable(prompt);
+        if (reused != 0U && !drafter_ledger.covers(prompt.first(reused))) reused = 0U;
         if (reused != 0U && !snapshot.restore(runtime)) reused = 0U;
     }
     if (reused == 0U) {
@@ -450,10 +496,12 @@ struct SpeculationPlan {
         checked = runtime.reset();
         if (!checked.ok()) {
             ledger.invalidate();
+            drafter_ledger.invalidate();
             result.errors = std::move(checked.errors);
             return result;
         }
         if (!drafter->reset(error)) {
+            drafter_ledger.invalidate();
             result.errors.push_back(error);
             return result;
         }
@@ -465,6 +513,7 @@ struct SpeculationPlan {
         checked = runtime.append(prompt.subspan(position, count));
         if (!checked.ok()) {
             ledger.invalidate();
+            drafter_ledger.invalidate();
             snapshot.clear();
             result.errors = std::move(checked.errors);
             return result;
@@ -473,6 +522,7 @@ struct SpeculationPlan {
                                     runtime.tap_stride(), error)) {
             result.errors.push_back(error);
             ledger.invalidate();
+            drafter_ledger.invalidate();
             return result;
         }
         position += count;
@@ -489,6 +539,8 @@ struct SpeculationPlan {
     const auto vocab = static_cast<std::size_t>(runtime.logits().size());
     if (vocab == 0) {
         result.errors.emplace_back("Inkling 2: the prompt left no logits");
+        ledger.invalidate();
+        drafter_ledger.invalidate();
         return result;
     }
     std::vector<float> rows(static_cast<std::size_t>(kAttentionDecodeRows) * vocab, 0.0F);
@@ -500,12 +552,18 @@ struct SpeculationPlan {
     // that produced the taps.
     // The last forward's row count is what the tap stride encodes: the last
     // committed position is its final row.
-    std::size_t last_stride = runtime.tap_stride();
-    std::size_t last_row = last_stride > 0 ? last_stride / hidden - 1 : 0;
+    // The tap stride is the buffer's slot pitch (tap_rows() * hidden) and does
+    // not change; the row of the last committed position does, and it is the
+    // last row the previous forward wrote.
+    const std::size_t tap_stride = runtime.tap_stride();
+    std::size_t last_row = runtime.tap_last_rows() > 0 ? runtime.tap_last_rows() - 1 : 0;
     bool thinking = false;
     bool finished = false;
     std::uint64_t blocks = 0;
     std::uint64_t landed_total = 0;
+    double draft_total_ms = 0.0;
+    double verify_total_ms = 0.0;
+    std::uint64_t proposed_total = 0;
     std::uint32_t step = 0;
 
     const auto argmax = [&](std::span<const float> row) {
@@ -515,6 +573,31 @@ struct SpeculationPlan {
         }
         return best;
     };
+    // STRATA_INKLING2_SPEC_DEBUG also prints, per step, the greedy token and the
+    // top-1 and top-2 logits: a run that differs from plain decode shows its
+    // first divergence there, and with what magnitude.
+    const bool debug_spec = [] {
+        const char* value = std::getenv("STRATA_INKLING2_SPEC_DEBUG");
+        return value != nullptr && *value != '\0';
+    }();
+    Clock::time_point step_started{};
+    const auto trace_step = [&](std::uint32_t index, std::uint32_t token, std::span<const float> row) {
+        if (!debug_spec) return;
+        float top = -INFINITY, second = -INFINITY;
+        for (const float value : row) {
+            if (value > top) {
+                second = top;
+                top = value;
+            } else if (value > second) {
+                second = value;
+            }
+        }
+        const double since =
+            std::chrono::duration<double, std::milli>(Clock::now() - step_started).count();
+        std::fprintf(stderr, "[spec] step %u token %u top %.9g second %.9g elapsed_ms %.3f\n", index, token,
+                     static_cast<double>(top), static_cast<double>(second), since);
+    };
+    const auto mark_step = [&] { step_started = Clock::now(); };
     // Emits one token; false when the turn ends (a stop token, a stop string,
     // cancellation or the token budget). Mirrors the one-token path.
     const auto emit = [&](std::uint32_t token, bool last) {
@@ -543,6 +626,7 @@ struct SpeculationPlan {
     const auto context_limit = static_cast<std::uint32_t>(runtime.options().context);
     while (step < options.maximum_new_tokens && !finished) {
         if (runtime.position() >= context_limit) break;
+        mark_step();
         const auto anchor_logits = runtime.logits();
         if (anchor_logits.size() != vocab) {
             result.errors.emplace_back("Inkling 2: no logits for the next token");
@@ -554,6 +638,7 @@ struct SpeculationPlan {
         // whatever follows: the verify of the next block, or a plain append when
         // there is no room for one.
         const auto best = argmax(anchor_logits);
+        trace_step(step, best, anchor_logits);
         if (!emit(best, step + 1 == options.maximum_new_tokens)) {
             ++step;
             break;
@@ -562,7 +647,15 @@ struct SpeculationPlan {
         if (runtime.position() >= context_limit) break;
         const auto start_position = runtime.position();
         const auto remaining = options.maximum_new_tokens - step;
-        const int drafts = remaining >= 1 && start_position + kAttentionDecodeRows <= context_limit
+        // STRATA_INKLING2_SPEC_ZERO drives the same loop with no blocks at all:
+        // it separates "the drafter's presence" from "a block ran" when a run
+        // diverges from plain decode.
+        const bool force_plain = [] {
+            const char* value = std::getenv("STRATA_INKLING2_SPEC_ZERO");
+            return value != nullptr && *value != '\0' && *value != '0';
+        }();
+        const int drafts = !force_plain && remaining >= 1 &&
+                                   start_position + kAttentionDecodeRows <= context_limit
                                ? plan.drafts(static_cast<int>(start_position), remaining + 1)
                                : 0;
         if (drafts == 0) {
@@ -576,8 +669,15 @@ struct SpeculationPlan {
             // a drafter that stopped paying (docs/models/inkling2-mtp.md).
             plan.observe_plain(std::chrono::duration<double, std::milli>(Clock::now() - plain_started).count());
             consumed.push_back(best);
+            // A plain append is still a consumed position: the drafter's context
+            // needs that row, or a block after a run of plain appends (which is
+            // what a probe is) would read a stale ring.
+            if (!drafter->write_context(static_cast<int>(start_position), 1, runtime.taps(), tap_stride,
+                                        error)) {
+                result.errors.push_back(error);
+                break;
+            }
             last_row = 0;
-            last_stride = runtime.tap_stride();
             continue;
         }
         checked = runtime.embed_anchor(best, anchor.data());
@@ -586,7 +686,7 @@ struct SpeculationPlan {
             break;
         }
         const auto draft_started = Clock::now();
-        if (!drafter->compute_f_rnn(runtime.taps() + last_row * hidden, last_stride, f_rnn.data(), error)) {
+        if (!drafter->compute_f_rnn(runtime.taps() + last_row * hidden, tap_stride, f_rnn.data(), error)) {
             result.errors.push_back(error);
             break;
         }
@@ -614,18 +714,16 @@ struct SpeculationPlan {
             // hold the accept/rewind machinery to a token-identical stream and to
             // measure the block's proposals - not to be faster.
             pending.assign(vocab, 0.0F);
-            int consumed = 0;
             for (int i = 0; i <= drafts; ++i) {
                 checked = runtime.append(std::span(candidates).subspan(static_cast<std::size_t>(i), 1));
                 if (!checked.ok()) break;
-                ++consumed;
                 // The logits after consuming candidate i are the ones that predict
                 // position p + i + 1.
                 std::copy(runtime.logits().begin(), runtime.logits().end(), pending.begin());
                 // One row per append: the drafter's context is written from the
                 // tap row that append just produced.
                 if (!drafter->write_context(static_cast<int>(start_position) + i, 1, runtime.taps(),
-                                            runtime.tap_stride(), error)) {
+                                            tap_stride, error)) {
                     result.errors.push_back(error);
                     break;
                 }
@@ -641,7 +739,6 @@ struct SpeculationPlan {
                 result.errors = std::move(checked.errors);
                 break;
             }
-            (void)consumed;
             // `pending` is the logits at the kept position: the loop stopped either
             // after the last candidate or at the first mismatch, and both leave the
             // sequence exactly one position past the kept prefix.
@@ -681,7 +778,7 @@ struct SpeculationPlan {
                                  argmax(std::span(rows).subspan(static_cast<std::size_t>(i) * vocab, vocab)));
                 }
             }
-            std::fprintf(stderr, " | kept %zu\n", keep);
+            std::fprintf(stderr, " | kept %zu draft_ms %.3f verify_ms %.3f\n", keep, draft_ms, verify_ms);
         }
         consumed.push_back(best);
         for (std::size_t i = 0; i < keep; ++i) consumed.push_back(candidates[i + 1]);
@@ -689,14 +786,16 @@ struct SpeculationPlan {
         // per append); the tiled verify has the whole block's rows in one buffer.
         if (!exact &&
             !drafter->write_context(static_cast<int>(start_position), static_cast<int>(keep) + 1, runtime.taps(),
-                                    runtime.tap_stride(), error)) {
+                                    tap_stride, error)) {
             result.errors.push_back(error);
             break;
         }
         last_row = exact ? 0 : keep;
-        last_stride = runtime.tap_stride();
         blocks += 1;
         landed_total += keep;
+        draft_total_ms += draft_ms;
+        verify_total_ms += verify_ms;
+        proposed_total += static_cast<std::uint64_t>(drafts);
         plan.observe_block(drafts, static_cast<int>(keep), draft_ms, verify_ms, 0.0);
         bool keep_going = true;
         for (std::size_t i = 0; i < keep && keep_going; ++i) {
@@ -713,6 +812,14 @@ struct SpeculationPlan {
     result.text = output.text();
     result.metrics.decode_tokens = result.generated_token_ids.size();
     result.metrics.decode_seconds = std::chrono::duration<double>(Clock::now() - decode_started).count();
+    if (debug_spec) {
+        std::fprintf(stderr,
+                     "[spec] summary blocks %llu drafts %llu kept %llu draft_ms %.1f verify_ms %.1f "
+                     "plain_ms_ema %.2f width %d\n",
+                     static_cast<unsigned long long>(blocks), static_cast<unsigned long long>(proposed_total),
+                     static_cast<unsigned long long>(landed_total), draft_total_ms, verify_total_ms, plan.plain_ms,
+                     plan.width);
+    }
     result.metrics.verify_blocks = blocks;
     result.metrics.accepted_per_block =
         blocks > 0 ? static_cast<double>(landed_total) / static_cast<double>(blocks) : 0.0;
@@ -720,8 +827,13 @@ struct SpeculationPlan {
     // fewer positions than the emission used: the ledger follows the runtime.
     if (result.errors.empty()) {
         ledger.restart(consumed);
+        // The drafter's ring holds the rows of exactly these tokens (each row is
+        // written when its position is consumed), so the next request may reuse a
+        // prefix of them -- and only a prefix.
+        drafter_ledger.restart(consumed);
     } else {
         ledger.invalidate();
+        drafter_ledger.invalidate();
         snapshot.clear();
     }
     return result;

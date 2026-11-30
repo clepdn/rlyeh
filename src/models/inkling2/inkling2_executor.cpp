@@ -181,8 +181,9 @@ public:
                             sampling.no_repeat_ngram == 0 && sampling.xtc_probability == 0.0 &&
                             sampling.future_entropy_candidates == 0;
         if (runtime_.drafter() != nullptr && greedy && runtime_.slots() == 1) {
-            return inkling2::generate_sequence_speculative(runtime_, ledger_, snapshot_, encoded.value, options,
-                                                          presentation, continuation_, on_token);
+            return inkling2::generate_sequence_speculative(runtime_, ledger_, snapshot_, drafter_ledger_,
+                                                          encoded.value, options, presentation, continuation_,
+                                                          on_token);
         }
         return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
                                            presentation, continuation_, on_token);
@@ -212,6 +213,9 @@ private:
     // What this sequence has consumed, so the next request can prefill only its
     // suffix. Reset by initialize(); never shared between executors.
     inkling2::SequenceLedger ledger_;
+    // The tokens the drafter's context ring holds, so a reused request cannot
+    // hand it a prefix whose rows were never written (docs/models/inkling2-mtp.md).
+    inkling2::DrafterLedger drafter_ledger_;
     // The state at the end of the last request's prompt, for a client that
     // replays its own history rather than the model's tokens.
     inkling2::PromptSnapshot snapshot_;
