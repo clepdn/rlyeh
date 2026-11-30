@@ -509,6 +509,12 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
             return failure("Inkling 2: speculation needs the chunked prefill path; unset "
                            "STRATA_INKLING2_PREFILL_SPAN or turn --speculative off");
         }
+        // Staging is on by default; speculation simply turns the default off.
+        // Only a staging budget the caller asked for by name is a conflict.
+        if (state->options.staging_gib > 0.0) {
+            const char* asked = std::getenv("STRATA_INKLING2_STAGING_GIB");
+            if (!asked || !*asked) state->options.staging_gib = 0.0;
+        }
         if (state->options.staging_gib > 0.0) {
             return failure("Inkling 2: speculation needs the chunked prefill path, so there is no "
                            "staged page to loan it; unset STRATA_INKLING2_STAGING_GIB or turn --speculative off");
