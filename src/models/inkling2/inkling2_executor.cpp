@@ -1,6 +1,8 @@
 #include "inkling2_batch.hpp"
 #include "inkling2_sequence.hpp"
 
+#include "strata/models/inkling2/inkling2_cartridge.hpp"
+
 #include "strata/engine/model_executor.hpp"
 #include "strata/engine/runtime_support.hpp"
 #include "strata/models/inkling2/inkling2_chat.hpp"
@@ -12,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -24,6 +27,8 @@ constexpr char kThinking[] = "<|content_thinking|>";
 constexpr char kEndMessage[] = "<|end_message|>";
 constexpr char kModelMessage[] = "<|message_model|>";
 constexpr char kText[] = "<|content_text|>";
+constexpr char kUserMessage[] = "<|message_user|>";
+constexpr char kToolMessage[] = "<|message_tool|>";
 
 ParseResult<Inkling2Tokenizer> load_tokenizer(const std::string& path) {
     auto metadata = load_gguf_metadata(path);
@@ -55,7 +60,8 @@ public:
         if (!tokenizer.ok()) return {std::move(tokenizer.errors)};
         if (cfg.verbose || cfg.load_progress) {
             std::cerr << "[inkling2] loading the spine on GPU " << options.device
-                      << " and the experts in mapped pinned RAM\n";
+                      << "; expert placement (" << inkling2::vram_expert_mode_name(options.vram_experts)
+                      << ") follows free VRAM\n";
         }
         auto loaded = runtime_.initialize(path, options);
         if (!loaded.ok()) return loaded;
@@ -67,11 +73,20 @@ public:
                       << " (spine " << format_bytes(mem.spine_bytes)
                       << ", attention+KV " << format_bytes(mem.attention_bytes) << " (full-attention KV "
                       << format_bytes(mem.full_kv_bytes) << ")"
-                      << ", workspace " << format_bytes(mem.workspace_bytes)
-                      << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
-                      << mem.expert_cache_slots << " slots); device free " << format_bytes(mem.free_vram_bytes)
+                      << ", workspace " << format_bytes(mem.workspace_bytes);
+            if (mem.vram_expert_bytes == 0) {
+                std::cerr << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
+                          << mem.expert_cache_slots << " slots";
+            }
+            std::cerr << "); device free " << format_bytes(mem.free_vram_bytes)
                       << "; pinned host experts " << format_bytes(mem.pinned_expert_bytes)
-                      << ", embeddings " << format_bytes(mem.pinned_other_bytes) << '\n';
+                      << ", embeddings " << format_bytes(mem.pinned_other_bytes);
+            if (mem.vram_expert_bytes != 0) {
+                std::cerr << "; all " << format_bytes(mem.vram_expert_bytes)
+                          << " of routed expert records are in VRAM (no pinned copy, no promotions,"
+                             " CPU workers off)";
+            }
+            std::cerr << '\n';
         }
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;
@@ -119,6 +134,57 @@ public:
         // A fresh runtime holds no history, whatever the previous executor did.
         ledger_.invalidate();
         continuation_ = cfg.enable_incremental_kv_continuation;
+        // KV cartridges (docs/models/inkling2-cartridges.md): opt-in through the
+        // directory of `*.cart` files, and off with --batch-slots > 1 because a
+        // batch slot would need its own cartridge reads inside the generation
+        // thread.
+        if (const char* directory = std::getenv("STRATA_INKLING2_CARTRIDGES"); directory && *directory) {
+            std::size_t minimum = 512U;
+            std::size_t harvest_minimum = 1024U;
+            std::uint64_t budget_bytes = 4ULL * 1024 * 1024 * 1024;
+            bool harvest_rings = false;
+            const auto number = [](const char* name, unsigned long fallback) {
+                const char* text = std::getenv(name);
+                if (text == nullptr || *text == '\0') return fallback;
+                char* end{};
+                const unsigned long value = std::strtoul(text, &end, 10);
+                return end != text && *end == '\0' ? value : fallback;
+            };
+            minimum = number("STRATA_INKLING2_CARTRIDGE_MIN_TOKENS", 512UL);
+            const auto seam = static_cast<std::uint32_t>(number("STRATA_INKLING2_CARTRIDGE_SEAM", 1024UL));
+            harvest_minimum = number("STRATA_INKLING2_CARTRIDGE_HARVEST_MIN_TOKENS", 1024UL);
+            // 4 GiB by default: a directory named on the command line is meant
+            // to grow from the requests it serves. 0 keeps it read-only.
+            budget_bytes = static_cast<std::uint64_t>(number("STRATA_INKLING2_CARTRIDGE_CACHE_GIB", 4UL)) *
+                           1024ULL * 1024ULL * 1024ULL;
+            if (const char* rings = std::getenv("STRATA_INKLING2_CARTRIDGE_RINGS"); rings != nullptr && *rings != '\0' &&
+                                                                                         std::strcmp(rings, "0") != 0) {
+                harvest_rings = true;
+            }
+            inkling2::CartridgeLibrary library;
+            std::string error;
+            std::vector<std::string> warnings;
+            const bool kv4 = runtime_.options().kv4;
+            if (!inkling2::CartridgeLibrary::open(directory, kv4, context_, budget_bytes, harvest_rings, library,
+                                                  error, &warnings, seam, 8192U)) {
+                std::cerr << "[inkling2] cartridges: " << error << '\n';
+            } else {
+                for (const auto& warning : warnings) std::cerr << "[inkling2] cartridges: " << warning << '\n';
+                if (scheduler_) {
+                    std::cerr << "[inkling2] cartridges: ignored while continuous batching holds the device\n";
+                } else {
+                    cartridges_ = std::make_unique<inkling2::CartridgePrefiller>(std::move(library), minimum);
+                    harvest_minimum_ = harvest_minimum;
+                    if (cfg.verbose || cfg.load_progress) {
+                        std::cerr << "[inkling2] cartridges: " << cartridges_->index().size() << " spans from "
+                                  << directory << " (minimum " << cartridges_->minimum_tokens()
+                                  << " tokens, harvest from " << harvest_minimum_
+                                  << ", cache "
+                                  << format_bytes(static_cast<std::uint64_t>(budget_bytes)) << ")\n";
+                    }
+                }
+            }
+        }
         return {};
     }
 
@@ -171,8 +237,43 @@ public:
             // just this one.
             return scheduler_->pump(ticket, on_token);
         }
-        return inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
-                                           presentation, continuation_, on_token);
+        // Bodies of user and tool messages are the spans worth cutting into a
+        // cartridge after this request prefills them.
+        harvest_.clear();
+        if (cartridges_ && cartridges_->library().writable()) {
+            const auto user_tag = tokenizer_.token_id(kUserMessage);
+            const auto tool_tag = tokenizer_.token_id(kToolMessage);
+            const auto text_tag = tokenizer_.token_id(kText);
+            const auto end_tag = tokenizer_.token_id(kEndMessage);
+            const auto& tokens = encoded.value;
+            for (std::size_t i = 0; i + 2U < tokens.size(); ++i) {
+                const auto id = static_cast<std::int32_t>(tokens[i]);
+                if (id != user_tag && id != tool_tag) continue;
+                if (static_cast<std::int32_t>(tokens[i + 1U]) != text_tag) continue;
+                const auto begin = i + 2U;
+                std::size_t end = begin;
+                while (end < tokens.size() && static_cast<std::int32_t>(tokens[end]) != end_tag) ++end;
+                if (end - begin >= harvest_minimum_) harvest_.push_back({begin, end});
+                i = end;
+            }
+        }
+        const auto harvested_before = cartridges_ ? cartridges_->library().harvested() : 0U;
+        result = inkling2::generate_sequence(runtime_, ledger_, snapshot_, encoded.value, options,
+                                             presentation, continuation_, on_token, cartridges_.get(),
+                                             harvest_);
+        if (cartridges_ && cartridges_->library().harvested() != harvested_before) {
+            std::cerr << "[inkling2] cartridges: harvested "
+                      << cartridges_->library().harvested() - harvested_before << " spans, "
+                      << cartridges_->library().index().size() << " in the directory ("
+                      << format_bytes(cartridges_->library().bytes()) << " of "
+                      << format_bytes(cartridges_->library().budget_bytes()) << ", "
+                      << cartridges_->library().evicted() << " evicted)\n";
+        }
+        if (cartridges_ && result.metrics.cartridge_tokens != 0U) {
+            std::cerr << "[inkling2] cartridges: " << result.metrics.cartridge_tokens
+                      << " prompt tokens mounted, " << result.metrics.prefill_tokens << " prefilled\n";
+        }
+        return result;
     }
 
 private:
@@ -205,6 +306,13 @@ private:
     // Present when the runtime holds several slots: the admission queue and the
     // generation thread that shares one batched decode step between requests.
     std::unique_ptr<inkling2::BatchScheduler<inkling2::Inkling2Runtime>> scheduler_;
+    // Precomputed spans for the parts of a prompt a cartridge covers; null when
+    // the directory is unset or empty. Not shared between executors.
+    std::unique_ptr<inkling2::CartridgePrefiller> cartridges_;
+    // Spans of this request worth cutting into cartridges, and the shortest one
+    // worth it (STRATA_INKLING2_CARTRIDGE_HARVEST_MIN_TOKENS, 1024).
+    std::vector<inkling2::CartridgeSpan> harvest_;
+    std::size_t harvest_minimum_{1024U};
     bool continuation_{true};
     std::uint32_t context_{};
 };

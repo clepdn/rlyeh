@@ -130,7 +130,8 @@ struct ExpertBank {
 };
 
 struct Schedule {
-    Schedule(const std::vector<MoeExpert>& bank, const std::vector<int>& ids, std::mt19937& rng)
+    Schedule(const std::vector<MoeExpert>& bank, const std::vector<int>& ids, std::mt19937& rng,
+             bool empty_group = false)
         : selected(ids.size()) {
         std::vector<std::vector<int>> buckets(bank.size());
         for (std::size_t r = 0; r < ids.size(); ++r) {
@@ -147,6 +148,10 @@ struct Schedule {
             route_list.insert(route_list.end(), routes.begin(), routes.end());
             max_count = std::max(max_count, count);
         }
+        // The runtime always hands over one group per expert, empty ones
+        // included; a skewed fixture keeps one so the kernels' empty-group exit
+        // stays covered.
+        if (empty_group && !groups.empty()) groups.push_back({bank.back(), static_cast<int>(route_list.size()), 0});
         std::shuffle(groups.begin(), groups.end(), rng);
     }
     std::vector<MoeExpert> selected;
@@ -164,6 +169,32 @@ struct Outputs {
 
 void fill_input(std::vector<float>& x, std::mt19937& rng) {
     for (auto& v : x) v = static_cast<float>(static_cast<int>(rng() % 65536) - 32768) * (1.7F / 32768);
+}
+
+// Envelope comparison for the tensor-core path: same routes, same combine
+// order, FP16 operands instead of the exact per-value products. Prints the two
+// numbers it checks so a tightened cap is a measurement, not a guess.
+void compare_near(const float* reference, const float* got, std::size_t n, const std::string& label,
+                  double rel_l2_cap) {
+    (void)reference;
+    std::vector<float> a(n), b(n);
+    cuda_ok(cudaMemcpy(a.data(), reference, n * sizeof(float), cudaMemcpyDeviceToHost));
+    cuda_ok(cudaMemcpy(b.data(), got, n * sizeof(float), cudaMemcpyDeviceToHost));
+    double sq = 0.0, ref_sq = 0.0, max_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            throw std::runtime_error(label + " produced a non-finite value at " + std::to_string(i) +
+                                     " (reference finite=" + (std::isfinite(a[i]) ? "yes" : "no") +
+                                     ", tensor-core finite=" + (std::isfinite(b[i]) ? "yes" : "no") + ")");
+        }
+        const double d = static_cast<double>(b[i]) - a[i];
+        max_abs = std::max(max_abs, std::fabs(d));
+        sq += d * d;
+        ref_sq += static_cast<double>(a[i]) * a[i];
+    }
+    const double rel = std::sqrt(sq / std::max(ref_sq, 1.0e-30));
+    std::cout << label << " tensor-core rel-L2=" << rel << " max|delta|=" << max_abs << '\n';
+    REQUIRE(rel <= rel_l2_cap);
 }
 
 void compare(const float* reference, const float* grouped, std::size_t n, const std::string& label) {
@@ -184,7 +215,7 @@ void compare(const float* reference, const float* grouped, std::size_t n, const 
 }
 
 void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tokens,
-            bool skewed, std::mt19937& rng) {
+            bool skewed, std::mt19937& rng, bool tensor_cores = false) {
     const int experts = static_cast<int>(bank.records.size()), routes = tokens * kMoeTop;
     auto records = bank.records;
     // Null/unused entries fill the full router table outside the fixture bank.
@@ -205,7 +236,7 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
             std::copy_n(choices.begin(), kMoeTop, ids.begin() + t * kMoeTop);
         }
     }
-    const Schedule schedule(records, ids, rng);
+    const Schedule schedule(records, ids, rng, skewed);
     Buffer<MoeGroup> groups(skewed ? schedule.groups.size() : kMoeExperts);
     Buffer<int> listed(schedule.route_list.size());
     Buffer<MoeExpert> table(kMoeExperts);
@@ -239,7 +270,7 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
     const int group_count = skewed ? static_cast<int>(schedule.groups.size()) : kMoeExperts;
     const int bound = skewed ? schedule.max_count : tokens;
     if (!moe_project_grouped(format, groups.device(), group_count, bound, listed.device(), x.device(), tokens,
-                             4.0F, 25.0F, grouped.workspace(), stream.s, error)) {
+                             4.0F, 25.0F, grouped.workspace(), stream.s, error, tensor_cores)) {
         throw std::runtime_error(error);
     }
     cuda_ok(cudaStreamSynchronize(stream.s));
@@ -265,7 +296,39 @@ void verify(MoeExpertFormat format, bool mapped, const ExpertBank& bank, int tok
         REQUIRE(i == routes);
     }
     const std::string label = std::to_string(tokens) + (bank.layout.nv ? " NVFP4" : " Q5_K/Q8_0") +
-                              (mapped ? " mapped" : " VRAM") + (skewed ? " skewed " : " random ");
+                              (mapped ? " mapped" : " VRAM") + (skewed ? " skewed " : " random ") +
+                              (tensor_cores ? " tc " : " ");
+    if (tensor_cores) {
+        {
+            // Diagnostic: name the group and the route behind the first
+            // non-finite tensor-core value.
+            std::vector<float> probe(std::size_t(routes) * kMoeIntermediate);
+            cuda_ok(cudaMemcpy(probe.data(), grouped.situ.device(), probe.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < probe.size(); ++i) {
+                if (std::isfinite(probe[i])) continue;
+                const auto route = static_cast<int>(i / kMoeIntermediate);
+                const auto col = static_cast<int>(i % kMoeIntermediate);
+                const int id = ids[static_cast<std::size_t>(route)];
+                std::cout << "NONFINITE route=" << route << " col=" << col << " token=" << route / kMoeTop
+                          << " rank=" << route % kMoeTop << " expert=" << id << " bound=" << bound
+                          << " tokens=" << tokens;
+                for (const auto& g : schedule.groups) {
+                    if (g.expert.gate_up == records[static_cast<std::size_t>(id)].gate_up &&
+                        g.begin <= route && route < g.begin + g.count) {
+                        std::cout << " group begin=" << g.begin << " count=" << g.count;
+                    }
+                }
+                std::cout << '\n';
+                break;
+            }
+        }
+        compare_near(reference.situ.device(), grouped.situ.device(), std::size_t(routes) * kMoeIntermediate,
+                     label + "SiTU", 1.0e-2);
+        compare_near(reference.down.device(), grouped.down.device(), std::size_t(routes) * kMoeHidden,
+                     label + "down", 1.0e-2);
+        return;
+    }
     compare(reference.situ.device(), grouped.situ.device(), std::size_t(routes) * kMoeIntermediate, label + "SiTU");
     compare(reference.down.device(), grouped.down.device(), std::size_t(routes) * kMoeHidden, label + "down");
 }
@@ -288,6 +351,15 @@ TEST_CASE("Inkling2 grouped CUDA MoE projections preserve every selected route b
             for (int tokens : {1, 7, 32, 256, 1024}) {
                 verify(format, mapped, bank, tokens, false, rng);
                 verify(format, mapped, bank, tokens, true, rng);
+                // The tensor-core variant is taken for prefill-shaped chunks;
+                // same routes and combine order, FP16 operands. Both schedules
+                // are gates: the skewed one (a null expert down matrix,
+                // negative ids and an empty group) is what the earlier
+                // non-finite defect hid in.
+                if (tokens > 32) {
+                    verify(format, mapped, bank, tokens, false, rng, true);
+                    verify(format, mapped, bank, tokens, true, rng, true);
+                }
             }
         }
     }

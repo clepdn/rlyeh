@@ -166,6 +166,57 @@ The paths differ only in the order of independent work, so the logits are
 bit-identical, not merely close. That is also why the option can default off
 without a numerical regime change.
 
+## Measured on SM75 (RTX 2080 SUPER)
+
+10,000-token prose prompt, one sequence, greedy decode, the desktop holding
+about 2.3 GiB of the card. `STRATA_INKLING2_PREFILL_SPAN` 0 / 4096 / 8192, with
+the prefill chunk at its default 1024:
+
+| Span | Prefill tok/s | Decode tok/s | Expert arena |
+| --- | ---: | ---: | ---: |
+| 0 (chunked) | 188 | 28.1 | 2.03 GiB |
+| 4096 | 209 | 24.6 | 1.43 GiB |
+| 8192 | 210 | 21.3 | (smaller still) |
+
++11% prefill, and a decode regression that is pure arena: the page's fixed
+buffers are taken out of the expert cache for the whole process, so the steady
+state decode after a span prefill has 30% less residency and loses about as
+much throughput as the hit rate falls. Both effects stop improving between span
+4096 and 8192.
+
+### Where prefill time actually goes
+
+The page changes exactly one term: host-to-device expert bytes. Everything else
+per token (the projections, the expert dots, the combine, the KV and conv work)
+is issued with the same arithmetic whatever the page is. Writing that term as
+`Tr` and the rest as `R`, the two span-0/span-4096 rates give
+
+    5.32 ms/token = R + Tr        (188 tok/s)
+    4.78 ms/token = R + Tr / 4    (209 tok/s)
+
+so `Tr` = 0.71 ms/token (13.4% of prefill) and `R` = 4.61 ms/token. The model
+then predicts span 8192 at 4.70 ms/token (213 tok/s) against the measured 4.76,
+and span 0 with the upload removed at 4.61 ms/token (217 tok/s).
+
+**A larger page cannot pay off here.** Even a free expert upload leaves
+4.61 ms/token, so the ceiling for any span is 217 tok/s, 1.15x the chunked
+path, and 209 of that 217 is already reached at span 4096. The remaining 94%
+of prefill is compute, and its split from the cost model is 63% MoE expert
+matmul (6.11 GFLOP/token), 27% attention projections (2.60) and 9% attention
+score/value (0.90). Those expert matmuls run on CUDA cores — the MoE kernels
+have no tensor-core path — at an implied 2.09 TFLOPS against the card's 11.15
+TFLOPS of FP32, so the next lever is a tensor-core Q4_K/Q8_0 expert GEMM (and,
+second, the attention projections that S10 already moved to mma), not the page.
+
+### What must not regress
+
+Decode. The page buffers are only live while a prefill page is in flight
+(the residual streams are re-embedded per page and every other page-sized
+buffer is consumed inside a visit), so they should be borrowed from the expert
+arena for the page and handed back afterwards instead of being taken out of it
+permanently. That is the follow-up this measurement asks for; with it the
+expected result is +11% prefill at unchanged decode.
+
 ## What is not claimed
 
 - No GPU measurement. The 1.2x..4x band is a static model from the code

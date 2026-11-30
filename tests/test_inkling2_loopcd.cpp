@@ -62,7 +62,7 @@ Run run_chunked(SyntheticModel& model, const LoopcdSpec& spec, std::span<const s
     auto options = device_options(1);
     options.chunk = chunk;
     options.loopcd = spec;
-    REQUIRE(device.initialize(options, model.upload_bytes(), error));
+    REQUIRE(device.initialize(options, model.upload_bytes(), model.expert_bytes(), error));
     model.upload(device, w, error);
     REQUIRE(error.empty());
     if (tune) tune(w);
@@ -93,7 +93,7 @@ Run run_page(SyntheticModel& model, const LoopcdSpec& spec, std::span<const std:
     options.chunk = chunk;
     options.prefill_span = span;
     options.loopcd = spec;
-    REQUIRE(device.initialize(options, model.upload_bytes(), error));
+    REQUIRE(device.initialize(options, model.upload_bytes(), model.expert_bytes(), error));
     model.upload(device, w, error);
     REQUIRE(error.empty());
     std::array<std::size_t, 2> slots{};
@@ -332,7 +332,7 @@ TEST_CASE("Inkling 2 device: LoopCD guides every row of a batched decode step wi
         std::string error;
         auto options = device_options(kSequences);
         options.loopcd = spec;
-        REQUIRE(device.initialize(options, model.upload_bytes(), error));
+        REQUIRE(device.initialize(options, model.upload_bytes(), model.expert_bytes(), error));
         model.upload(device, w, error);
         REQUIRE(error.empty());
         std::array<std::size_t, 2> slots{};

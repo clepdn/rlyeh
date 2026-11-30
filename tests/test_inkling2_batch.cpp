@@ -3,6 +3,7 @@
 #include "../src/models/inkling2/inkling2_cpu_workers.hpp"
 #include "../src/models/inkling2/inkling2_runtime_device.hpp"
 
+#include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_runtime.hpp"
 
 #include "strata/kernels/ggml_q5_k.hpp"
@@ -40,7 +41,7 @@ TEST_CASE("Inkling 2 device: a batched decode step is bit-identical to each sequ
     RuntimeWeights batched_weights{};
     std::string error;
     auto batched_options = device_options(kSequences);
-    REQUIRE(batched.initialize(batched_options, model.upload_bytes(), error));
+    REQUIRE(batched.initialize(batched_options, model.upload_bytes(), 0, error));
     model.upload(batched, batched_weights, error);
     REQUIRE(error.empty());
     std::array<std::size_t, 2> slots{};
@@ -50,7 +51,7 @@ TEST_CASE("Inkling 2 device: a batched decode step is bit-identical to each sequ
     RuntimeDevice single;
     RuntimeWeights single_weights{};
     auto single_options = device_options(1);
-    REQUIRE(single.initialize(single_options, model.upload_bytes(), error));
+    REQUIRE(single.initialize(single_options, model.upload_bytes(), 0, error));
     model.upload(single, single_weights, error);
     REQUIRE(error.empty());
     REQUIRE(single.configure_experts(single_weights, single_options, slots, error));
@@ -221,7 +222,7 @@ TEST_CASE("Inkling 2 device: a batched hybrid step is bit-identical to the GPU p
     RuntimeDevice plain;
     RuntimeWeights plain_weights{};
     auto plain_options = device_options(2);
-    REQUIRE(plain.initialize(plain_options, model.upload_bytes(), error));
+    REQUIRE(plain.initialize(plain_options, model.upload_bytes(), 0, error));
     model.upload(plain, plain_weights, error);
     REQUIRE(error.empty());
     std::array<std::size_t, 2> slots{};
@@ -232,7 +233,7 @@ TEST_CASE("Inkling 2 device: a batched hybrid step is bit-identical to the GPU p
     RuntimeDevice hybrid;
     RuntimeWeights hybrid_weights{};
     auto hybrid_options = device_options(2);
-    REQUIRE(hybrid.initialize(hybrid_options, model.upload_bytes(), error));
+    REQUIRE(hybrid.initialize(hybrid_options, model.upload_bytes(), 0, error));
     model.upload(hybrid, hybrid_weights, error, /*mapped_experts=*/true);
     REQUIRE(error.empty());
     REQUIRE(hybrid.configure_experts(hybrid_weights, hybrid_options, slots, error));
@@ -297,7 +298,7 @@ TEST_CASE("Inkling 2 device: batched step cost with the CPU expert workers") {
     RuntimeDevice device;
     RuntimeWeights weights{};
     auto options = device_options(kSequences);
-    REQUIRE(device.initialize(options, model.upload_bytes(), error));
+    REQUIRE(device.initialize(options, model.upload_bytes(), 0, error));
     model.upload(device, weights, error, /*mapped_experts=*/true);
     REQUIRE(error.empty());
     std::array<std::size_t, 2> slots{};
@@ -366,7 +367,7 @@ TEST_CASE("Inkling 2 device: the workspace reserves what the configuration uses"
     RuntimeDevice device;
     std::string error;
     // No weights: admission is decided before any tensor is uploaded.
-    REQUIRE(device.initialize(options, 0, error));
+    REQUIRE(device.initialize(options, 0, 0, error));
     const auto profile = device.profile();
     REQUIRE(profile.prefill_chunk_tokens == kFootprintChunk);
     const std::uint64_t page = profile.prefill_chunk_tokens;
@@ -407,4 +408,82 @@ TEST_CASE("Inkling 2 device: the workspace reserves what the configuration uses"
     REQUIRE(actual - expected < 4ULL * 1024ULL * 1024ULL);
     // And the history really is per visit, not per visit squared.
     REQUIRE(actual < expected + visits * sequences * (kTaps - 1) * kEmb * 4U);
+}
+
+// Expert placement must not change a single bit. The same synthetic model runs
+// twice: once with the mapped pinned copy and an empty arena (the layout every
+// earlier build used, and the only one an 8 GiB card can hold) and once with the
+// whole record set streamed into VRAM (what a 22 GB card gets, automatically).
+// The logits have to match, and the all-VRAM device has to pin nothing, report
+// every expert resident and have nothing to promote.
+TEST_CASE("Inkling 2 device: all-VRAM expert placement is bit-identical and pins nothing") {
+    if (RuntimeDevice::count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    SyntheticModel model;
+    model.build_sources();
+    const std::vector<std::uint32_t> prompt{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    std::vector<float> pinned_logits;
+    {
+        // Reference: the mapped pinned copy, no arena, so every route is read
+        // over PCIe the way a card too small for the record set reads it.
+        RuntimeDevice device;
+        RuntimeWeights weights{};
+        std::string error;
+        auto options = device_options(1);
+        options.vram_experts = VramExpertMode::Off;
+        REQUIRE(device.initialize(options, model.upload_bytes(), model.expert_bytes(), error));
+        REQUIRE(!device.vram_experts());
+        model.upload(device, weights, error, /*mapped_experts=*/true);
+        REQUIRE(error.empty());
+        std::array<std::size_t, 2> slots{};
+        REQUIRE(device.configure_experts(weights, options, slots, error));
+        if (slots[0] + slots[1] != 0) {
+            throw std::runtime_error("pinned layout got an arena of " + std::to_string(slots[0]) +
+                                     " + " + std::to_string(slots[1]) + " slots with expert_cache_gib " +
+                                     std::to_string(options.expert_cache_gib));
+        }
+        REQUIRE(device.profile().pinned_expert_bytes == model.expert_bytes());
+        REQUIRE(device.profile().vram_expert_bytes == 0);
+        reset_slot(device, 0);
+        pinned_logits = append_chunked(device, weights, 0, prompt, error);
+        REQUIRE(pinned_logits.size() == kVocab);
+    }
+    {
+        // All-VRAM: the records are streamed into their final VRAM address at
+        // load, in bounded chunks, and are the only copy from then on. The
+        // page-sized chunk (8) splits the 9-token prompt into a grouped prefill
+        // chunk and a single-token step, so both route resolutions read the
+        // table's device pointers.
+        RuntimeDevice device;
+        RuntimeWeights weights{};
+        std::string error;
+        auto options = device_options(1);
+        options.vram_experts = VramExpertMode::On;
+        REQUIRE(device.initialize(options, model.upload_bytes(), model.expert_bytes(), error));
+        REQUIRE(device.vram_experts());
+        model.upload(device, weights, error, /*mapped_experts=*/true);
+        REQUIRE(error.empty());
+        std::array<std::size_t, 2> slots{};
+        REQUIRE(device.configure_experts(weights, options, slots, error));
+        // The record set is the resident copy: no slot is left to promote into.
+        if (slots[0] + slots[1] != 0) {
+            throw std::runtime_error("all-VRAM layout got an arena of " + std::to_string(slots[0]) +
+                                     " + " + std::to_string(slots[1]) + " slots");
+        }
+        const auto profile = device.profile();
+        REQUIRE(profile.pinned_expert_bytes == 0);
+        REQUIRE(profile.vram_expert_bytes == model.expert_bytes());
+        REQUIRE(profile.expert_cache_bytes == model.expert_bytes());
+        for (int p = 0; p < kPhysical; ++p) {
+            for (int e = 0; e < kExperts; ++e) REQUIRE(device.vram_resident(p, e));
+        }
+        // Nothing can be promoted: a plan over the resident set is refused
+        // rather than copying a record onto its own slot.
+        const strata::ExpertPromotion promotion{0, 0U, 1U, 0U, -1, 0U};
+        REQUIRE(!device.promote(weights, std::span<const strata::ExpertPromotion>(&promotion, 1), error));
+        REQUIRE(error.find("already in VRAM") != std::string::npos);
+        error.clear();
+        reset_slot(device, 0);
+        const auto vram_logits = append_chunked(device, weights, 0, prompt, error);
+        REQUIRE(bits_equal(pinned_logits, vram_logits));
+    }
 }

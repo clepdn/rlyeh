@@ -109,6 +109,12 @@ public:
         expert_down_ = q8_matrix(kEmb, kIntermediate, seed, 100, kExperts);
     }
 
+    // Every routed expert record as uploaded: one shared copy of the gate/up
+    // and down matrices stands in for all 24 blocks.
+    [[nodiscard]] std::uint64_t expert_bytes() const noexcept {
+        return expert_gate_up_.size() + expert_down_.size();
+    }
+
     [[nodiscard]] std::uint64_t upload_bytes() const noexcept {
         return q8_q_.size() + q8_k_.size() + q8_v_.size() + q8_rel_.size() + q8_gate_.size() +
                q8_out_.size() + q8_emb_.size() + q8_head_.size() +
@@ -232,10 +238,13 @@ public:
     }
 
 private:
+    // `mapped` follows the loader: only the two expert matrices are uploaded
+    // mapped, and a mapped tensor is an expert record (`expert`), which is what
+    // makes the all-VRAM device stream it into VRAM instead of pinning it.
     template <class T>
     static const void* up(RuntimeDevice& device, const std::vector<T>& source, std::string& error,
                           bool mapped = false) {
-        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), mapped, error, false);
+        const void* pointer = device.save_weight(source.data(), source.size() * sizeof(T), mapped, error, mapped);
         return pointer;
     }
 

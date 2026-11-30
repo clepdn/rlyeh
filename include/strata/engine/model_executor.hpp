@@ -127,6 +127,10 @@ struct GenerationMetrics {
     // none reused" (Phase 2, B6) -- a defaulted 0/false was indistinguishable
     // from a genuine zero.
     std::optional<std::uint64_t> reused_prompt_tokens;
+    // Of prefill_tokens' complement: prompt tokens that came from KV cartridges
+    // instead of a forward (docs/models/inkling2-cartridges.md). Zero for every
+    // request that mounted nothing, and for every model but Inkling 2.
+    std::uint64_t cartridge_tokens{};
     std::uint64_t decode_tokens{};
     double prefill_seconds{};
     double decode_seconds{};

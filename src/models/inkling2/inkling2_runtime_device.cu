@@ -1,5 +1,7 @@
 #include "inkling2_runtime_device.hpp"
 
+#include "strata/models/inkling2/inkling2_cartridge.hpp"
+
 #include "strata/models/inkling2/inkling2_kv4.hpp"
 
 #include "strata/kernels/ggml_q8_0.hpp"
@@ -27,12 +29,30 @@ bool ok(cudaError_t status, const char* action, std::string& error) {
 
 constexpr int kLayers = 24;
 constexpr int kTableEntries = kLayers * kMoeExperts;
+// Below this many tokens a visit has too few routes per expert for a ring
+// copy to pay: a decode step reads its eight routes where they are.
+constexpr int kStageMinTokens = 32;
 
 // selected[i] = table[layer][ids[i]]: the VRAM slot or mapped pinned record
 // of every route of one visit.
 __global__ void resolve_routes(const MoeExpert* table, const int* ids, int routes, MoeExpert* selected) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < routes) selected[i] = table[ids[i]];
+}
+
+// Point one wave's groups at their staged VRAM copies. moe_build_groups writes
+// one group per expert in expert order (empty ones included), so group i of the
+// full table is expert i; `slot` holds the visit's ring slot per expert, or -1
+// for an expert whose group keeps reading its mapped record.
+__global__ void retarget_groups(MoeGroup* groups, int first_expert, int count, const std::int32_t* slot,
+                               std::byte* const* ring, std::size_t gate_up_bytes) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto placed = slot[first_expert + i];
+    if (placed < 0) return;
+    std::byte* record = ring[placed];
+    groups[i].expert.gate_up = record;
+    groups[i].expert.down = record + gate_up_bytes;
 }
 
 // Hybrid decode, one token: VRAM residents go to `selected`; the others are
@@ -242,6 +262,8 @@ struct RuntimeDevice::State {
     float* logits_host{};   // pinned staging for the forward's outputs
     int* routes_host{};
     bool hybrid{};
+    // All-VRAM mode: the record set itself is the resident copy.
+    bool vram_experts{};
     MoeExpert* selected{};
     std::vector<MoeExpert> mapped;
     std::array<std::vector<std::byte*>, 2> slot_base;
@@ -255,9 +277,78 @@ struct RuntimeDevice::State {
     cudaStream_t copy_stream{};
     cudaEvent_t copy_done{};
     cudaEvent_t table_ready{};
+    // Mapped pinned allocations: the expert records are host memory and the
+    // kernels see their device-side addresses. A bulk upload names the *host*
+    // address with cudaMemcpyHostToDevice; a mapped device address would be a
+    // device-to-device copy by contract (the copy-kernel path, not the DMA
+    // engine). Both measured the same total here, and the host address is what
+    // the transfer actually means.
+    std::vector<std::pair<const void*, const void*>> mapped_host;  // device base -> host base
+    [[nodiscard]] const void* host_of(const void* device) const {
+        for (const auto& [dev, host] : mapped_host) {
+            if (dev == device) return host;
+        }
+        return nullptr;
+    }
     bool copying{};
     bool table_dirty{};
     bool grouped{};
+    // Staged expert uploads (RuntimeOptions::staging_gib). The ring is not its
+    // own allocation: it borrows the highest-indexed arena slots of each record
+    // class for a prefill page and gives them back -- empty, still scored --
+    // afterwards, so decode sees exactly the arena it would have had with
+    // staging off (ExpertFrequencyCache::reserve_slots/release_slots). Two
+    // buffers per class alternate per visit, so a visit's copies wait on the
+    // projection two visits back. A ring record is an arena slot addressed by
+    // pointer, not by a stride: an arena slot is record-sized already.
+    bool staged{};
+    std::array<int, 2> stage_borrowed{};                  // arena slots the ring takes
+    std::array<int, 2> stage_capacity{};                  // records per buffer = borrowed / 2
+    std::array<std::byte**, 2> stage_ptrs{};              // device: one pointer per ring record
+    std::array<std::vector<std::byte*>, 2> stage_host{};  // the same, for issuing the copies
+    std::array<int, 2> stage_next{};      // the buffer this class's next visit fills
+    bool stage_active{};                  // a prefill page holds the borrow right now
+    // Rows a chunk-sized forward never touches of the page-sized sweep buffers
+    // (the residual streams, the FFN input, the routed situ/down workspace and
+    // the route log's row-major companions). They are the *tail* of each buffer:
+    // a chunked forward or a decode token indexes rows [0, chunk), so the rest is
+    // free VRAM outside a page. carve_page_slots() turns those tails into arena
+    // slots, so with the 4096-token page on, decode still sees the slot count a
+    // page-less run would.
+    struct PageTail {
+        float* base;
+        std::size_t floats;
+    };
+    std::vector<PageTail> page_tails;
+    std::array<int, 2> stage_page_slots{};  // arena slots carved from the page tails
+    std::array<std::int32_t, kMoeExperts> stage_slot_host{};
+    std::int32_t* stage_slot{};  // the same map on the device, read by retarget_groups
+    // The layer whose records are in the ring now, the ring's class and the
+    // timing slot of its copies; project_visit consumes them.
+    int staged_layer{-1};
+    int staged_class{};
+    int staged_buffer{};
+    int staged_timing{};
+    std::vector<std::int32_t> ids_host;
+    std::array<std::array<cudaEvent_t, 2>, 2> stage_freed{};  // [class][buffer] that buffer's projection is done
+    std::array<std::array<int, 2>, 2> stage_busy{};           // ... and it owes its free event
+    // Copy timing: a small ring of event triples, one per wave. The host runs
+    // far ahead of the device, so a wave's events can only be read once the
+    // stream has actually reached them; the ring is drained after the forward
+    // synchronizes, and a slot whose events are still outstanding is skipped and
+    // read on a later forward (its numbers are lost, never wrong).
+    static constexpr int kStageTiming = 64;   // >= one forward's visits, so a page's copies are all timed
+    std::array<cudaEvent_t, kStageTiming> stage_copied{};      // copies landed; the compute wait
+    std::array<cudaEvent_t, kStageTiming> stage_copy_begin{};
+    // The projection kernel itself, timed on the compute stream right after the
+    // staged-copy wait: projection_ms minus this is what the copies cost.
+    std::array<cudaEvent_t, kStageTiming> stage_kernel_begin{};
+    std::array<cudaEvent_t, kStageTiming> stage_kernel_end{};
+    std::array<int, kStageTiming> stage_timing_pending{};
+    int stage_timing_next{};
+    // SM75 tensor cores for the grouped expert products: the device has them
+    // and the option allows them.
+    bool tensor_core_experts{};
     MoeGroup* groups{};    // [128] per visit, expert order
     int* route_list{};     // [chunk * top-k]
     int* route_log{};  // [visit][chunk][top-k]; moe.ids points into it per visit
@@ -447,13 +538,157 @@ struct RuntimeDevice::State {
         c.p[0] = {x, msg, w.down, w.gain, w.forget, out};
         control3(c, 1, tokens, eps);
     }
+
+    // Drain the copy-timing ring. Only called when the compute stream has been
+    // synchronized, which means every copy a recorded wave issued has landed; a
+    // slot that has not reported yet (a later forward re-recorded it) is skipped.
+    bool flush_stage_timings(std::string& error) {
+        if (!profiling) return true;
+        for (int slot = 0; slot < kStageTiming; ++slot) {
+            if (!stage_timing_pending[slot]) continue;
+            if (cudaEventQuery(stage_kernel_end[slot]) == cudaErrorNotReady) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            float copy{}, kernel{};
+            if (!ok(cudaEventElapsedTime(&copy, stage_copy_begin[slot], stage_copied[slot]),
+                    "read staged copy time", error) ||
+                !ok(cudaEventElapsedTime(&kernel, stage_kernel_begin[slot], stage_kernel_end[slot]),
+                    "read staged projection time", error)) {
+                return false;
+            }
+            totals.stage_copy_ms += copy;
+            totals.project_kernel_ms += kernel;
+            stage_timing_pending[slot] = 0;
+        }
+        return true;
+    }
+
+    // Copy this visit's non-resident expert records into the VRAM ring, on the
+    // copy stream, before the visit's own work is enqueued. The routing is not
+    // known yet -- and does not have to be: the records are copied whole and the
+    // projection of a group whose expert sits in the ring reads the same bytes
+    // from VRAM instead of from mapped pinned RAM. Because the copies are issued
+    // here, they run underneath the visit's attention tiles, which is the whole
+    // point: the upload is 30-50 ms per visit against 150 ms of attention.
+    //
+    // When the ring cannot hold every non-resident record of the layer, the
+    // experts that the previous page's same visit routed to most are copied and
+    // the rest keep reading their mapped record.
+    bool stage_layer(int visit, int p, const LayerWeights& l, int tokens, std::string& error) {
+        staged_layer = -1;
+        const int cls_l = l.experts.format == MoeExpertFormat::Nvfp4 ? 0 : 1;
+        if (!staged || tokens < kStageMinTokens) return true;
+        if (!stage_active || stage_capacity[cls_l] <= 0) return true;
+        const auto* resident_layer = resident_host + static_cast<std::size_t>(p) * kMoeExperts;
+        std::array<std::int32_t, kMoeExperts> order{};
+        std::array<std::int64_t, kMoeExperts> weight{};
+        int pending = 0;
+        for (int e = 0; e < kMoeExperts; ++e) {
+            if (resident_layer[e] != 0) continue;
+            order[pending++] = e;
+            weight[e] = 0;
+        }
+        if (pending == 0) return true;
+        if (route_tokens == tokens &&
+            routes.size() >= static_cast<std::size_t>(visit + 1) * static_cast<std::size_t>(tokens) * kMoeTop) {
+            const auto* ids = routes.data() + static_cast<std::size_t>(visit) * static_cast<std::size_t>(tokens) * kMoeTop;
+            for (int i = 0; i < tokens * kMoeTop; ++i) weight[static_cast<std::size_t>(ids[i])] += 1;
+        }
+        std::sort(order.begin(), order.begin() + pending,
+                  [&](std::int32_t a, std::int32_t b) { return weight[a] > weight[b]; });
+        const int copied = std::min(pending, stage_capacity[cls_l]);
+        stage_slot_host.fill(-1);
+        for (int i = 0; i < copied; ++i) stage_slot_host[static_cast<std::size_t>(order[i])] = i;
+        const auto begun = std::chrono::steady_clock::now();
+        const int buffer = stage_next[cls_l];
+        stage_next[cls_l] = 1 - buffer;
+        // The buffer is free once the visit that projected out of it -- two
+        // visits back -- has finished.
+        if (stage_busy[cls_l][buffer] &&
+            !ok(cudaStreamWaitEvent(copy_stream, stage_freed[cls_l][buffer], 0), "order staged copies", error)) {
+            return false;
+        }
+        const int timing = stage_timing_next;
+        stage_timing_next = (stage_timing_next + 1) % kStageTiming;
+        if (profiling && !ok(cudaEventRecord(stage_copy_begin[timing], copy_stream), "record staged copy", error)) {
+            return false;
+        }
+        const auto* host_gate_up = static_cast<const std::byte*>(host_of(l.experts.gate_up));
+        const auto* host_down = static_cast<const std::byte*>(host_of(l.experts.down));
+        if (host_gate_up == nullptr || host_down == nullptr) return true;
+        const auto& ring = stage_host[cls_l];
+        for (int i = 0; i < copied; ++i) {
+            const auto e = static_cast<std::size_t>(order[i]);
+            std::byte* record = ring[static_cast<std::size_t>(buffer) * static_cast<std::size_t>(stage_capacity[cls_l]) +
+                                    static_cast<std::size_t>(i)];
+            if (!ok(cudaMemcpyAsync(record, host_gate_up + e * l.gate_up_bytes, l.gate_up_bytes,
+                                    cudaMemcpyHostToDevice, copy_stream), "stage expert gate/up", error) ||
+                !ok(cudaMemcpyAsync(record + l.gate_up_bytes, host_down + e * l.down_bytes, l.down_bytes,
+                                    cudaMemcpyHostToDevice, copy_stream), "stage expert down", error)) {
+                return false;
+            }
+        }
+        if (!ok(cudaEventRecord(stage_copied[timing], copy_stream), "record staged copies", error) ||
+            !ok(cudaMemcpyAsync(stage_slot, stage_slot_host.data(), sizeof(stage_slot_host), cudaMemcpyHostToDevice,
+                                stream), "upload staged slots", error)) {
+            return false;
+        }
+        totals.staged_experts += static_cast<std::uint64_t>(copied);
+        totals.staged_bytes += static_cast<std::uint64_t>(copied) * (l.gate_up_bytes + l.down_bytes);
+        totals.stage_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun).count();
+        if (profiling) stage_timing_pending[timing] = 1;
+        staged_layer = p;
+        staged_class = cls_l;
+        staged_buffer = buffer;
+        staged_timing = timing;
+        return true;
+    }
+
+    // Grouped expert projection of one visit. The groups of an expert whose
+    // record stage_layer put in the ring are retargeted at it first (the bytes
+    // are the same bytes, so the arithmetic is untouched), and the projection
+    // waits for the copies, which by then have had the whole visit to land.
+    bool project_visit(const LayerWeights& l, int p, const MoeWorkspace& moe, const float* x, int tokens,
+                       float beta, float linear_beta, std::string& error) {
+        if (!moe_build_groups(table + p * kMoeExperts, moe.ids, tokens, groups, route_list, stream, error)) {
+            return false;
+        }
+        auto project = [&] {
+            return moe_project_grouped(l.experts.format, groups, kMoeExperts, tokens, route_list, x, tokens,
+                                       beta, linear_beta, moe, stream, error, tensor_core_experts);
+        };
+        if (staged_layer != p) return project();
+        const int cls_l = staged_class;
+        const int buffer = staged_buffer;
+        const int timing = staged_timing;
+        staged_layer = -1;
+        if (!ok(cudaStreamWaitEvent(stream, stage_copied[timing], 0), "wait for staged copies", error)) {
+            return false;
+        }
+        if (profiling && !ok(cudaEventRecord(stage_kernel_begin[timing], stream), "record staged projection", error)) {
+            return false;
+        }
+        retarget_groups<<<(kMoeExperts + 127) / 128, 128, 0, stream>>>(
+            groups, 0, kMoeExperts, stage_slot,
+            stage_ptrs[cls_l] + static_cast<std::size_t>(buffer) * static_cast<std::size_t>(stage_capacity[cls_l]),
+            l.gate_up_bytes);
+        if (!project()) return false;
+        if (profiling && !ok(cudaEventRecord(stage_kernel_end[timing], stream), "record staged projection", error)) {
+            return false;
+        }
+        if (!ok(cudaEventRecord(stage_freed[cls_l][buffer], stream), "order staged ring reuse", error)) return false;
+        stage_busy[cls_l][buffer] = 1;
+        return true;
+    }
 };
 
 RuntimeDevice::RuntimeDevice() = default;
 RuntimeDevice::~RuntimeDevice() = default;
 int RuntimeDevice::count() noexcept { return ggml_quant_device_count(); }
 
-bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes, std::string& error) {
+bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_bytes,
+                               std::uint64_t expert_bytes, std::string& error) {
     int major{}, minor{};
     if (!ggml_quant_device_initialize(options.device, major, minor, error)) return false;
     std::size_t free_start{}, capacity{};
@@ -476,11 +711,21 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
         if (ok(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking), "create stream", error) &&
             ok(cudaMemGetInfo(&free_before, &capacity), "read VRAM capacity", error) &&
             s->attention->initialize(static_cast<int>(options.context), static_cast<int>(page),
-                                     s->sequences, s->stream, attention_error, options.kv4) &&            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
+                                     s->sequences, s->stream, attention_error, options.kv4,
+                                     {options.sparse, static_cast<int>(options.sparse_top_pages)}) &&
+            ok(cudaMemGetInfo(&free_after, &capacity), "read VRAM capacity", error)) {
             // workspace() counts float-sized elements; the few int/pointer-width
             // buffers are no larger than 4 bytes per element, except the table.
             workspace += kTableEntries * (sizeof(MoeExpert) - sizeof(float));
-            if (free_after >= spine_bytes + workspace + reserve) {
+            // All-VRAM is a placement decision, not a cache policy: it needs
+            // room for every record beside the spine, the workspace and the
+            // reserve, and it costs the page nothing, because a smaller page
+            // only hands the arena's VRAM to the records. Auto keeps the old
+            // admission exactly when the records do not fit.
+            const VramExpertPlan plan = plan_vram_experts(
+                {options.vram_experts, free_after, spine_bytes, workspace, reserve, expert_bytes});
+            if (plan.base_fits && (options.vram_experts != VramExpertMode::On || plan.records_fit)) {
+                s->vram_experts = plan.enabled;
                 s->totals.vram_bytes = free_before - free_after;
                 s->totals.attention_bytes = free_before - free_after;
                 // The eight full-attention visits' ring: kKvHeads * 128 halves
@@ -493,14 +738,20 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
                 options.chunk = page;
                 break;
             }
-            attention_error = "spine, scratch and reserve do not fit";
+            attention_error = plan.base_fits
+                ? "the whole expert set must fit beside the spine, scratch and reserve"
+                : "spine, scratch and reserve do not fit";
         }
         if (page <= 1) {
             error = "Inkling 2: context " + std::to_string(options.context) + " does not fit in " +
                     std::to_string(free_start >> 20) + " MiB of free VRAM with " +
                     std::to_string(spine_bytes >> 20) + " MiB spine weights and a " +
-                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error +
-                    "); lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
+                    std::to_string(reserve >> 20) + " MiB reserve (" + attention_error + ")" +
+                    (options.vram_experts == VramExpertMode::On
+                         ? "; STRATA_INKLING2_VRAM_EXPERTS=on needs room for all " +
+                               std::to_string(expert_bytes >> 20) + " MiB of expert records"
+                         : std::string()) +
+                    "; lower --context-size or STRATA_INKLING2_VRAM_HEADROOM_GIB";
             return false;
         }
         s.reset();
@@ -510,8 +761,37 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     if (!s->workspace(options.chunk, [&](auto*& ptr, std::size_t count) { return s->alloc(ptr, count, error); }))
         return false;
     s->totals.workspace_bytes = s->totals.vram_bytes - s->totals.attention_bytes;
+    // The page-sized sweep buffers keep a chunk's worth of rows live in every
+    // chunked forward and in every decode token; the rest is idle outside a page.
+    if (s->span > 0 && s->rows > s->chunk) {
+        const auto row = static_cast<std::size_t>(kHidden);
+        const auto live = static_cast<std::size_t>(s->chunk);
+        auto tail = [&](float* base, std::size_t rows, std::size_t stride) {
+            if (base == nullptr || rows <= live) return;
+            s->page_tails.push_back({base + live * stride, (rows - live) * stride});
+        };
+        tail(s->current, s->rows, row);
+        tail(s->other, s->rows, row);
+        tail(s->bank_first, s->rows, row);
+        tail(s->bank_last, s->rows, row);
+        for (auto* block : s->blocks) tail(block, s->rows, row);
+        tail(s->ffn_input, s->rows, row);
+        tail(s->moe.logits, s->rows, kMoeExperts);
+        tail(s->moe.weights, static_cast<std::size_t>(s->rows) * kMoeTop, 1);
+        tail(s->moe.situ, static_cast<std::size_t>(s->rows) * kMoeTop, kMoeIntermediate);
+        tail(s->moe.down, static_cast<std::size_t>(s->rows) * kMoeTop, kHidden);
+    }
     s->moe.ids = s->route_log;
     s->grouped = options.grouped_prefill;
+    {
+        int device_id = 0, major = 0, minor = 0;
+        s->tensor_core_experts = options.tensor_core_experts && cudaGetDevice(&device_id) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id) ==
+                                     cudaSuccess &&
+                                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id) ==
+                                     cudaSuccess &&
+                                 (major > 7 || (major == 7 && minor >= 5));
+    }
     const std::size_t routes = static_cast<std::size_t>(s->rows) * kMoeTop;
     if (!ok(cudaHostAlloc(reinterpret_cast<void**>(&s->resident_host), kTableEntries, cudaHostAllocDefault),
             "allocate residency table", error) ||
@@ -544,6 +824,24 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
              "allocate LoopCD weight staging", error))) {
         return false;
     }
+    // Staged uploads need the ring (sized in configure_experts, once the record
+    // sizes are known), the slot map the retarget kernel reads, and two events
+    // per ring half to order copies against projections.
+    s->staged = options.staging_gib > 0.0 && options.grouped_prefill;
+    if (s->staged) {
+        if (!s->alloc(s->stage_slot, kMoeExperts, error)) return false;
+        for (int cls_idx = 0; cls_idx < 2; ++cls_idx) {
+            for (int buffer = 0; buffer < 2; ++buffer) {
+                if (!s->event(s->stage_freed[cls_idx][buffer], error)) return false;
+            }
+        }
+        for (int slot = 0; slot < State::kStageTiming; ++slot) {
+            if (!s->event(s->stage_copied[slot], error) || !s->event(s->stage_copy_begin[slot], error) ||
+                !s->event(s->stage_kernel_begin[slot], error) || !s->event(s->stage_kernel_end[slot], error)) {
+                return false;
+            }
+        }
+    }
     if (s->profiling) {
         if (!s->event(s->begin, error) || !s->event(s->end, error)) return false;
         for (auto& ev : s->visit_events) {
@@ -561,10 +859,31 @@ void* RuntimeDevice::save_weight(const void* source, std::size_t bytes, bool map
                                 bool expert) {
     auto& s = *state_;
     if (mapped) {
+        if (expert && s.vram_experts) {
+            // All-VRAM: stream the records from the mmapped checkpoint into
+            // their final VRAM address in bounded chunks. No pinned copy is
+            // made, so the resident set is the only copy and there is nothing
+            // to promote later; N replicas then pin nothing.
+            std::byte* dest{};
+            if (!s.alloc(dest, bytes, error)) return nullptr;
+            const auto chunk = static_cast<std::size_t>(
+                std::min<std::uint64_t>(kExpertUploadChunkBytes, static_cast<std::uint64_t>(bytes)));
+            const auto* src = static_cast<const std::byte*>(source);
+            for (std::size_t off = 0; off < bytes; off += chunk) {
+                const auto n = std::min(chunk, bytes - off);
+                if (!ok(cudaMemcpyAsync(dest + off, src + off, n, cudaMemcpyHostToDevice, s.stream),
+                        "upload expert records", error)) return nullptr;
+            }
+            if (!ok(cudaStreamSynchronize(s.stream), "wait for expert records", error)) return nullptr;
+            s.totals.vram_expert_bytes += bytes;
+            s.totals.expert_cache_bytes += bytes;
+            return dest;
+        }
         s.pinned.push_back(nullptr);
         if (!ok(cudaHostAlloc(&s.pinned.back(), bytes, cudaHostAllocMapped), "allocate mapped experts", error)) return nullptr;
         void* address{};
         if (!ok(cudaHostGetDevicePointer(&address, s.pinned.back(), 0), "map expert address", error)) return nullptr;
+        s.mapped_host.emplace_back(address, s.pinned.back());
         std::memcpy(s.pinned.back(), source, bytes);
         (expert ? s.totals.pinned_expert_bytes : s.totals.pinned_other_bytes) += bytes;
         return address;
@@ -610,19 +929,89 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
     std::memset(s.resident_host, 0, kTableEntries);
     std::memset(s.box, 0, sizeof(CpuMailbox));
     s.table_dirty = true;
+    if (s.vram_experts) {
+        // The records are already at their final VRAM addresses, so the table
+        // points at them and every expert is resident from the first forward.
+        // There is no arena and no slot: the whole record set is the resident
+        // copy, and promote() refuses a plan over it. The CPU workers stay off
+        // (the runtime clears cpu_threads), because these are device pointers.
+        std::memset(s.resident_host, 1, kTableEntries);
+        std::fill(s.active.begin(), s.active.end(), 1);
+        s.totals.expert_cache_slots = 0;
+        s.totals.expert_cache_bytes = s.totals.vram_expert_bytes;
+        std::size_t free{}, capacity{};
+        if (!ok(cudaMemGetInfo(&free, &capacity), "read remaining VRAM", error)) return false;
+        s.totals.free_vram_bytes = free;
+        return true;
+    }
     std::size_t free{}, capacity{};
     if (!ok(cudaMemGetInfo(&free, &capacity), "read free VRAM", error)) return false;
     const double headroom = options.vram_headroom_gib * 1073741824.0;
+    // How much of the arena a prefill page may borrow as its staging ring.
+    double staging_bytes = options.staging_gib * 1073741824.0;
+    if (options.expert_cache_gib >= 0.0) staging_bytes = std::min(staging_bytes, options.expert_cache_gib * 1073741824.0);
     double budget = static_cast<double>(free) - headroom;
     if (options.expert_cache_gib >= 0.0) budget = std::min(budget, options.expert_cache_gib * 1073741824.0);
+    // Everything a prefill page needs and a decode step does not becomes arena
+    // slots and is borrowed for the page: the staging ring, and the tails of the
+    // page-sized sweep buffers, which a chunked forward or a decode token never
+    // touches. Decode therefore sees at least the slots a page-less run would,
+    // never fewer -- neither the ring nor the page costs it anything. Per class
+    // the layout is [arena chunks][page-tail slots][ring slots], so
+    // ExpertFrequencyCache::reserve_slots' "top n" takes exactly the page and the
+    // ring, and nothing else.
+    const double total_traffic = static_cast<double>(traffic[0] + traffic[1]);
+    if (s.staged && staging_bytes > 0.0) {
+        for (int cls = 0; cls < 2; ++cls) {
+            if (s.record_bytes[cls] == 0 || total_traffic == 0.0 || budget <= 0.0) continue;
+            const double share = static_cast<double>(traffic[cls]) / total_traffic;
+            const auto pitch = (s.record_bytes[cls] + 255) & ~std::size_t{255};
+            // Two buffers of at most one layer's records each.
+            auto borrow = std::min<std::size_t>(static_cast<std::size_t>(staging_bytes * share) / pitch,
+                                                2 * static_cast<std::size_t>(kMoeExperts));
+            borrow = std::min(borrow, static_cast<std::size_t>(budget / static_cast<double>(pitch)));
+            borrow -= borrow % 2;
+            if (borrow < 2) continue;
+            std::byte* ring{};
+            if (cudaMalloc(&ring, borrow * pitch) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            s.vram.push_back(ring);
+            budget -= static_cast<double>(borrow * pitch);
+            s.stage_borrowed[cls] = static_cast<int>(borrow);
+            s.stage_capacity[cls] = static_cast<int>(borrow / 2);
+            s.stage_host[cls].resize(borrow);
+            for (std::size_t i = 0; i < borrow; ++i) s.stage_host[cls][i] = ring + i * pitch;
+            if (!s.alloc(s.stage_ptrs[cls], borrow, error) ||
+                !ok(cudaMemcpy(s.stage_ptrs[cls], s.stage_host[cls].data(), borrow * sizeof(std::byte*),
+                               cudaMemcpyHostToDevice), "upload staging ring", error)) {
+                return false;
+            }
+            s.totals.vram_bytes += borrow * pitch;
+            s.totals.staging_bytes += borrow * s.record_bytes[cls];
+        }
+    }
     if (budget < 0.0) budget = 0.0;
-    // Split by each class's share of a token's expert bytes.
-    const double share1 = static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1]);
-    std::array<std::size_t, 2> want{
-        static_cast<std::size_t>(budget * (1.0 - share1) / static_cast<double>(s.record_bytes[0])),
-        static_cast<std::size_t>(budget * share1 / static_cast<double>(s.record_bytes[1]))};
+    // Split by each class's share of a token's expert bytes. A class no layer
+    // uses has no record size (`traffic` and `record_bytes` are both zero), and
+    // dividing by it used to produce a NaN whose cast to size_t is a huge count:
+    // a model stored entirely in one format then asked for a full arena of
+    // zero-byte slots in the other class. Give it none.
+    std::array<std::size_t, 2> want{};
+    const double share1 = traffic[0] + traffic[1] != 0
+                              ? static_cast<double>(traffic[1]) / static_cast<double>(traffic[0] + traffic[1])
+                              : 0.5;
+    if (traffic[0] + traffic[1] != 0) {
+        for (int cls = 0; cls < 2; ++cls) {
+            if (s.record_bytes[cls] == 0 || traffic[cls] == 0) continue;
+            const double share = cls == 1 ? share1 : 1.0 - share1;
+            want[cls] = static_cast<std::size_t>(budget * share / static_cast<double>(s.record_bytes[cls]));
+        }
+    }
     for (int cls = 0; cls < 2; ++cls) {
         want[cls] = std::min<std::size_t>(want[cls], static_cast<std::size_t>(kTableEntries));
+        if (s.record_bytes[cls] == 0) want[cls] = 0;
         // Allocate in chunks so a fragmented heap still yields most slots.
         constexpr std::size_t kChunkSlots = 32;
         for (std::size_t done = 0; done < want[cls];) {
@@ -638,6 +1027,33 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
             for (std::size_t i = 0; i < n; ++i) s.slot_base[cls].push_back(base + i * s.record_bytes[cls]);
             done += n;
         }
+    }
+    // The page-sized sweep buffers' tails: idle outside a page, arena slots
+    // inside its loan.
+    if (s.staged && staging_bytes > 0.0 && !s.page_tails.empty() && options.lend_page_tails != 0U &&
+        s.record_bytes[0] != 0 && s.record_bytes[1] != 0) {
+        std::array<std::size_t, 2> pitch{(s.record_bytes[0] + 255) & ~std::size_t{255},
+                                         (s.record_bytes[1] + 255) & ~std::size_t{255}};
+        std::array<double, 2> assigned{};
+        std::uint32_t index = 0;
+        for (const auto& tail : s.page_tails) {
+            const bool lent = ((options.lend_page_tails >> index) & 1U) != 0U;
+            ++index;
+            if (!lent) continue;
+            const auto bytes = tail.floats * sizeof(float);
+            const int cls = assigned[0] * share1 <= assigned[1] * (1.0 - share1) ? 0 : 1;
+            if (bytes < pitch[cls]) continue;
+            const auto n = bytes / pitch[cls];
+            auto* base = reinterpret_cast<std::byte*>(tail.base);
+            for (std::size_t i = 0; i < n; ++i) s.slot_base[cls].push_back(base + i * pitch[cls]);
+            assigned[cls] += static_cast<double>(n * pitch[cls]);
+            s.stage_page_slots[cls] += static_cast<int>(n);
+        }
+    }
+    // The ring slots go on top of each class's list: they are the page's, and
+    // they are the last thing reserve_slots() takes.
+    for (int cls = 0; cls < 2; ++cls) {
+        for (auto* record : s.stage_host[cls]) s.slot_base[cls].push_back(record);
         slots[cls] = s.slot_base[cls].size();
     }
     s.totals.expert_cache_slots = slots[0] + slots[1];
@@ -670,6 +1086,11 @@ bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
 bool RuntimeDevice::promote(const RuntimeWeights& w, std::span<const ExpertPromotion> promotions,
                             std::string& error) {
     auto& s = *state_;
+    if (s.vram_experts) {
+        if (promotions.empty()) return true;
+        error = "Inkling 2: the whole expert set is already in VRAM; there is nothing to promote";
+        return false;
+    }
     if (promotions.empty()) return true;
     if (s.copying) {
         error = "Inkling 2: expert promotion while copies are in flight";
@@ -695,9 +1116,18 @@ bool RuntimeDevice::promote(const RuntimeWeights& w, std::span<const ExpertPromo
         const auto& l = w.layer[p.layer];
         std::byte* slot = s.slot_base[p.record_class][p.slot];
         const auto& src = s.mapped[key];
-        if (!ok(cudaMemcpyAsync(slot, src.gate_up, l.gate_up_bytes, cudaMemcpyDefault, s.copy_stream),
+        // The record's host address: a mapped device address would make this a
+        // device-to-device copy (see mapped_host).
+        const auto* host_gate_up = static_cast<const std::byte*>(s.host_of(l.experts.gate_up));
+        const auto* host_down = static_cast<const std::byte*>(s.host_of(l.experts.down));
+        const auto e = static_cast<std::size_t>(p.expert);
+        const bool bulk = host_gate_up != nullptr && host_down != nullptr;
+        if (!ok(cudaMemcpyAsync(slot, bulk ? static_cast<const void*>(host_gate_up + e * l.gate_up_bytes) : src.gate_up,
+                                l.gate_up_bytes, bulk ? cudaMemcpyHostToDevice : cudaMemcpyDefault, s.copy_stream),
                 "copy expert", error) ||
-            !ok(cudaMemcpyAsync(slot + l.gate_up_bytes, src.down, l.down_bytes, cudaMemcpyDefault, s.copy_stream),
+            !ok(cudaMemcpyAsync(slot + l.gate_up_bytes,
+                                bulk ? static_cast<const void*>(host_down + e * l.down_bytes) : src.down,
+                                l.down_bytes, bulk ? cudaMemcpyHostToDevice : cudaMemcpyDefault, s.copy_stream),
                 "copy expert", error)) return false;
         s.in_flight.push_back({key, {slot, slot + l.gate_up_bytes, src.gate_up_scale, src.down_scale}});
         s.totals.promotions += 1;
@@ -705,6 +1135,44 @@ bool RuntimeDevice::promote(const RuntimeWeights& w, std::span<const ExpertPromo
     }
     s.copying = true;
     return ok(cudaEventRecord(s.copy_done, s.copy_stream), "record expert copies", error);
+}
+
+std::array<std::size_t, 2> RuntimeDevice::staged_slots() const noexcept {
+    const auto& s = *state_;
+    return {static_cast<std::size_t>(s.stage_borrowed[0] + s.stage_page_slots[0]),
+            static_cast<std::size_t>(s.stage_borrowed[1] + s.stage_page_slots[1])};
+}
+
+bool RuntimeDevice::begin_staging(std::string& error) {
+    auto& s = *state_;
+    if (!s.staged || s.stage_borrowed[0] + s.stage_borrowed[1] + s.stage_page_slots[0] + s.stage_page_slots[1] == 0) {
+        return true;
+    }
+    s.stage_active = true;
+    s.stage_next = {0, 0};
+    error.clear();
+    return true;
+}
+
+void RuntimeDevice::end_staging() noexcept { state_->stage_active = false; }
+
+bool RuntimeDevice::drop_slots(std::span<const ExpertSlotRelease> released, std::string& error) {
+    auto& s = *state_;
+    for (const auto& slot : released) {
+        const int key = slot.layer * kMoeExperts + static_cast<int>(slot.expert);
+        if (key < 0 || key >= kTableEntries) {
+            error = "Inkling 2: released slot names an unknown expert";
+            return false;
+        }
+        // The record stops being read from VRAM: the staging ring owns the slot's
+        // memory for this page. The cache keeps its score, so the expert comes
+        // back on its own.
+        s.table_host[key] = s.mapped[static_cast<std::size_t>(key)];
+        s.resident_host[key] = 0;
+        s.active[static_cast<std::size_t>(key)] = 0;
+    }
+    if (!released.empty()) s.table_dirty = true;
+    return true;
 }
 
 bool RuntimeDevice::wait_promotions(std::string& error) {
@@ -715,6 +1183,8 @@ bool RuntimeDevice::wait_promotions(std::string& error) {
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return state_->box; }
 std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return state_->mapped; }
 void RuntimeDevice::set_hybrid(bool enabled) noexcept { state_->hybrid = enabled; }
+
+bool RuntimeDevice::vram_experts() const noexcept { return state_ && state_->vram_experts; }
 
 bool RuntimeDevice::vram_resident(int layer, int expert) const noexcept {
     const auto& s = *state_;
@@ -921,6 +1391,12 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         const auto& ev = s.visit_events[v];
         if (!s.mark(ev.visit_begin, error)) return false;
         const bool messages = v >= w.core_begin + core_length && v < core_limit;
+        // Stage this visit's experts before its work, so the copies run
+        // underneath the attention of this visit (project_visit waits).
+        if (!s.stage_layer(v, p, l, tokens, error)) {
+            error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
+            return false;
+        }
         if (messages && p == w.core_begin) {
             // E and the prelude stream B0 stay in slots 0,1. Snapshot B1
             // and B2 of the previous pass, and restart from B0, not B2.
@@ -1000,9 +1476,7 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         const bool grouped = s.grouped && tokens > 1 && !hybrid;
         if (grouped) {
             if (!s.mark(ev.project_begin, error) ||
-                !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream, error) ||
-                !moe_project_grouped(l.experts.format, s.groups, kMoeExperts, tokens, s.route_list, s.attn_inputs,
-                                     tokens, w.beta, w.linear_beta, moe, s.stream, error)) {
+                !s.project_visit(l, p, moe, s.attn_inputs, tokens, w.beta, w.linear_beta, error)) {
                 error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
                 return false;
             }
@@ -1102,7 +1576,7 @@ bool RuntimeDevice::run_rows(const RuntimeWeights& w, int sequence, int position
         return false;
     }
     if (s.profiling) {
-        if (!s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
+        if (!s.flush_stage_timings(error) || !s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
         for (const auto& ev : s.visit_events) {
             if (!s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error) ||
                 !s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
@@ -1195,6 +1669,12 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
             saved = 1;
         }
         const bool block_start = p % w.residual_block_size == 0;
+        // Stage this visit's experts now, so the copies run underneath its
+        // attention tiles and are only waited for by the projection below.
+        if (!s.stage_layer(v, p, l, tokens, error)) {
+            error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
+            return false;
+        }
         for (int offset = 0; offset < tokens; offset += s.chunk) {
             const int n = std::min(s.chunk, tokens - offset);
             const auto row = static_cast<std::size_t>(offset) * kHidden;
@@ -1277,10 +1757,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
         }
         if (s.grouped) {
             if (!s.mark(ev.project_begin, error) ||
-                !moe_build_groups(s.table + p * kMoeExperts, moe.ids, tokens, s.groups, s.route_list, s.stream,
-                                  error) ||
-                !moe_project_grouped(l.experts.format, s.groups, kMoeExperts, tokens, s.route_list, s.ffn_input,
-                                     tokens, w.beta, w.linear_beta, moe, s.stream, error)) {
+                !s.project_visit(l, p, moe, s.ffn_input, tokens, w.beta, w.linear_beta, error)) {
                 error = "Inkling 2 MoE visit " + std::to_string(v) + ": " + error;
                 return false;
             }
@@ -1341,7 +1818,7 @@ bool RuntimeDevice::forward_span(const RuntimeWeights& w, int position, std::spa
     if (!logits.empty()) std::memcpy(logits.data(), s.logits_host, logits.size_bytes());
     s.routes.assign(s.routes_host, s.routes_host + static_cast<std::size_t>(kAttentionVisits) * tokens * kMoeTop);
     if (s.profiling) {
-        if (!s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
+        if (!s.flush_stage_timings(error) || !s.sum(s.totals.total_ms, s.begin, s.end, error)) return false;
         for (const auto& ev : s.visit_events) {
             if (!s.sum(s.totals.attention_ms, ev.attention_begin, ev.attention_end, error) ||
                 !s.sum(s.totals.moe_ms, ev.moe_begin, ev.moe_end, error) ||
@@ -1453,6 +1930,84 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte> in, int position
     }
     if (!ok(cudaStreamSynchronize(s.stream), "wait for the FFN conv history copy", error)) return false;
     s.positions[static_cast<std::size_t>(sequence)] = static_cast<std::uint32_t>(position);
+    error.clear();
+    return true;
+}
+
+
+bool RuntimeDevice::kv4() const noexcept {
+    return state_ && state_->attention && state_->attention->kv4();
+}
+
+std::size_t RuntimeDevice::cartridge_bytes(int tokens, bool rings) const noexcept {
+    if (!state_ || !state_->attention || tokens <= 0) return 0U;
+    return state_->attention->cartridge_bytes(tokens, rings);
+}
+
+bool RuntimeDevice::save_cartridge(std::span<std::byte> out, int sequence, int prefix, int tokens,
+                                   bool rings, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before saving a cartridge";
+        return false;
+    }
+    auto& s = *state_;
+    if (sequence < 0 || sequence >= s.sequences || tokens <= 0 || out.size() != cartridge_bytes(tokens, rings)) {
+        error = "Inkling 2: cartridge buffer has the wrong size for this span";
+        return false;
+    }
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    if (!s.attention->save_cartridge(out, sequence, prefix, tokens, rings, error)) return false;
+    if (!rings) {
+        error.clear();
+        return true;
+    }
+    const auto layout = cartridge_state_layout(static_cast<std::uint32_t>(tokens),
+                                               CartridgeGeometry{kv4(), rings});
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    for (int v = 0; v < kAttentionVisits; ++v) {
+        const auto* source = s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps;
+        auto* destination = out.data() + layout.ffn_off + static_cast<std::size_t>(v) * taps * sizeof(float);
+        if (!ok(cudaMemcpyAsync(destination, source, taps * sizeof(float), cudaMemcpyDeviceToHost, s.stream),
+                "copy FFN conv history into the cartridge", error)) return false;
+    }
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for the cartridge FFN copy", error)) return false;
+    error.clear();
+    return true;
+}
+
+bool RuntimeDevice::mount_cartridge(std::span<const std::byte> in, int sequence, int tokens, int at,
+                                    bool rings, std::string& error) {
+    if (!state_ || !state_->attention) {
+        error = "Inkling 2: initialize before mounting a cartridge";
+        return false;
+    }
+    auto& s = *state_;
+    // The attention object owns the context capacity, so it validates at + tokens.
+    if (sequence < 0 || sequence >= s.sequences || tokens <= 0 || at < 0 ||
+        in.size() != cartridge_bytes(tokens, rings)) {
+        error = "Inkling 2: a mounted cartridge needs a valid span and a matching buffer";
+        return false;
+    }
+    if (!ok(cudaSetDevice(s.device), "select device", error)) return false;
+    if (!s.attention->mount_cartridge(in, sequence, tokens, at, rings, error)) return false;
+    // The next forward starts at the end of the mounted span, exactly as after
+    // restore_sequence: forward_sequence refuses a position that disagrees with
+    // this counter.
+    s.positions[static_cast<std::size_t>(sequence)] = static_cast<std::uint32_t>(at + tokens);
+    if (!rings) {
+        error.clear();
+        return true;
+    }
+    const auto layout = cartridge_state_layout(static_cast<std::uint32_t>(tokens),
+                                               CartridgeGeometry{kv4(), rings});
+    const std::size_t taps = static_cast<std::size_t>(kHidden) * (kMoeConvTaps - 1);
+    for (int v = 0; v < kAttentionVisits; ++v) {
+        auto* destination = s.ffn_history_of(v) + static_cast<std::size_t>(sequence) * taps;
+        const auto* source = in.data() + layout.ffn_off + static_cast<std::size_t>(v) * taps * sizeof(float);
+        if (!ok(cudaMemcpyAsync(destination, source, taps * sizeof(float), cudaMemcpyHostToDevice, s.stream),
+                "copy FFN conv history out of the cartridge", error)) return false;
+    }
+    if (!ok(cudaStreamSynchronize(s.stream), "wait for the cartridge FFN mount", error)) return false;
     error.clear();
     return true;
 }

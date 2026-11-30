@@ -12,7 +12,9 @@ bool unavailable(std::string& error) {
     return false;
 }
 }  // namespace
-bool RuntimeDevice::initialize(RuntimeOptions&, std::uint64_t, std::string& error) { return unavailable(error); }
+bool RuntimeDevice::initialize(RuntimeOptions&, std::uint64_t, std::uint64_t, std::string& error) {
+    return unavailable(error);
+}
 void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error, bool) {
     unavailable(error);
     return nullptr;
@@ -28,8 +30,15 @@ bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
 bool RuntimeDevice::promote(const RuntimeWeights&, std::span<const ExpertPromotion>, std::string& error) {
     return unavailable(error);
 }
+bool RuntimeDevice::vram_experts() const noexcept { return false; }
 bool RuntimeDevice::vram_resident(int, int) const noexcept { return false; }
 bool RuntimeDevice::wait_promotions(std::string& error) { return unavailable(error); }
+std::array<std::size_t, 2> RuntimeDevice::staged_slots() const noexcept { return {0U, 0U}; }
+bool RuntimeDevice::begin_staging(std::string& error) { return unavailable(error); }
+void RuntimeDevice::end_staging() noexcept {}
+bool RuntimeDevice::drop_slots(std::span<const ExpertSlotRelease>, std::string& error) {
+    return unavailable(error);
+}
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return nullptr; }
 std::span<const MoeExpert> RuntimeDevice::mapped_experts() const noexcept { return {}; }
 void RuntimeDevice::set_hybrid(bool) noexcept {}
@@ -52,6 +61,16 @@ bool RuntimeDevice::restore_sequence(std::span<const std::byte>, int, std::strin
     return unavailable(error);
 }
 bool RuntimeDevice::restore_sequence(std::span<const std::byte>, int, int, std::string& error) {
+    return unavailable(error);
+}
+// No CUDA means no state to write or mount; reporting zero bytes keeps a
+// cartridge directory from being planned against a runtime that cannot use it.
+bool RuntimeDevice::kv4() const noexcept { return false; }
+std::size_t RuntimeDevice::cartridge_bytes(int, bool) const noexcept { return 0U; }
+bool RuntimeDevice::save_cartridge(std::span<std::byte>, int, int, int, bool, std::string& error) {
+    return unavailable(error);
+}
+bool RuntimeDevice::mount_cartridge(std::span<const std::byte>, int, int, int, bool, std::string& error) {
     return unavailable(error);
 }
 bool RuntimeDevice::forward(const RuntimeWeights&, int, std::span<const std::uint32_t>,
