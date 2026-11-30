@@ -240,11 +240,33 @@ void run(int slots, int position) {
     check(cudaMemcpy(device_sketch.data(), d_sketch, device_sketch.size() * sizeof(SparsePageSketch),
                      cudaMemcpyDeviceToHost),
           "read sketch");
-    std::size_t mismatched = 0;
+    // The host rotates a row with kv4_rotate and the device with kv4_wht; the two
+    // agree in the last few bits, which can flip one coordinate's outward
+    // rounding, so the stored grid is compared within one level rather than byte
+    // for byte. The bound and the selection it produces are compared exactly.
+    std::size_t differing = 0, mismatched = 0;
     for (std::size_t i = 0; i < host.size(); ++i) {
-        if (std::memcmp(&host[i], &device_sketch[i], sizeof(SparsePageSketch)) != 0) ++mismatched;
+        const auto& h = host[i];
+        const auto& d = device_sketch[i];
+        bool same = true;
+        for (int c = 0; c < kDim; ++c) {
+            if (std::abs(static_cast<int>(h.k_min[c]) - static_cast<int>(d.k_min[c])) > 1) same = false;
+            if (std::abs(static_cast<int>(h.k_max[c]) - static_cast<int>(d.k_max[c])) > 1) same = false;
+        }
+        const double scale_gap = std::fabs(static_cast<double>(h.scale) - static_cast<double>(d.scale));
+        if (scale_gap > 1e-5 * std::max(1.0, static_cast<double>(std::fabs(h.scale)))) same = false;
+        if (same) continue;
+        ++mismatched;
+        if (mismatched <= 2) {
+            std::printf("  record %zu (page %zu, head %zu): host scale %.6g device %.6g\n", i, i / kKvHeads,
+                        i % kKvHeads, static_cast<double>(h.scale), static_cast<double>(d.scale));
+        }
     }
-    std::printf("sketch records=%zu mismatched=%zu\n", host.size(), mismatched);
+    for (std::size_t i = 0; i < host.size(); ++i) {
+        if (std::memcmp(&host[i], &device_sketch[i], sizeof(SparsePageSketch)) != 0) ++differing;
+    }
+    std::printf("sketch records=%zu differing in the last bits=%zu beyond one level=%zu\n", host.size(), differing,
+                mismatched);
     require(mismatched == 0, "device page sketch differs from the host summary");
 
     // 2. Selection, per row and KV head.
