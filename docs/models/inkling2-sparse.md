@@ -188,6 +188,7 @@ one GPU job at a time, with the four-bit cache on where the row says so.
 | pruning vs scalar oracle at 9000 tokens | same | pass: 125 of 141 pages, mix within 2e-5 of the oracle over those pages, drift vs dense nrms 0.019 (FP16) / 0.044 (kv4) |
 | batched rows = one-token steps | same | pass, bit-identical, both arms |
 | flag off: synthetic CUDA attention suite | `strata-tests 'Inkling 2 CUDA attention'` | 13/13 pass |
+| plumbing: 3k with every page selected | `scripts/gate3k.sh` | **paged arm is byte-identical to dense** (same logits, residuals and top-1 17/17) |
 | long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | pass, 0 failures, top-1 17/17 both |
 | long gates 10k/32k, flag on | same with `STRATA_INKLING2_SPARSE=1` | prefill deltas bit-identical to the flag-off arm; decode fails: logit rel-L2 0.93 / 0.97, top-1 9/17 and 8/17 |
 | needle 32k/100k, exact vs sparse | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench needle-32k\|needle-100k` | |
