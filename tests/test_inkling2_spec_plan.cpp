@@ -2,6 +2,8 @@
 
 #include "../src/models/inkling2/inkling2_sequence.hpp"
 
+#include "strata/models/inkling2/inkling2_moe.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -161,4 +163,20 @@ TEST_CASE("Inkling 2 speculation plan is never much worse than plain decode") {
     std::cout << "  half landing: " << half.elapsed_ms << " ms vs plain " << plain_ms << " ms ("
               << (plain_ms / half.elapsed_ms) << "x)\n";
     REQUIRE(half.elapsed_ms < plain_ms * 1.03);
+}
+
+// The rollback story ("nothing is snapshotted, the rejected rows are never read
+// again") rests on every ring being wide enough for a verify's rejected rows. The
+// short-conv and FFN post-conv histories are indexed by the absolute position and
+// a convolution reads three positions back, so a ring must cover the
+// kAttentionDecodeRows - 1 positions a block can consume without keeping, plus
+// those three: 4 slots satisfied "a row reads three back" and still let the
+// rejections of p+1 and p+2 overwrite the taps of p-3 and p-2 (the identity
+// gate's 65/96). Cheap to state, so state it.
+TEST_CASE("Inkling 2 speculation: the conv history rings survive a verify's rewind") {
+    constexpr int rows = kAttentionDecodeRows;
+    REQUIRE(kMoeConvHistory > (rows - 1) + 3);
+    REQUIRE(kAttentionHistorySlots > (rows - 1) + 3);
+    REQUIRE((kMoeConvHistory & (kMoeConvHistory - 1)) == 0);
+    REQUIRE((kAttentionHistorySlots & (kAttentionHistorySlots - 1)) == 0);
 }

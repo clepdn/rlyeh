@@ -218,3 +218,72 @@ TEST_CASE("Inkling 2 runtime: verify and rewind validate their arguments") {
     REQUIRE(runtime.append(std::span(nine).first(1)).ok());
     REQUIRE(runtime.position() == prompt.size() + 3);
 }
+
+// A block that lands nothing rejects every candidate but the anchor, and those
+// rejected rows wrote the short-conv and FFN histories of positions the next
+// forward reads back. The histories are 16-slot rings for exactly this reason: a
+// 4-slot ring satisfies "a row reads three positions back" and still lets the
+// rejections of p+1, p+2 overwrite the taps of p-3, p-2, which perturbs the first
+// token after the block and then flips a near-tie tens of tokens later (the
+// identity gate's 65/96 and 41/96). This case is that failure mode, at the logits
+// level and then over a few tokens.
+TEST_CASE("Inkling 2 runtime: a rejected candidate block leaves the plain trajectory exact") {
+    const char* model = std::getenv("STRATA_INKLING2_GGUF");
+    if (model == nullptr || *model == '\0') {
+        SKIP("set STRATA_INKLING2_GGUF to run the rejected-block check");
+    }
+    if (Inkling2Runtime::device_count() == 0) SKIP("no Inkling 2 CUDA device or CUDA target");
+    RuntimeOptions options{};
+    options.context = 1400;
+    options.chunk = 256;
+    options.snapshot_gib = 0.0;
+    options.speculation = true;
+    Inkling2Runtime runtime;
+    REQUIRE(runtime.initialize(model, options).ok());
+    // Past the sliding ring's wrap for a 256-token chunk (unlike a bare 1k
+    // context, where the ring holds the whole sequence and hides rewind bugs).
+    std::vector<std::uint32_t> prompt(1100);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<std::uint32_t>(1 + (i * 7919) % 190000);
+    REQUIRE(runtime.append(prompt).ok());
+    const auto vocab = runtime.logits().size();
+    REQUIRE(vocab > 1000U);
+
+    constexpr std::size_t steps = 4;
+    std::vector<std::vector<float>> baseline;
+    std::vector<std::uint32_t> greedy;
+    for (std::size_t i = 0; i < steps; ++i) {
+        greedy.push_back(argmax(runtime.logits()));
+        baseline.emplace_back(runtime.logits().begin(), runtime.logits().end());
+        REQUIRE(runtime.append(std::span<const std::uint32_t>(&greedy.back(), 1)).ok());
+    }
+
+    REQUIRE(runtime.reset().ok());
+    REQUIRE(runtime.append(prompt).ok());
+    // The anchor is the target's own choice; draft i is the token the target
+    // itself picks at that position plus i + 1, so every draft is rejected
+    // whatever the target's logits say.
+    const auto vocabulary = static_cast<std::uint32_t>(vocab);
+    std::vector<std::uint32_t> candidates(8U, 0U);
+    candidates[0] = greedy[0];
+    for (std::size_t i = 0; i < 7; ++i) {
+        const auto next = greedy[std::min(i + 1, steps - 1)];
+        candidates[i + 1] = (next + 1U + static_cast<std::uint32_t>(i)) % vocabulary;
+    }
+    std::vector<float> rows(candidates.size() * vocab);
+    check(runtime.verify(candidates, rows));
+    std::size_t keep = 0;
+    while (keep + 1 < candidates.size() &&
+           argmax(std::span(rows).subspan(keep * vocab, vocab)) == candidates[keep + 1]) {
+        ++keep;
+    }
+    REQUIRE(keep == 0U);
+    check(runtime.rewind(static_cast<std::uint32_t>(prompt.size() + 1), std::span(rows).first(vocab)));
+    // The kept row is the baseline's, bit for bit, and so is everything after it:
+    // the rejected rows must have left nothing the next forwards can read.
+    REQUIRE(max_abs_difference(runtime.logits(), baseline[1]) == 0.0);
+    for (std::size_t i = 2; i < steps; ++i) {
+        REQUIRE(argmax(runtime.logits()) == greedy[i - 1]);
+        REQUIRE(runtime.append(std::span<const std::uint32_t>(&greedy[i - 1], 1)).ok());
+        REQUIRE(max_abs_difference(runtime.logits(), baseline[i]) == 0.0);
+    }
+}
