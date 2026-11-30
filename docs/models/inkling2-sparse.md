@@ -263,10 +263,12 @@ per head. The page/split/merge machinery is unchanged; only the sketch format,
 its kernel and the merge's split stride (now up to 256 splits, strided over a
 128-thread block) moved.
 
-What this branch does **not** yet have is a measurement of the new ranking on the
-real model, and it has not been compiled: the desktop had to be handed back
-before either could happen. Treat the bounds format as unbuilt and unmeasured on
-real weights; the mean-key numbers above remain the only real-model evidence.
+The bounds branch builds its CUDA targets and passes the host sparse suite 9/9:
+the bound stays above every key of its page (worst relative slack 12.4 on a noise
+page), is tight where it matters (449 for a page holding a key that scores 426,
+against 249 for a page of noise), and the selection, page-list and mix rules are
+unchanged. What it does **not** yet have is a measurement on the real model, so
+the mean-key numbers above remain the only real-model evidence.
 
 In order, when a host is free:
 
