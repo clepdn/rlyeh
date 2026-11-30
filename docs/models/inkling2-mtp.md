@@ -379,20 +379,13 @@ Two other device-side corrections from this round:
   RTX 2080 SUPER and fails on Pascal inside the fold, so the tests now upload it
   to device memory the way the runtime always has.
 
-Still open:
-
-- **The shipping vocabulary (200058).** `MtpDevice::initialize` aborts with
-  `free(): invalid size` in the real runtime path. The corruption is not a
-  vocabulary-sized host write (there is none in that function, and the Q8_0
-  staging is size-independent), so it is a fixed-size overwrite whose detection
-  depends on the heap layout: an ASan build is the way in, and a CUDA-enabled ASan
-  tree is what `build-cu61-asan` on homura is for (`STRATA_ENABLE_SANITIZERS=ON`
-  plus the SM61 flags).
-- **The identity gate and acceptance numbers** need the real model. The bench's
-  `spec` mode decodes each prompt twice in one process (plain greedy, then through
-  the drafter) and diffs the ids; it also takes a `.txt` prompt now and encodes it
-  with the checkpoint's tokenizer, so prose, code and tool-style prompts are
-  input text rather than a second tokenizer tool.
+Both of this section's earlier "still open" items are closed: the shipping
+vocabulary's load-time abort was the Markov bias row being freed twice, and the
+identity gate passes (see "Round 4" below). One thing is still unconfirmed: the
+four `Inkling 2 CUDA runtime` goldens failed in two windows with an *empty*
+message while the box was loaded by other work, and the ring change cannot move
+plain-decode bits (it reads and writes the same positions through a wider ring),
+but that has not been re-run on a quiet box.
 
 # Handoff notes
 
