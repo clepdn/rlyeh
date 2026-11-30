@@ -893,13 +893,62 @@ two-bad-blocks rule could catch up with it.
 
 The fix is one measurement rule, not a new heuristic: the baseline must be a
 plain step that followed a plain step (nothing else disturbed it), and the block
-must be judged against that. It is deliberately left for its own round, because
-it changes which blocks run on *every* prompt, and this round's job was to make
-the flag-off path correct again and to price the fold. Until then the honest
-statement is: **with the flag off, nothing changes; with it on, a short turn can
-be up to 25% slower on this card while the plan learns that blocks lose**, and
-the doc's earlier "within the 3% exploration bound" was measured on runs where
-the drafter was landing enough to keep the plan out of that corner.
+must be judged against that. It is in the next section, with the same five
+prompts re-measured: code-10k goes from 25 losing blocks to one, and no prompt is
+worse than plain by more than the single block the plan spends learning. The
+doc's earlier "within the 3% exploration bound" was true only on runs where the
+drafter was landing enough to keep the plan out of the polluted-baseline corner;
+it is a property of the plan's baseline now, not of the prompt.
+
+### The adaptive plan's baseline, fixed
+
+The defect above is one measurement rule, and this follow-up fixed it.
+`SpeculationPlan::observe_plain` now takes the step's provenance: the baseline is
+the fastest plain step that **followed a plain step**. An append that follows a
+block is charged the block's churn and is not a baseline, and a mean over the
+first appends of a turn is not one either (they are cold, which flatters the
+block the same way). Taking the fastest clean step is deliberately conservative:
+a block must beat the best a plain step ever was, not its average.
+
+Three smaller changes with it:
+
+- `kCalibration` 4 -> 8 plain appends before the first block. They are plain
+  decode, so they cost nothing but give the baseline a warm sample;
+- a block worse than `kSevere = 0.85` of the plain rate backs off immediately;
+  only a *marginal* one (0.85-0.97) still needs two, because a single marginal
+  block is a sample and not a rate. This is what bounds the exploration: a severe
+  block pays a draft plus a three-row verify (~74 ms measured) where one decode
+  step would have been ~24 ms, so it wastes ~50 ms -- about 2% of a 2.3 s
+  96-token turn at 10k -- where two such blocks were 6%;
+- the plan's own tests model the append that follows a block (`Timing::disturbed_ms`
+  in `test_inkling2_spec_plan.cpp`), so the property is checked without a model:
+  dead drafter 1.017x plain, half landing 0.993x, perfect drafter 1.66x faster.
+
+The same five prompts, adaptive, after the change:
+
+| prompt | ctx | blocks | kept/blk | plain tok/s | spec tok/s | identity | control |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| prose | 1k | 1 | 2.00 | 40.7 | 45.3 | 96/96 | 96/96 |
+| code | 1k | 1 | 1.00 | 42.2 | 46.1 | 96/96 | 96/96 |
+| tool | 1k | 1 | 1.00 | 37.7 | 41.1 | 96/96 | 96/96 |
+| code | 10k | 1 | 2.00 | 40.5 | 41.4 | 96/96 | 96/96 |
+| prose | 10k | 1 | 0.00 | 42.5 | 42.5 | 96/96 | 96/96 |
+
+Every turn now runs **one** block and then plain appends. The two rate columns
+are not a like-for-like comparison and should not be read as an 11% win on the 1k
+prompts: in the bench the speculative pass reuses the prompt, so its decode
+window starts warm while the plain pass pays for a cold start. What the numbers
+do show is the property that matters: code-10k, which was 25 blocks at 1.37x and
+**0.77x** plain decode, is now one block that lands both drafts and then plain
+appends, and no prompt is worse than plain by more than the one block the plan
+spends learning (prose-10k, which landed nothing, came out at parity).
+
+What this gives up: a block must now beat the *fastest* clean plain step, so a
+prompt whose blocks are a marginal 1.05x is abandoned rather than kept. On this
+card every pinned width is a loss, so the trade is the right way round; on a card
+with every expert resident -- where the same acceptance is a win -- this baseline
+rule is the first thing to re-measure, because "fastest clean step" is a stricter
+bar than "mean plain step" by however much the step-time distribution is skewed.
 
 ### Round 5 gate (RTX 2080 SUPER, flag off)
 

@@ -26,6 +26,10 @@ struct Timing {
     double draft_ms{9.0};
     double verify_fixed_ms{16.1};
     double verify_row_ms{15.4};
+    // A plain append that follows a block: the block's expert reads evicted the
+    // arena, so this step is slower than decode. It is what made the plan keep
+    // running losing blocks (docs/models/inkling2-mtp.md, "Round 5").
+    double disturbed_ms{46.0};
 
     [[nodiscard]] double verify_ms(int rows) const noexcept {
         return verify_fixed_ms + verify_row_ms * static_cast<double>(rows);
@@ -42,13 +46,17 @@ struct Run {
 template <typename Landed>
 Run simulate(SpeculationPlan plan, const Timing& timing, std::size_t tokens, Landed landed_of) {
     Run run;
+    bool previous_plain = true;
     while (run.tokens < tokens) {
         const auto remaining = static_cast<std::uint32_t>(tokens - run.tokens);
         const int proposable = plan.drafts(static_cast<int>(run.tokens), remaining + 1);
         if (proposable == 0) {
-            run.elapsed_ms += timing.decode_ms;
+            // The first append after a block pays for the block's churn.
+            const double step_ms = previous_plain ? timing.decode_ms : timing.disturbed_ms;
+            run.elapsed_ms += step_ms;
             run.tokens += 1;
-            plan.observe_plain(timing.decode_ms);
+            plan.observe_plain(step_ms, previous_plain);
+            previous_plain = true;
             continue;
         }
         const int landed = std::min<int>(proposable, landed_of(proposable, run.tokens));
@@ -56,6 +64,7 @@ Run simulate(SpeculationPlan plan, const Timing& timing, std::size_t tokens, Lan
         run.elapsed_ms += spent;
         run.tokens += static_cast<std::size_t>(1 + landed);
         plan.observe_block(proposable, landed, timing.draft_ms, timing.verify_ms(proposable + 1), 0.0);
+        previous_plain = false;
     }
     return run;
 }
@@ -69,10 +78,10 @@ TEST_CASE("Inkling 2 speculation plan calibrates a plain decode step first") {
     // step: a block is only worth it if the rate it must beat is known.
     REQUIRE(plan.drafts(0, 64U) == 0);
     for (int i = 0; i < SpeculationPlan::kCalibration - 1; ++i) {
-        plan.observe_plain(timing.decode_ms);
+        plan.observe_plain(timing.decode_ms, true);
         REQUIRE(plan.drafts(0, 64U) == 0);
     }
-    plan.observe_plain(timing.decode_ms);
+    plan.observe_plain(timing.decode_ms, true);
     REQUIRE(plan.drafts(0, 64U) == 2);
     REQUIRE(std::abs(plan.plain_ms - timing.decode_ms) < 1e-9);
 }
@@ -80,29 +89,67 @@ TEST_CASE("Inkling 2 speculation plan calibrates a plain decode step first") {
 TEST_CASE("Inkling 2 speculation plan backs off to plain appends and probes again") {
     SpeculationPlan plan;
     const Timing timing;
-    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms);
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms, true);
     REQUIRE(plan.drafts(0, 256U) == 2);
-    // A block that lands nothing costs 1 token for the draft plus a three-row
-    // verify, worse than one plain append -- but one block is a sample, so the
-    // first bad one keeps the width and the second one backs off. (The whole gain
-    // on the tool-style prompt was lost when one marginal block dropped it.)
-    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    // A marginal block -- one draft of two landed, so two tokens for the cost of a
+    // three-row verify -- is a sample, not a rate: the first one keeps the width and
+    // a second one backs off. (The whole gain on the tool-style prompt was lost when
+    // one marginal block dropped it.)
+    plan.observe_block(2, 1, timing.draft_ms, timing.verify_ms(3), 0.0);
     REQUIRE(plan.drafts(0, 256U) == 2);
-    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    plan.observe_block(2, 1, timing.draft_ms, timing.verify_ms(3), 0.0);
     REQUIRE(plan.drafts(0, 256U) == 0);
     // Plain appends accumulate until the probe, which retries with two drafts.
     for (int i = 0; i < SpeculationPlan::kProbeTokens - 1; ++i) {
-        plan.observe_plain(timing.decode_ms);
+        plan.observe_plain(timing.decode_ms, true);
         REQUIRE(plan.drafts(0, 256U) == 0);
     }
-    plan.observe_plain(timing.decode_ms);
+    plan.observe_plain(timing.decode_ms, true);
     REQUIRE(plan.drafts(0, 256U) == 2);
+}
+
+// The baseline a block is measured against has to be a plain step that followed a
+// plain step. The append right after a block is slower than decode -- the block's
+// expert reads churned the arena -- and counting it let a block that loses 30% per
+// token look like a win: on a code prompt at 10k the plan ran 25 of them and the
+// turn came out at 0.77x plain decode (docs/models/inkling2-mtp.md, "Round 5").
+TEST_CASE("Inkling 2 speculation plan never takes its baseline from a step after a block") {
+    SpeculationPlan plan;
+    const Timing timing;
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms, true);
+    REQUIRE(std::abs(plan.plain_ms - timing.decode_ms) < 1e-9);
+    // A losing block, then the disturbed append it leaves behind: the baseline
+    // does not move, so the second losing block backs the plan off.
+    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    plan.observe_plain(timing.disturbed_ms, false);
+    REQUIRE(std::abs(plan.plain_ms - timing.decode_ms) < 1e-9);
+    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    REQUIRE(plan.drafts(0, 256U) == 0);
+    // A clean step can only lower the baseline: the first appends of a turn are
+    // cold, and a mean of them would be optimistic in the block's favour too.
+    plan.observe_plain(20.0, true);
+    REQUIRE(std::abs(plan.plain_ms - 20.0) < 1e-9);
+    plan.observe_plain(26.0, true);
+    REQUIRE(std::abs(plan.plain_ms - 20.0) < 1e-9);
+}
+
+// A block that loses a third of a token's cost is not a cold-start sample: waiting
+// for a second one doubled the exploration waste on a turn whose drafter never lands
+// (prose-10k: two blocks at 0.46x plain cost 6% of a 96-token turn).
+TEST_CASE("Inkling 2 speculation plan backs off after one severe block") {
+    SpeculationPlan plan;
+    const Timing timing;
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms, true);
+    REQUIRE(plan.drafts(0, 256U) == 2);
+    // lands nothing: one token for a draft plus a three-row verify
+    plan.observe_block(2, 0, timing.draft_ms, timing.verify_ms(3), 0.0);
+    REQUIRE(plan.drafts(0, 256U) == 0);
 }
 
 TEST_CASE("Inkling 2 speculation plan grows on full blocks and stops at the block size") {
     SpeculationPlan plan;
     const Timing timing;
-    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms);
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(timing.decode_ms, true);
     // A drafter that lands every draft: each block is faster per token, so the
     // width climbs by one per full block and never past the block geometry.
     int last = plan.drafts(0, 4096U);
@@ -121,7 +168,7 @@ TEST_CASE("Inkling 2 speculation plan grows on full blocks and stops at the bloc
 
 TEST_CASE("Inkling 2 speculation plan never proposes past the context or a split band") {
     SpeculationPlan plan;
-    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(30.0);
+    for (int i = 0; i < SpeculationPlan::kCalibration; ++i) plan.observe_plain(30.0, true);
     for (int i = 0; i < 8; ++i) plan.observe_block(7, 7, 9.0, 130.0, 0.0);
     REQUIRE(plan.drafts(0, 4096U) == SpeculationPlan::kMaximum);
     // The last rows of a prompt: `remaining + 1` is what the caller passes, and a
@@ -192,7 +239,7 @@ TEST_CASE("Inkling 2 speculation: a pinned width keeps every block at that width
     plan.fixed = 3;
     plan.width = 0;
     REQUIRE(plan.drafts(100, 8U) == 3);
-    plan.observe_plain(10.0);          // would otherwise probe or calibrate
+    plan.observe_plain(10.0, true);    // would otherwise probe or calibrate
     plan.observe_block(3, 3, 100.0, 100.0, 10.0);  // would otherwise back off
     REQUIRE(plan.width == 0);
     REQUIRE(plan.drafts(100, 8U) == 3);

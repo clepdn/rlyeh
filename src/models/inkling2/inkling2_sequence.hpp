@@ -387,12 +387,20 @@ template <class Runtime>
 // the drafter cannot help with costs at most the width's exploration, and a
 // drafter that stops paying is retried after kProbeTokens plain appends (a new
 // prompt, or a new phase of the same one, can land drafts where the last did
-// not). See docs/models/inkling2-mtp.md ("Verify and accept").
+// not). The exploration is one block when the first one is clearly worse than
+// plain (kSevere), two when it is marginal (kBackOff).
+//
+// The rate a block must beat is the *fastest plain step that followed a plain
+// step*: an append that follows a block is charged the block's arena churn, and
+// counting such steps as the baseline is how the plan used to keep running
+// blocks that lost 30% (docs/models/inkling2-mtp.md, "Round 5").
+// See docs/models/inkling2-mtp.md ("Verify and accept").
 struct SpeculationPlan {
     static constexpr int kMaximum = 7;         // drafts() of the block geometry
-    static constexpr int kCalibration = 4;     // plain appends before the first block
+    static constexpr int kCalibration = 8;     // plain appends before the first block
     static constexpr int kProbeTokens = 128;   // plain appends before retrying
     static constexpr double kBackOff = 0.97;   // a block this much worse is waste
+    static constexpr double kSevere = 0.85;    // ... and this much worse is no cold start
     static constexpr double kGrow = 1.10;      // a full block this much better grows
 
     int width{0};                 // drafts per block; 0 = plain appends only
@@ -438,7 +446,12 @@ struct SpeculationPlan {
         // 15 of 17 drafts and the plan dropped to plain appends for 128 tokens.
         // Two consecutive bad blocks are a rate, so that is what backs off.
         if (width > 0 && block_rate < kBackOff * plain_rate) {
-            if (++bad >= 2) {
+            ++bad;
+            // Two marginal blocks are a rate; one that loses a third of a token's
+            // cost is not a cold-start sample and waiting for a second doubles the
+            // exploration waste on a turn that never gets a good block (prose-10k:
+            // two blocks at 0.46x plain cost 6% of a 96-token turn).
+            if (bad >= 2 || block_rate < kSevere * plain_rate) {
                 width = width > 2 ? width - 2 : 0;
                 bad = 0;
                 if (width == 0) {
@@ -456,10 +469,20 @@ struct SpeculationPlan {
 
     // A plain append happened: it is the baseline the blocks are measured
     // against, and enough of them in a row retry a drafter that stopped paying.
-    void observe_plain(double step_ms) noexcept {
+    //
+    // Only a step that followed a *plain* step is a baseline. The append right
+    // after a block is slower than decode -- the block's expert reads churned the
+    // arena -- so counting it let a block that loses 30% look like a win: on a
+    // code prompt at 10k the plan ran 25 such blocks and the turn came out at
+    // 0.77x plain decode (docs/models/inkling2-mtp.md, "Round 5"). The baseline is
+    // the *fastest* clean step, because the first appends of a turn are cold
+    // (weights and experts still streaming in) and a mean of them would be just as
+    // optimistic in the block's favour. A baseline that is a little too fast only
+    // makes the plan give up on a marginal block, which is the safe direction.
+    void observe_plain(double step_ms, bool clean) noexcept {
         if (fixed >= 0) return;
-        if (step_ms > 0.0) {
-            plain_ms = plain_ms > 0.0 ? 0.7 * plain_ms + 0.3 * step_ms : step_ms;
+        if (step_ms > 0.0 && clean) {
+            plain_ms = plain_ms > 0.0 ? std::min(plain_ms, step_ms) : step_ms;
         }
         if (width == 0 && ++probes >= threshold) {
             width = 2;
@@ -652,6 +675,10 @@ struct SpeculationPlan {
     };
 
     const auto context_limit = static_cast<std::uint32_t>(runtime.options().context);
+    // Whether the previous token came from a plain append. The plan only takes a
+    // baseline from such a step: one that follows a block is charged the block's
+    // own arena churn (SpeculationPlan::observe_plain).
+    bool previous_plain = true;
     while (step < options.maximum_new_tokens && !finished) {
         if (runtime.position() >= context_limit) break;
         mark_step();
@@ -695,7 +722,9 @@ struct SpeculationPlan {
             }
             // The baseline a block is measured against, and the probe counter for
             // a drafter that stopped paying (docs/models/inkling2-mtp.md).
-            plan.observe_plain(std::chrono::duration<double, std::milli>(Clock::now() - plain_started).count());
+            plan.observe_plain(std::chrono::duration<double, std::milli>(Clock::now() - plain_started).count(),
+                               previous_plain);
+            previous_plain = true;
             consumed.push_back(best);
             // A plain append is still a consumed position: the drafter's context
             // needs that row, or a block after a run of plain appends (which is
@@ -822,6 +851,7 @@ struct SpeculationPlan {
             break;
         }
         last_row = exact ? 0 : keep;
+        previous_plain = false;
         blocks += 1;
         landed_total += keep;
         draft_total_ms += draft_ms;
