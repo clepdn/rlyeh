@@ -122,6 +122,9 @@ void summarize(const std::string& label, std::vector<double> values, double refe
 // prints both rates plus the acceptance. Needs STRATA_INKLING2_MTP and
 // STRATA_INKLING2_SPEC=1.
 int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uint32_t decode_tokens) {
+    // Unbuffered: a run that aborts after the results (a heap problem used to
+    // surface in the control pass) still reports what it measured.
+    std::cout << std::unitbuf;
     auto ids = read_prompt(ids_path);
     if (ids.size() < prefill_tokens) throw std::runtime_error("prompt.ids is too short");
     RuntimeOptions options;

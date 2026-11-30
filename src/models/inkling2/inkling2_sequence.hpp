@@ -400,9 +400,14 @@ struct SpeculationPlan {
     double plain_ms{0.0};         // one-token append, an EMA
     int probes{0};
     int threshold{kCalibration};
+    // STRATA_INKLING2_SPEC_WIDTH pins the width instead of adapting it: 0 forbids
+    // blocks, 1..kMaximum forces that many. It exists to measure the cost and the
+    // acceptance of a width directly, without the plan's own feedback deciding
+    // which widths get sampled.
+    int fixed{-1};
 
     [[nodiscard]] int drafts(int position, std::uint32_t remaining) const noexcept {
-        int count = width;
+        int count = fixed >= 0 ? fixed : width;
         // Keep every candidate row inside one attention split band: a row's
         // one-token partition changes where its span crosses a multiple of 8192.
         const int room = 8192 - (position % 8192);
@@ -414,6 +419,7 @@ struct SpeculationPlan {
     // One block: what it proposed and landed, and what the two halves cost.
     void observe_block(int proposed, int landed, double draft_ms, double verify_ms,
                        double plain_step_ms) noexcept {
+        if (fixed >= 0) return;
         if (plain_step_ms > 0.0) {
             plain_ms = plain_ms > 0.0 ? 0.7 * plain_ms + 0.3 * plain_step_ms : plain_step_ms;
         }
@@ -437,6 +443,7 @@ struct SpeculationPlan {
     // A plain append happened: it is the baseline the blocks are measured
     // against, and enough of them in a row retry a drafter that stopped paying.
     void observe_plain(double step_ms) noexcept {
+        if (fixed >= 0) return;
         if (step_ms > 0.0) {
             plain_ms = plain_ms > 0.0 ? 0.7 * plain_ms + 0.3 * step_ms : step_ms;
         }
@@ -548,6 +555,13 @@ struct SpeculationPlan {
     std::vector<std::uint16_t> anchor(hidden, 0);
     std::vector<float> f_rnn(hidden, 0.0F);
     SpeculationPlan plan;
+    if (const char* fixed = std::getenv("STRATA_INKLING2_SPEC_WIDTH"); fixed != nullptr && *fixed != '\0') {
+        char* end{};
+        const long value = std::strtol(fixed, &end, 10);
+        if (end != fixed && *end == '\0' && value >= 0 && value <= SpeculationPlan::kMaximum) {
+            plan.fixed = static_cast<int>(value);
+        }
+    }
     // The tap row of the last committed position and the stride of the forward
     // that produced the taps.
     // The last forward's row count is what the tap stride encodes: the last

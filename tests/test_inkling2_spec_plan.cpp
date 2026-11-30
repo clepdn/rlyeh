@@ -180,3 +180,20 @@ TEST_CASE("Inkling 2 speculation: the conv history rings survive a verify's rewi
     REQUIRE((kMoeConvHistory & (kMoeConvHistory - 1)) == 0);
     REQUIRE((kAttentionHistorySlots & (kAttentionHistorySlots - 1)) == 0);
 }
+
+// STRATA_INKLING2_SPEC_WIDTH pins a width for measurement; nothing may then move
+// it, and `drafts` still respects the context and the split band.
+TEST_CASE("Inkling 2 speculation: a pinned width keeps every block at that width") {
+    SpeculationPlan plan;
+    plan.fixed = 3;
+    plan.width = 0;
+    REQUIRE(plan.drafts(100, 8U) == 3);
+    plan.observe_plain(10.0);          // would otherwise probe or calibrate
+    plan.observe_block(3, 3, 100.0, 100.0, 10.0);  // would otherwise back off
+    REQUIRE(plan.width == 0);
+    REQUIRE(plan.drafts(100, 8U) == 3);
+    REQUIRE(plan.drafts(100, 3U) == 2);           // remaining tokens cap it
+    REQUIRE(plan.drafts(8190, 8U) == 1);          // split band caps it
+    plan.fixed = 0;
+    REQUIRE(plan.drafts(100, 8U) == 0);
+}
