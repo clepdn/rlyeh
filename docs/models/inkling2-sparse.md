@@ -190,7 +190,8 @@ one GPU job at a time, with the four-bit cache on where the row says so.
 | flag off: synthetic CUDA attention suite | `strata-tests 'Inkling 2 CUDA attention'` | 13/13 pass |
 | plumbing: 3k with every page selected | `scripts/gate3k.sh` | **paged arm is byte-identical to dense** (same logits, residuals and top-1 17/17) |
 | long gates 10k/32k, flag off | `strata-inkling2-long-context gpu-10k/gpu-32k` | pass, 0 failures, top-1 17/17 both |
-| long gates 10k/32k, flag on | same with `STRATA_INKLING2_SPARSE=1` | prefill deltas bit-identical to the flag-off arm; decode fails: logit rel-L2 0.93 / 0.97, top-1 9/17 and 8/17 |
+| long gates 10k/32k, flag on (bounds ranking) | same with `STRATA_INKLING2_SPARSE=1` | **pass, 0 failures**: prefill deltas bit-identical to the flag-off arm; decode vs the llama.cpp golden max abs / rel-L2 2.77 / 0.071 (10k, top-1 16/17) and 5.81 / 0.161 (32k, top-1 17/17) |
+| long gates 10k/32k, flag on (mean-key sketch, superseded) | - | prefill identical; decode failed: rel-L2 0.93 / 0.97, top-1 9/17 and 8/17 |
 | needle 32k/100k, exact vs sparse | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench needle-32k\|needle-100k` | |
 | decode tok/s 32k/64k/128k, kv4 | `STRATA_INKLING2_KV4=1 strata-inkling2-sparse-bench bench-32k\|64k\|128k` | |
 
@@ -207,90 +208,34 @@ split's own max and sum, and the paged mix.
 
 ## Quality
 
-The long-context gates are the sharpest evidence and they are **not**
-encouraging for the default selection at these ratios:
+The bounds ranking resolves what the mean-key sketch could not. On the
+long-context gates, with the flag on and 125 of 50 pages selected at 3k, 125 of
+141 at 10k and 125 of 513 at 32k:
 
-| Gate | Arm | prefill max abs / rel-L2 | decode max abs / rel-L2 | top-1 |
-| --- | --- | --- | --- | --- |
-| 10,273 tok | flag off | 0.925 / 0.0301 | 2.091 / 0.0731 | 17/17, 0 failures |
-| 10,273 tok | `SPARSE=1` | 0.925 / 0.0301 (identical) | 25.57 / 0.928 | 9/17, 45 failures |
-| 32,801 tok | flag off | 1.054 / 0.0414 | 2.111 / 0.0800 | 17/17, 0 failures |
-| 32,801 tok | `SPARSE=1` | 1.054 / 0.0414 (identical) | 27.77 / 0.966 | 8/17, 48 failures |
+| Gate | Arm | prefill max abs / rel-L2 | decode max abs / rel-L2 | top-1 | failures |
+| --- | --- | --- | --- | --- | ---: |
+| 3,137 tok | flag on | 0.745 / 0.00748 (identical to dense) | 3.077 / 0.0628 (identical) | 17/17 | 0 |
+| 10,273 tok | flag off | 0.925 / 0.0301 | 2.091 / 0.0731 | 17/17 | 0 |
+| 10,273 tok | flag on | 0.925 / 0.0301 (identical) | 2.770 / 0.0710 | 16/17 | 0 |
+| 32,801 tok | flag off | 1.054 / 0.0414 | 2.111 / 0.0800 | 17/17 | 0 |
+| 32,801 tok | flag on | 1.054 / 0.0414 (identical) | 5.807 / 0.161 | 17/17 | 0 |
 
-Prefill is byte-for-byte identical between the arms (the same max-abs and
-rel-L2 against the llama.cpp golden), which isolates the effect to decode
-attention. The worst residuals are at the two full visits the traces sample
-(`ffn_inp-17` and `ffn_inp-47`/`l_out-47`, rel-L2 0.7 to 1.45) while the sliding
-visits stay at their usual 0.005 to 0.01, i.e. the paged attention output itself
-is far from the dense one on the real weights, not a downstream effect. Top-1
-still agrees at most steps, so the pruned attention keeps the winning token but
-moves the scores by far too much to be called "some drift".
+So at 32k the paged decode sits at 0.161 rel-L2 against the llama.cpp golden
+(0.080 for the dense path), with the same greedy trajectory, and at 10k it moves
+one of 17 greedy choices; both stay inside the gate's envelope (abs <= 6.6,
+rel <= 0.25). Prefill is bit-identical between the arms at every context, which
+is what the design promised: paging only touches decode.
 
-Two things remain to be separated, and the desktop had to be handed back before
-the runs could finish:
+The mean-key sketch this replaced measured 0.93 and 0.97 rel-L2 with top-1 9/17
+and 8/17 and 45-48 failures on the same gates, so the ranking, not the
+plumbing, was the defect: the 3k gate, where every page is selected, was
+byte-identical to dense even then.
 
-* a plumbing fault that only shows on the real checkpoint (the synthetic gates
-  pass: every-page selection is bit-identical to dense, and a pruned selection
-  matches the scalar oracle over the pages it reports);
-* selection quality: the sketch is the two-bit quantization of a 16-token
-  *mean* key with one scale for all 128 coordinates, and a real checkpoint's K
-  rows have outlier channels that shrink every other coordinate to a near-zero
-  digit, which would make the ranking close to arbitrary.
-
-The decisive cheap experiment is already scripted: `scripts/gate3k.sh` runs the
-3,137-token gate with the flag on, where the 50 pages that exist are fewer than
-`kSparseTopPages`, so every page is selected and the paged path must reproduce
-dense attention exactly. A pass there points at selection quality, a failure at
-plumbing.
-
-### Why the mean-key sketch was replaced by bounds
-
-The first implementation summarized a page by the two-bit quantization of each
-16-token sub-block's **mean** key and scored it with the best of those four
-means. A decode query's real score is a **max over keys**: one key in the page
-that lines up with the query makes the page relevant, and 63 unrelated keys
-drown it in the mean. Random i.i.d. keys hide this (their exact top-125 and the
-sketch's top-125 overlap by 0.71 in an offline probe, because neither ranking is
-structured); real keys are not i.i.d., and a retrieval head's page then ranks low
-and gets pruned. The same probe rules out the other candidate explanation, a
-global scale set by an outlier key channel: adding a 20x outlier coordinate to
-every key leaves the overlap at 0.71.
-
-`SparsePageSketch` is the answer: per-coordinate `k_min`/`k_max` int8 bounds and
-`score = sum_d max(q_d * k_min_d, q_d * k_max_d)`, a true upper bound on the best
-key in the page. It ranks a page by the key that matches, not by the page's
-average, costs 128 MACs per page (half the mean sketch's scan) and 260 B per page
-per head. The page/split/merge machinery is unchanged; only the sketch format,
-its kernel and the merge's split stride (now up to 256 splits, strided over a
-128-thread block) moved.
-
-The bounds branch builds its CUDA targets and passes the host sparse suite 9/9:
-the bound stays above every key of its page (worst relative slack 12.4 on a noise
-page), is tight where it matters (449 for a page holding a key that scores 426,
-against 249 for a page of noise), and the selection, page-list and mix rules are
-unchanged. What it does **not** yet have is a measurement on the real model, so
-the mean-key numbers above remain the only real-model evidence.
-
-In order, when a host is free:
-
-1. build `strata-tests` and `strata-inkling2-sparse-device`, run
-   `strata-tests 'Inkling 2 sparse'` and the device test (the format swap has
-   never seen a compiler, so expect to fix something small first);
-2. `scripts/gate3k.sh`: 3,137 tokens is 50 pages, fewer than `kSparseTopPages`,
-   so every page is selected and the paged path must reproduce dense attention
-   exactly. A pass here clears the plumbing of the new format;
-3. `scripts/gates.sh`: the 10k and 32k gates, both arms, to compare the drift
-   against the mean-key sketch's 0.93 / 0.97 rel-L2;
-4. a 256-page arm, e.g. `STRATA_INKLING2_SPARSE=1 STRATA_INKLING2_SPARSE_TOPK=256`
-   on `gpu-10k`, against the 125-page arm, for the quality/speed curve; the
-   attention cost of the paged visits doubles, so also re-run `bench-32k`.
-
-The needle harness is the second quality probe, and it is also inconclusive as
-it stands: at 32,768 tokens both arms quote the needle sentence in their
-reasoning ("I see: \"The secret pas...") but stop inside the quote, so a
-24-token budget could not separate retrieval from the budget (the harness now
-decodes 64); at 98,304 tokens the **exact** arm fails to retrieve the needle
-too, so that row measures the checkpoint and the harness rather than paging.
+The needle harness remains inconclusive as it stands: at 32,768 tokens both arms
+quote the needle sentence in their reasoning but needed more than the 24-token
+budget to name the passphrase (the harness now decodes 64), and at 98,304 tokens
+the **exact** arm fails to retrieve the needle too, so that row measures the
+checkpoint and the harness rather than paging.
 
 ## Measurements
 
