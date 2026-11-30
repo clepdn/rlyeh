@@ -231,11 +231,14 @@ and 8/17 and 45-48 failures on the same gates, so the ranking, not the
 plumbing, was the defect: the 3k gate, where every page is selected, was
 byte-identical to dense even then.
 
-The needle harness remains inconclusive as it stands: at 32,768 tokens both arms
-quote the needle sentence in their reasoning but needed more than the 24-token
-budget to name the passphrase (the harness now decodes 64), and at 98,304 tokens
-the **exact** arm fails to retrieve the needle too, so that row measures the
-checkpoint and the harness rather than paging.
+The needle harness agrees at 64k: with a 64-token answer budget, a prompt of
+65,536 tokens with "The secret passphrase is CRANE-749." injected at 50% depth,
+**both** arms quote the sentence and name the passphrase ("PASS: the answer
+CRANE-749 appears", needle sentence quoted: yes), the exact arm at 28.47 tok/s
+and the paged arm at 30.31 tok/s (attention 14.22 against 10.76 ms/token). At
+32,768 tokens both arms quote the sentence but stop inside it at a 24-token
+budget, and at 98,304 tokens the **exact** arm fails to retrieve the needle too,
+so that context measures the checkpoint and the harness rather than paging.
 
 ## Measurements
 
