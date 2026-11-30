@@ -96,9 +96,11 @@ void stop_server(int) {
 
 void usage() {
     std::cerr
-        << "usage: strata-server --model DIR --model-type "
-           "gemma4|deepseek|glm|glm53|laguna|inkling|kimi-k3|flint\n"
+        << "usage: strata-server --model DIR|FILE --model-type "
+           "gemma4|deepseek|glm|glm53|inkling|inkling2|kimi-k3|flint\n"
         << "                     [--model-id ID] [--host ADDRESS] [--port N]\n"
+        << "                     (--model names the .gguf for inkling2 and flint;\n"
+        << "                      other model types take their directory)\n"
         << "                     [--context-size N] [--max-new N]\n"
         << "                     [--devices 0,1,2] [--vram-fraction F]\n"
         << "                     [--flash-attention] [--block-kv-cache]\n"
