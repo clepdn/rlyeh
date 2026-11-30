@@ -24,11 +24,11 @@ namespace {
 constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / 32;
 
+// On success this leaves `error` alone: it is the caller's string, and clearing it
+// here meant a later failure that forgot to set one surfaced as an empty message
+// (which is how the Inkling 2 runtime goldens failed for two rounds).
 bool check(cudaError_t code, const char* operation, std::string& error) {
-    if (code == cudaSuccess) {
-        error.clear();
-        return true;
-    }
+    if (code == cudaSuccess) return true;
     error = std::string(operation) + ": " + cudaGetErrorString(code);
     return false;
 }

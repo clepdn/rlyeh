@@ -603,6 +603,24 @@ two blocks learning that, then appends one token at a time). What would flip it:
   decode step (one sequence's verify shares nothing with another's; this runtime
   refuses speculation with `--batch-slots > 1`).
 
+### Recommendation
+
+Ship it **opt-in and default off** (`STRATA_INKLING2_SPEC=1` / `--speculative`), with the
+adaptive plan as it stands:
+
+- on this card it is at best 1.11x slower than plain decode, and the plan holds it within its
+  3% exploration bound of plain decode on every prompt measured. Nothing about the flag is
+  unsafe: identity is bit-exact in both verify modes, `--batch-slots > 1` is refused, and a
+  non-greedy sampler never enters the path;
+- what it needs is a cheaper verify row, which is a property of the box, not of the drafter.
+  The verify's cost per row is expert reads: each row's tokens route to their own experts and
+  the grouped projection only shares a record between rows that hit it. With an arena that
+  holds every expert (24 GB card; this checkpoint's experts are ~20 GB and the spine ~1.4 GB)
+  a verify row costs its attention tile plus compute, the arena stops evicting between rows,
+  and the same 92% first-draft acceptance turns into roughly `(1+0.9)/1.9 ~= 1.0` tokens per
+  decode step of verify work, i.e. a win rather than a wash. That is the configuration the
+  drafter was built for.
+
 The block cost measured here is also the honest answer to the earlier cost table
 in this doc ("Measured verify cost"): 2 rows cost 1.86 decode steps, not 1.53 --
 the arena is ~350 MiB smaller once the drafter's 228 MiB of Q8_0 projections,

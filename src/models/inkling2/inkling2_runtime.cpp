@@ -358,7 +358,12 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     auto state = std::make_unique<State>();
     state->options = options;
     state->options.chunk = std::min(options.chunk, options.context);
+    // Each step seeds `error` with its name: a failure that forgets to set a
+    // message then still says which call failed instead of printing nothing (the
+    // goldens' empty-message failure was exactly that).
     std::string error;
+    auto step = [&error](const char* name) { error = std::string("Inkling 2 initialize: ") + name; };
+    step("environment");
     if (!apply_environment(state->options, error)) return failure(std::move(error));
     // The visit-major page must be whole chunks; see
     // docs/models/inkling2-prefill-span.md. Checked against the requested chunk
@@ -368,9 +373,14 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     if (!requested.ok()) return {requested.errors};
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
-    if (!map.open(gguf, checkpoint.value.file_size, error) ||
-        !state->device.initialize(state->options, spine_bytes(checkpoint.value), error) ||
-        !load_weights(state->device, checkpoint.value, map, state->weights, error)) {
+    step("open the checkpoint");
+    if (!map.open(gguf, checkpoint.value.file_size, error)) return failure(std::move(error));
+    step("allocate the device buffers");
+    if (!state->device.initialize(state->options, spine_bytes(checkpoint.value), error)) {
+        return failure(std::move(error));
+    }
+    step("load the weights");
+    if (!load_weights(state->device, checkpoint.value, map, state->weights, error)) {
         return failure(std::move(error));
     }
     if (state->options.speculation) {
@@ -396,6 +406,7 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     // The expert arena is whatever VRAM is left once everything the runtime
     // must keep is allocated, so the drafter above has to exist before the arena
     // is sized: its weights come out of the arena, not out of the reserve.
+    step("configure the expert arena");
     if (!state->device.configure_experts(state->weights, state->options, slots, error)) {
         return failure(std::move(error));
     }
@@ -417,8 +428,12 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
         state->plan = requested.value;
     }
     const auto layers = expert_layers(state->weights);
+    step("configure the residency plan");
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
-        !configured.ok()) return configured;
+        !configured.ok()) {
+        if (configured.errors.empty()) configured.errors.emplace_back(error);
+        return configured;
+    }
     if (state->options.preload_experts && slots[0] + slots[1] > 0) {
         // Startup prior: a looped layer is read once per pass, so fill the
         // arena with whole layers in order of passes per token. The tiny
