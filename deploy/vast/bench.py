@@ -36,6 +36,11 @@ FILLER = (
 )
 
 
+def get_json(url: str, timeout: float = 4.0) -> dict:
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
 def request(url: str, payload: dict, timeout: float = 1800.0) -> tuple[float, dict]:
     body = json.dumps(payload).encode()
     http = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
@@ -150,7 +155,7 @@ def main() -> int:
     for base in replicas:
         row: dict = {"prefill": [], "decode": []}
         try:
-            _, health = request(base + "/v1/health", {})
+            get_json(base + "/v1/health")
         except (urllib.error.URLError, ConnectionError) as error:
             print(f"{base}: unreachable ({error})", file=sys.stderr)
             report["replicas"][base] = {"error": str(error)}
