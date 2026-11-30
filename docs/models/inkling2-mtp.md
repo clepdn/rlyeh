@@ -704,3 +704,217 @@ what the drafter proposes without the fast verify's noise. The fast mode stays
 the default, and the principled fix for it is the per-row partition the doc
 already describes (`attention_splits`, `split_shape(position + tokens - 1, 1,
 full)`, no band straddling).
+
+# Round 5 (lead-mtp5): the flag-off runtime was broken, and the fold at Q8_0
+
+Two jobs for this round: the branch could not be merged because the four
+`Inkling 2 CUDA runtime` goldens -- the flag-off proof that plain decode is
+unchanged -- failed, and the drafter's per-step cost had one term the doc had
+already named as movable.
+
+## A "reserve failed" test that fired when nothing was reserved
+
+Round 4 read the four goldens' empty failure as VRAM pressure during a load.
+It was not. `RuntimeDevice::State::workspace()` walks the runtime's buffer
+inventory through one `reserve` call per buffer and returns false when *any* of
+them fails, so every term of its `if` chain reads "this reserve failed":
+
+```c++
+if (!reserve(ids, rows) || ... ||
+    (!speculation || !reserve(taps, rows * kHidden * 5U)) ||   // wrong
+    !reserve(ffn_history, ...) || ...) return false;
+```
+
+The taps exist only when speculation asked for them, so the intended meaning was
+"if speculating, this reserve must succeed" -- `speculation && !reserve(...)`.
+Written as `!speculation || ...` the term was **true for every ordinary
+(non-speculative) runtime**, i.e. the chain concluded that a reserve had failed
+when none had, and `initialize` returned false before allocating anything. No
+call set a message, so the failure surfaced as the caller's step name:
+`Inkling 2 initialize: allocate the device buffers`.
+
+Consequences, all of which match what was observed:
+
+- **every flag-off runtime failed to initialize, at every chunk** -- the four
+  goldens, the spec bench's verify-cost mode, `strata-server` and `strata-chat`
+  without `--speculative`. It was never `chunk 32`; that is only the shape the
+  goldens use, and the earlier "chunk 1024 works" observation came from
+  `spec`-mode bench runs, which set `speculation = true` and so evaluated the
+  term correctly;
+- every measurement and gate number in rounds 3 and 4 was taken with the flag
+  **on**, which is why none of them noticed.
+
+Fixed in the same commit as the messages that named it:
+
+- `workspace()`'s taps term is `speculation && !reserve(...)`;
+- `RuntimeDevice::initialize` seeds a stage name into `error` before each stage
+  (read the device, admit a prefill page, allocate the device workspace,
+  allocate the host staging, reset the fresh device) and a failed allocation
+  names its own size, so a silent refusal cannot recur;
+- the successful-path `error.clear()` calls in the attention, MoE and runtime
+  device translation units are gone, for the reason `ba8a579` gives: the string
+  belongs to the caller, and clearing it on success is what turned a silent
+  failure into an empty message;
+- a **model-free** case, `"Inkling 2 device: every accepted chunk initializes"`,
+  walks chunk 1..1024 against contexts 128 and 1024 with no checkpoint (only the
+  workspace is sized). It reproduces the bug at `chunk 1`, which is the point:
+  the geometry was never the variable, the flag was.
+
+The lesson worth keeping: a chain of "this step failed" tests cannot carry a
+skipped step. If a buffer is optional, its term has to be written as
+`enabled && !reserve(...)`, and the failure it produces must name itself, because
+the caller's step name is indistinguishable from a real refusal there.
+
+## The folded Markov bias at Q8_0
+
+`markov.fold` is `W_head @ hidden_out^T`, one column per vocabulary entry:
+`[rank][vocab]`, 102 MiB at BF16 (`vocab` 200058, `rank` 256). It is read once
+per *draft step*, i.e. once per proposed token, so it is the one drafter weight
+whose size is paid up to seven times per block.
+
+It is stored Q8_0 along the vocabulary now: 32 consecutive token rows share one
+binary16 scale, exactly as ggml quantizes a row (`d = amax/127`,
+`q = round(x/d)`), 34 B per 32 values instead of 64 B -- **54 MiB instead of
+102**. `vocab` is not a multiple of 32 (200058 = 32 * 6251 + 26), so each rank
+row is padded to 6252 blocks with zeros, which the quantizer's `amax` ignores.
+The bias gemv reads its block's scale -- all 32 lanes of a warp read the same
+one, so it broadcasts -- and one int8 per rank instead of a BF16: ~27 MiB per
+draft step instead of ~102.
+
+This is a precision choice on a *derived* matrix, not a checkpoint format: the
+CPU reference still folds in FP32, and the device's fold is Q8_0 rather than
+BF16. `"the device block matches the FP32 reference"` is the check that the
+drafts still agree (7/7, its step logits 0.886 relative against a bound of 1.5),
+and the identity gate does not depend on the drafter at all: the verify decides
+what is emitted.
+
+The drafter's total device memory is now reported as
+`RuntimeProfile::drafter_bytes` and printed by the spec bench
+(`drafter_vram=`), because it comes out of the expert arena.
+
+## The shipped drafter, measured with the fold at Q8_0
+
+RTX 2080 SUPER, 8 GiB, desktop ~0.8 GiB, so the arena is 2.4-3.7 GiB and the
+expert hit rate is what the box allows (round 4's numbers were taken on a
+busier box; the plain rate here is 40-43 tok/s at 1k against 37-39 there, so
+these are the kinder numbers). 96 greedy tokens per prompt (64 at 32k),
+1024-token prefill, only the decode is timed. `STRATA_INKLING2_SPEC_WIDTH` pins
+one width per run; the plan is what the flag-on default runs.
+
+The drafter costs **643 MiB of device memory at a 1k context, 679 at 10k and
+766 at 32k** (`RuntimeProfile::drafter_bytes`, printed by the bench as
+`drafter_vram=`): its own weights (~228 MiB of Q8_0 projections, 103 MiB of
+BF16 `markov_w1`, 54 MiB of folded bias), four taps and two context rings per
+layer that grow with the context. All of it comes out of the expert arena.
+
+`kept/blk` is the acceptance length, `draft` and `verify` are per block, and
+`ratio` is the block rate over the plain rate (both measured inside one
+process, plain first, then speculative, then plain again):
+
+| prompt | ctx | width | kept/blk | draft ms | verify ms | block ms/token | ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| prose | 1k | 0 | - | - | - | 24.4 | 1.00x |
+| prose | 1k | 1 | 0.73 | 7.7 | 45.2 | 30.6 | 0.83x |
+| prose | 1k | 2 | 0.96 | 8.1 | 60.7 | 35.1 | 0.70x |
+| prose | 1k | 4 | 1.18 | 9.8 | 83.3 | 42.6 | 0.57x |
+| code | 1k | 0 | - | - | - | 23.2 | 1.00x |
+| code | 1k | 1 | 0.88 | 7.6 | 46.6 | 28.8 | 0.82x |
+| code | 1k | 2 | 1.34 | 8.3 | 62.3 | 30.1 | 0.78x |
+| code | 1k | 4 | 1.53 | 9.6 | 85.6 | 37.7 | 0.62x |
+| tool | 1k | 1 | 0.92 | 7.8 | 48.8 | 29.5 | 0.89x |
+| tool | 1k | 2 | 1.57 | 8.1 | 66.7 | 29.1 | 0.92x |
+| prose | 10k | 0 | - | - | - | 24.0 | 1.00x |
+| prose | 10k | 1 | 0.45 | 11.4 | 47.0 | 40.2 | 0.58x |
+| prose | 10k | 2 | 0.55 | 12.3 | 63.1 | 48.7 | 0.48x |
+| prose | 10k | 4 | 0.55 | 13.5 | 86.1 | 64.3 | 0.37x |
+| code | 10k | 0 | - | - | - | 25.0 | 1.00x |
+| code | 10k | 1 | 0.83 | 11.1 | 49.3 | 33.1 | 0.74x |
+| code | 10k | 2 | 1.38 | 11.8 | 67.0 | 33.2 | 0.74x |
+| code | 10k | 4 | 1.71 | 12.9 | 93.3 | 39.2 | 0.64x |
+| prose | 32k | 0 | - | - | - | 27.6 | 1.00x |
+| prose | 32k | 2 | 0.80 | 11.6 | 71.2 | 46.0 | 0.60x |
+
+Every run's emitted ids matched the plain run's (**identity 96/96, 64/64 at
+32k, on 18 runs**) and every plain-vs-plain control was 96/96, so the compare is
+between two fixed trajectories. The fold did not move acceptance at all (the
+accepted-per-block numbers are round 4's to within the run-to-run spread).
+
+### What the fold bought, and what it could not
+
+`draft_ms` per block fell from 8.1 / 8.7 / 9.9 ms (round 4, widths 1/2/4) to
+7.6-7.8 / 8.1-8.3 / 9.6 ms, i.e. **5 to 10% of a block's draft half**, and 48
+MiB went back to the arena. That is the whole of it: the fold was never
+`draft_ms`'s dominant term. A draft step also reads the target head for its base
+logits (~490 MiB of Q8_0 at 200058 rows) and the block's own three layers
+(~380 MB); halving 102 MiB of that is a fifth of the traffic, and `draft_ms`
+contains the drafter's host bookkeeping too.
+
+The verdict is unchanged and now has a cleaner shape. A verify of `rows` costs
+`0.45 + 0.48 * rows` plain decode steps, measured: 1.9 steps for 2 rows, 2.6-2.7
+for 3, 3.5-3.9 for 5. A width-w block therefore costs `~0.9 + 0.5w + 0.3-0.6`
+steps (the draft half) for `1 + kept` tokens, so width 1 needs `kept > 1.3`
+(measured 0.45-0.92), width 2 needs `kept > 1.9` (measured 0.55-1.57) and width 4
+needs `kept > 3.2` (measured 0.55-1.71). The drafter lands two thirds of one
+draft and about half of two; it never lands the block. On this card the flag
+stays opt-in and off, exactly as round 4 recommended.
+
+The one thing that did change hands: the arena. `drafter_vram` is 643-766 MiB of
+a 3.7 GiB arena, i.e. the verify's expert hit rate is what an arena 0.7 GiB
+smaller than the card's can give. A 24 GiB card (every expert resident) is still
+the configuration this drafter was built for.
+
+### The shipped configuration (adaptive plan, no pinned width)
+
+Same box, same prompts, `STRATA_INKLING2_SPEC=1` and no `STRATA_INKLING2_SPEC_WIDTH`
+-- the configuration a user gets with `--speculative`:
+
+| prompt | ctx | blocks | kept/blk | plain tok/s | spec tok/s | identity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| prose | 1k | 2 | 0.50 | 40.8 | 42.7 | 96/96 |
+| code | 1k | 2 | 1.00 | 42.6 | 45.6 | 96/96 |
+| tool | 1k | 8 | 2.00 | 37.5 | 38.4 | 96/96 |
+| code | 10k | 25 | 1.88 | 40.9 | 31.6 | 96/96 |
+| prose | 10k | 2 | 0.00 | 42.1 | 41.5 | 96/96 |
+
+Every run is token-identical to plain decode. The first three and prose-10k do
+what the plan promises: a couple of blocks, then plain appends. **code-10k does
+not**: it ran 25 blocks that each cost ~1.37x the plain cost per token, so that
+turn came out at 0.77x plain decode.
+
+That is the plan's baseline, and it was visible in round 4 too (the tool run's
+"plain-append estimate was 179 ms/token while the plain pass had measured 27
+ms"). `SpeculationPlan::observe_plain` averages **every** plain append into
+`plain_ms`, including the append that immediately follows a block -- and that
+append is slow, because the block's expert reads churned the arena. So the
+baseline a block is judged against is a step the block itself slowed down, and a
+block that loses 30% against clean decode can look like a win. On code-10k the
+turn was over before the EMA (0.7/0.3, converged to 24.4 ms by the end) and the
+two-bad-blocks rule could catch up with it.
+
+The fix is one measurement rule, not a new heuristic: the baseline must be a
+plain step that followed a plain step (nothing else disturbed it), and the block
+must be judged against that. It is deliberately left for its own round, because
+it changes which blocks run on *every* prompt, and this round's job was to make
+the flag-off path correct again and to price the fold. Until then the honest
+statement is: **with the flag off, nothing changes; with it on, a short turn can
+be up to 25% slower on this card while the plan learns that blocks lose**, and
+the doc's earlier "within the 3% exploration bound" was measured on runs where
+the drafter was landing enough to keep the plan out of that corner.
+
+### Round 5 gate (RTX 2080 SUPER, flag off)
+
+`strata-tests` model cases and the long gate, one modelrun window:
+
+| case | result |
+| --- | --- |
+| `every accepted chunk initializes` (chunk 1..1024 x context 128/1024) | PASS |
+| the four `Inkling 2 CUDA runtime` goldens | 4/4 PASS |
+| `strata-inkling2-long-context gpu-3k` | top-1 17/17, failures=0 |
+| `Inkling 2 device:` (batch/hybrid/footprint/chunk matrix) | 5/5 PASS |
+| `Inkling 2 runtime:` (real model; taps, verify, rewind) | 5/5 PASS |
+| `Inkling2 prefix` continuation | 12/12 PASS |
+| `Inkling2 prompt snapshot` | 5/5 PASS |
+| `Inkling2 batching` | 4/4 PASS |
+
+Host-only suites (no GPU): `Inkling 2 speculation` 7/7, `Inkling2 MTP reference`
+6/6, `Inkling 2 prefill span` 4/4.
