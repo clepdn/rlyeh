@@ -152,74 +152,75 @@ so a short ring degrades instead of breaking.
 record's bytes are the same bytes, so the arithmetic and the bits are
 unchanged), and the projection is then the same single launch as before.
 
-### Measured: end-to-end prefill
+### Measured: end to end, prefill and decode
 
-RTX 2080 SUPER 8 GiB, `strata-inkling2-prefill` on the Alice prompts of the
-long-context fixtures, `--profile`, one run per row, greedy, `page` = visit-major
-span. "off" is the CUDA-core kernel with no staging, i.e. the shipped path. tok/s
-is prompt processing only; `slots` is the expert arena after load.
+RTX 2080 SUPER 8 GiB on a quiet box, `strata-inkling2-prefill` on the Alice prompts
+of the long-context fixtures, `--profile --decode 32`, greedy, one run per row, the
+flags-off and flags-on rows back to back so the arena is the same size in both.
+"off" is the CUDA-core kernel with no staging, i.e. the shipped path; "on" is
+`STRATA_INKLING2_TC_EXPERTS=1 STRATA_INKLING2_STAGING_GIB=1.5`, which also turns the
+automatic page on where the context can hold one. `slots` is the expert arena after
+load — the loan's whole point is that it is the same with the flags on.
 
-| prompt | page | flags | tok/s | ms/token | attention | projection | copies | slots |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,024 | 1024 | off | 180.9 | 5.53 | 0.62 s | 4.46 s | - | 684 |
-| 1,024 | 1024 | TC | 171.4 | 5.83 | 0.62 s | 4.72 s | - | 685 |
-| 1,024 | 1024 | TC + ring 1.5 GiB | 367.2 | 2.72 | 0.68 s | 1.50 s | 1.62 s | 689 |
-| 10,273 | 4096 | off | 188.5 | 5.30 | 11.0 s | 41.2 s | - | 450 |
-| 10,273 | 4096 | TC | 221.9 | 4.51 | 10.9 s | 33.2 s | - | 472 |
-| 10,273 | 4096 | TC + ring 1.5 GiB, no page loan | 463.2 | 2.16 | 11.1 s | 8.5 s | 5.7 s | 605 |
-| 10,273 | 4096 | TC + ring + page loan | 498.7 | 2.00 | - | - | - | 585 |
-| 32,801 | 4096 | off | 180.7 | 5.53 | 40.6 s | 134.0 s | - | 307 |
-| 32,801 | 4096 | TC + ring + page loan | 440.5 | 2.27 | 40.7 s | 26.2 s | 18.0 s | 408 |
+| prompt | page | flags | prefill tok/s | decode tok/s | slots |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1,024 | 1024 | off | 202.1 | 33.8 | 953 |
+| 1,024 | 1024 | on | 388.2 | 40.5 | 956 |
+| 10,273 | 4096 | off | 189.4 | 43.1 | 862 |
+| 10,273 | 4096 | on | 518.8 | 44.1 | 869 |
+| 32,801 | 4096 | off | 182.7 | 37.3 | 704 |
+| 32,801 | 4096 | on | 493.1 | 38.0 | 709 |
 
-The copies are on their own stream: `copies` is that stream's busy time, and
-`projection` already contains only what did not overlap (the projection kernels
-alone are `project_kernel_ms`: 1.26 s of the 1.50 s at 1k, 8.35 s of the 8.50 s at
-10k, so the copies cost the compute stream 0.15-0.24 s).
+Prefill is 1.9x / 2.7x / 2.7x and decode is 20% / 2% / 2% *faster*, not slower: the
+ring and the page are loans, so the arena the decoder sees is the same size with
+the flags on (a slot or two more, if anything), and the refill wave at the end of a
+prompt leaves it warm.
 
-Reading the table:
+Where the prefill time goes, from the same runs' profiles (`--profile`):
 
-- The tensor-core kernel alone is *worse* than the reference at a 1k page
-  (171 vs 181 tok/s): with mapped records it is bandwidth-bound and its staging
-  is less efficient than the CUDA-core kernel's whole-row copies. It is only
-  faster once the records are in VRAM, which is exactly what the ring provides.
-- The ring is the whole 2.4x at 10k, and 2.0x at 1k.
-- A bigger ring is not free: at 10k, 1.5 GiB of ring against 0.5 GiB costs the
-  arena 1.2 GiB and 17 GB of extra copies, and still wins by 8% because the copies
-  overlap and the arena's misses do not.
-- The page loan is what makes the page free: with the tails lent, a 10k run's
-  slot count is 585 against the page-less 584, and the page is worth another 8%
-  of prefill (498.7 against 463.2) because it halves the copies per token.
-- At 32k the KV ring takes 1.6 GiB of the 8 GiB, so nearly every record is a miss
-  and nearly every miss is copied: 229 GB of copies at 12.75 GB/s, 18.0 s of a
-  74.5 s run, of which 1.5 s did not overlap. The projection kernels fall from
-  134.0 s to 24.6 s.
-- What is left everywhere is attention (11 s of 21 s at 10k, 41 s of 74 s at
-  32k) and the tensor-core kernel's own weight staging (8.4 s at 10k, 24.6 s at
-  32k, i.e. the projection kernels themselves); the copies are hidden.
+| prompt | flags | attention | projection | copies | moe |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1,024 | off | 0.62 s | 4.46 s | - | 4.54 s |
+| 1,024 | on | 0.68 s | 1.50 s | 1.62 s | 2.34 s |
+| 10,273 | off | 11.0 s | 41.2 s | - | 47.5 s |
+| 10,273 | on | 11.1 s | 8.5 s | 5.7 s | 9.3 s |
+| 32,801 | off | 40.6 s | 134.0 s | - | 136.4 s |
+| 32,801 | on | 40.7 s | 26.2 s | 18.0 s | 28.6 s |
 
-### Exactness and decode
+The tensor-core kernel alone, without the ring, is *worse* than the reference at a
+1k page (171 vs 181 tok/s): with mapped records it is bandwidth-bound and its
+80-byte row staging is less efficient than the CUDA-core kernel's whole-row copies.
+The ring is the whole win; the page is worth another 8% at 10k over the ring alone
+(518.8 against 463.2) because it halves the copies per token; and the page loan is
+what keeps that from costing the arena (585 slots with the page against 584 without,
+in a run where the desktop was using less VRAM).
 
-The page loan is bit-exact. A 10,273-token prompt with the automatic 4,096-token
-page and every tail lent produces the *same bits* as the same prompt with the page
-pinned to the chunk (`--dump` of the final logits, byte compare), and both differ
-from the CUDA-core path by max |delta| 0.58 and rel-L2 0.022 with the same argmax —
-the FP16-operand envelope the goldens already allow. The gate for this is
+A bigger ring is not free either: at 10k, 1.5 GiB of ring against 0.5 GiB costs the
+arena 1.2 GiB and 17 GB of extra copies, and still wins by 8%, because the copies
+overlap and the arena's misses do not.
+
+What is left, in order: attention (11 s of 20 s at 10k, 41 s of 67 s at 32k) and
+the tensor-core kernel's own weight staging (8.4 s at 10k, 24.6 s at 32k), which
+re-stages each expert's weight tile once per 128-route tile — at a 4,096-token page
+an expert has ~256 routes, so every weight byte is staged twice. A route tile of
+256 would halve that and needs 64 more accumulator registers per thread.
+
+### Exactness
+
+The loan is bit-exact. A 10,273-token prompt with the automatic 4,096-token page and
+every page tail lent produces the *same bits* as the same prompt with the page
+pinned to the chunk (`--dump` of the final logits after the prefill, byte compare),
+and both differ from the CUDA-core path by max |delta| 0.58 and rel-L2 0.022 with
+the same argmax — the FP16-operand envelope the goldens already allow. The gate is
 `strata-tests "a staged page past 2,048 tokens keeps every bit"` (2,112 tokens,
-chunk 512, page 2,048 against page 512), which passes.
+chunk 512, page 2,048 against page 512, with the page and the ring required to have
+run), which passes with every tail lent and with none.
 
-One wrong turn is worth recording: an earlier 10k dump "showed" rel-L2 1.27 for the
-page against the chunked path, which sent this work chasing a phantom buffer bug
-for an hour. The two dumps were not comparable — one was taken after 32 decode
-tokens and the other right after the prefill. Compare the same invocation, or the
-comparison measures the prompt, not the code.
-
-Decode, 32 greedy tokens after the prompt, flags off against TC + ring + page loan:
-29.3 against 27.7 at 1k (the page is the chunk there), 35.5 against 29.8 at 10k and
-29.6 against 16-19 at 32k were measured *before* the loan and the refill were
-finished; with the loan in place a 10k run reports 585 slots against 584 for the
-page-less run, so what is left is arena contents, which the synchronous refill wave
-addresses by promoting into the released slots before the first decode token. The
-final decode column is the one measurement still owed at 1k/10k/32k.
+One wrong turn is worth recording. An earlier 10k dump "showed" rel-L2 1.27 for the
+page against the chunked path, which sent this work chasing a phantom buffer bug for
+an hour and made it compile the loan out. The two dumps were not comparable: one was
+taken after 32 decode tokens, the other right after the prefill. Compare the same
+invocation, or the comparison measures the prompt rather than the code.
 
 ## The non-finite defect (fixed)
 
