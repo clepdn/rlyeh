@@ -507,6 +507,7 @@ int main(int argc, char** argv) {
             // 64 tokens: the model first quotes the sentence it found and only
             // then names the passphrase, so 24 stopped it mid-quote.
             Mode{"needle-32k", 32768, 64, true},
+            Mode{"needle-64k", 65536, 64, true},
             Mode{"needle-100k", 98304, 64, true},
             Mode{"bench-32k", 32768, 32, false},
             Mode{"bench-64k", 65536, 32, false},
