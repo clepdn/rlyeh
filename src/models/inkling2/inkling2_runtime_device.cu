@@ -923,7 +923,11 @@ bool RuntimeDevice::initialize(RuntimeOptions& options, std::uint64_t spine_byte
     // Staged uploads need the ring (sized in configure_experts, once the record
     // sizes are known), the slot map the retarget kernel reads, and two events
     // per ring half to order copies against projections.
-    s->staged = options.staging_gib > 0.0 && options.grouped_prefill;
+    // Default on for the cards the measurements cover: SM75+ with an expert arena.
+    // All-VRAM mode has nothing to stage (every record is resident), and a
+    // pre-SM75 card has no tensor cores for the arithmetic the ring is for.
+    s->staged = options.staging_gib > 0.0 && options.grouped_prefill && !s->vram_experts &&
+                s->tensor_core_experts;
     s->stage_sync = options.stage_sync != 0;
     if (s->staged) {
         if (!s->alloc(s->stage_slot, kMoeExperts, error)) return false;

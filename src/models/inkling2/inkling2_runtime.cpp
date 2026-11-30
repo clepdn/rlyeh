@@ -482,8 +482,9 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     // page is what staging wants: with staging on and no page asked for, use
     // 4,096 tokens (the page every measurement in
     // docs/models/inkling2-moe-tensor-core.md used), clamped to a whole number of
-    // chunks inside the context.
-    if (state->options.staging_gib > 0.0 && state->options.prefill_span == 0 && state->options.chunk > 1 &&
+    // chunks inside the context. Asked-for spans are left alone, including one
+    // pinned to the chunk ("no page"); speculation keeps its own shape.
+    if (state->options.prefill_span == 0 && state->options.staging_gib > 0.0 && state->options.chunk > 1 &&
         state->options.context >= 2048 && !state->options.speculation) {
         const auto chunk = state->options.chunk;
         auto page = std::min<std::uint32_t>(4096U, state->options.context);

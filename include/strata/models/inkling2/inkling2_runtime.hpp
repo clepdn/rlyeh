@@ -54,7 +54,7 @@ struct RuntimeOptions {
     // unchanged; the arithmetic inside one expert's products differs by a few
     // ulp, and the CUDA-core path stays the reference and the pre-SM75 path.
     // 0 gives that reference. docs/models/inkling2-moe-tensor-core.md.
-    bool tensor_core_experts{false};
+    bool tensor_core_experts{true};
     // Fill the VRAM cache at load, whole layers by passes per token.
     // VRAM staged expert uploads for the grouped projection. A visit's
     // non-resident expert records are copied whole into a VRAM ring before their
@@ -63,7 +63,7 @@ struct RuntimeOptions {
     // mapped pinned RAM. 0 disables it, and the ring comes out of the same VRAM
     // budget as the expert cache (meaured cost: staging_bytes). The arithmetic
     // is untouched -- the record's bytes are the same bytes.
-    double staging_gib{0.0};
+    double staging_gib{1.5};
     // Bit i enables lending the i-th page-sized sweep buffer's tail to the arena
     // between pages (see docs/models/inkling2-moe-tensor-core.md). All bits is
     // the intent; it is a mask so the one buffer that is read past `chunk` rows
