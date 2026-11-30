@@ -50,7 +50,8 @@ public:
         if (!tokenizer.ok()) return {std::move(tokenizer.errors)};
         if (cfg.verbose || cfg.load_progress) {
             std::cerr << "[inkling2] loading the spine on GPU " << options.device
-                      << " and the experts in mapped pinned RAM\n";
+                      << "; expert placement (" << inkling2::vram_expert_mode_name(options.vram_experts)
+                      << ") follows free VRAM\n";
         }
         auto loaded = runtime_.initialize(path, options);
         if (!loaded.ok()) return loaded;
@@ -61,11 +62,20 @@ public:
                       << " (spine " << format_bytes(mem.spine_bytes)
                       << ", attention+KV " << format_bytes(mem.attention_bytes) << " (full-attention KV "
                       << format_bytes(mem.full_kv_bytes) << ")"
-                      << ", workspace " << format_bytes(mem.workspace_bytes)
-                      << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
-                      << mem.expert_cache_slots << " slots); device free " << format_bytes(mem.free_vram_bytes)
+                      << ", workspace " << format_bytes(mem.workspace_bytes);
+            if (mem.vram_expert_bytes == 0) {
+                std::cerr << ", expert arena " << format_bytes(mem.expert_cache_bytes) << ", "
+                          << mem.expert_cache_slots << " slots";
+            }
+            std::cerr << "); device free " << format_bytes(mem.free_vram_bytes)
                       << "; pinned host experts " << format_bytes(mem.pinned_expert_bytes)
-                      << ", embeddings " << format_bytes(mem.pinned_other_bytes) << '\n';
+                      << ", embeddings " << format_bytes(mem.pinned_other_bytes);
+            if (mem.vram_expert_bytes != 0) {
+                std::cerr << "; all " << format_bytes(mem.vram_expert_bytes)
+                          << " of routed expert records are in VRAM (no pinned copy, no promotions,"
+                             " CPU workers off)";
+            }
+            std::cerr << '\n';
         }
         tokenizer_ = std::move(tokenizer.value);
         context_ = options.context;

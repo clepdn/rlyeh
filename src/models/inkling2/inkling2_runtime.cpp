@@ -114,6 +114,16 @@ std::uint64_t spine_bytes(const Inkling2Checkpoint& checkpoint) {
     return bytes;
 }
 
+// Every routed expert record, as stored: the number the all-VRAM admission
+// compares against the card (docs/models/inkling2.md).
+std::uint64_t expert_bytes(const Inkling2Checkpoint& checkpoint) {
+    std::uint64_t bytes = 0;
+    for (const auto& tensor : checkpoint.tensors) {
+        if (weight_tier(tensor.name) == WeightTier::Expert) bytes += tensor.bytes;
+    }
+    return bytes;
+}
+
 // Bind validated roles once. The experts and embeddings are mapped pinned
 // host memory; scales and routers are on the GPU.
 bool load_weights(RuntimeDevice& device, const Inkling2Checkpoint& checkpoint,
@@ -248,6 +258,14 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            number("STRATA_INKLING2_CACHE_DECAY", o.cache_decay, 1e-6, 1.0) &&
            count("STRATA_INKLING2_CPU_THREADS", o.cpu_threads, 64) &&
            number("STRATA_INKLING2_SNAPSHOT_GIB", o.snapshot_gib, 0.0, 64.0) &&
+           [&] {
+               const char* text = std::getenv("STRATA_INKLING2_VRAM_EXPERTS");
+               if (!text || !*text) return true;
+               if (parse_vram_expert_mode(text, o.vram_experts)) return true;
+               error = std::string("STRATA_INKLING2_VRAM_EXPERTS must be auto, on or off, not '") +
+                       text + "'";
+               return false;
+           }() &&
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
@@ -304,6 +322,9 @@ struct Inkling2Runtime::State {
                 s.expert_vram_uses += s.device.vram_resident(p, e) ? 1U : 0U;
             }
         }
+        // All-VRAM: the uses above are the whole residency story. Nothing can
+        // be promoted, and the cache has no capacity to plan into.
+        if (s.vram_experts) return true;
         bool idle{};
         if (!s.device.promotions_idle(idle, error)) return false;
         if (!idle) return true;
@@ -318,6 +339,7 @@ struct Inkling2Runtime::State {
     // them. batch_logits stages one decode_batch step's rows before they are
     // scattered into `logits`.
     std::vector<float> logits;
+    bool vram_experts{};  // the whole record set lives in VRAM (no cache, no workers)
     std::vector<float> batch_logits;
     std::vector<std::uint32_t> slot_position;
     std::vector<char> slot_logits_valid;
@@ -361,7 +383,8 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     std::array<std::size_t, 2> slots{};
     ReadOnlyMap map;
     if (!map.open(gguf, checkpoint.value.file_size, error) ||
-        !state->device.initialize(state->options, spine_bytes(checkpoint.value), error) ||
+        !state->device.initialize(state->options, spine_bytes(checkpoint.value),
+                                  expert_bytes(checkpoint.value), error) ||
         !load_weights(state->device, checkpoint.value, map, state->weights, error) ||
         !state->device.configure_experts(state->weights, state->options, slots, error)) {
         return failure(std::move(error));
@@ -382,10 +405,15 @@ ValidationResult Inkling2Runtime::initialize(const std::string& gguf, const Runt
     } else {
         state->plan = requested.value;
     }
+    // The whole record set in VRAM needs no cache, no promotion and no CPU
+    // workers: every expert is resident from the first forward, and a record
+    // address is a device pointer the host cannot read.
+    state->vram_experts = state->device.vram_experts();
+    if (state->vram_experts) state->options.cpu_threads = 0;
     const auto layers = expert_layers(state->weights);
     if (auto configured = state->cache.configure(layers, slots, {state->options.cache_decay, 1.0, 0.5});
         !configured.ok()) return configured;
-    if (state->options.preload_experts && slots[0] + slots[1] > 0) {
+    if (!state->vram_experts && state->options.preload_experts && slots[0] + slots[1] > 0) {
         // Startup prior: a looped layer is read once per pass, so fill the
         // arena with whole layers in order of passes per token. The tiny
         // weight lets the first real uses override it.

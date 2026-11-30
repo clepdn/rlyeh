@@ -12,7 +12,9 @@ bool unavailable(std::string& error) {
     return false;
 }
 }  // namespace
-bool RuntimeDevice::initialize(RuntimeOptions&, std::uint64_t, std::string& error) { return unavailable(error); }
+bool RuntimeDevice::initialize(RuntimeOptions&, std::uint64_t, std::uint64_t, std::string& error) {
+    return unavailable(error);
+}
 void* RuntimeDevice::save_weight(const void*, std::size_t, bool, std::string& error, bool) {
     unavailable(error);
     return nullptr;
@@ -28,6 +30,7 @@ bool RuntimeDevice::promotions_idle(bool& idle, std::string& error) {
 bool RuntimeDevice::promote(const RuntimeWeights&, std::span<const ExpertPromotion>, std::string& error) {
     return unavailable(error);
 }
+bool RuntimeDevice::vram_experts() const noexcept { return false; }
 bool RuntimeDevice::vram_resident(int, int) const noexcept { return false; }
 bool RuntimeDevice::wait_promotions(std::string& error) { return unavailable(error); }
 CpuMailbox* RuntimeDevice::mailbox() noexcept { return nullptr; }
