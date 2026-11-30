@@ -130,3 +130,49 @@ Router-mode steady-state RSS currently includes the full monolithic binary
 lightweight dispatcher binary is tracked in
 [issue #38](https://github.com/ro99/strata/issues/38).
 
+## Multi-GPU front router
+
+`apps/strata_router.py` fronts N independent `strata-server` replicas (one per
+GPU) with a single OpenAI-compatible endpoint. It is a pure proxy: request
+bodies, methods, query strings, status codes, and response bodies pass through
+verbatim, including the top-level `model` field (every replica is started with
+the same `--model-id`, so the model id is never used to pick a replica).
+
+- **Affinity.** The conversation key is the value of `X-Strata-Conversation`
+  (or `X-Session-Id`) when present, otherwise a hash of the first system
+  message's content plus the first user message's content (chat completions),
+  or of the prompt prefix (`/v1/completions`). The key is mapped to a replica
+  by rendezvous (highest-score) hashing over the full replica set, so a replica
+  that dies only moves the keys pinned to it, and a key keeps picking the same
+  replica while that replica is healthy — which is when prefix reuse and
+  prompt-boundary snapshots pay off.
+- **Least-busy fallback.** With no key, or when the affine replica is
+  unhealthy, the healthy replica with the fewest in-flight requests is chosen;
+  ties are broken by the stable hash order of the replica id. In-flight counts
+  include streaming responses until the last byte is written. `/v1/models`
+  always uses this path (catalogs are not merged).
+- **Health.** A background thread polls `GET /v1/health` on every replica each
+  `--health-interval` (default 2 s). A replica becomes unhealthy after 2
+  consecutive failures and healthy again after 1 success; a replica whose last
+  known state is unknown (no probe has answered yet) is treated as unhealthy
+  for selection. `GET /health` and `GET /v1/health` on the router report
+  `{"status":"ok"|"degraded","replicas":[...]}`.
+- **Proxying and errors.** Any method+path under `/v1/` is forwarded verbatim
+  (method, query string, body bytes, and the Content-Type/Authorization/Accept
+  and affinity headers); the response status, headers, and body stream back in
+  chunks and are flushed as they arrive, so a token reaches the client as it is
+  produced. A client disconnect aborts the upstream request and decrements the
+  in-flight count. With no healthy replica the router answers
+  `503 {"error":{"code":"no_replica_available"}}`; a connection failure is
+  retried once on the next healthy replica, then
+  `502 {"error":{"code":"replica_unreachable"}}`.
+
+It is standard-library-only so it runs on a bare CUDA container:
+
+```bash
+python3 apps/strata_router.py \
+  --replicas http://127.0.0.1:8080,http://127.0.0.1:8081,http://127.0.0.1:8082,http://127.0.0.1:8083 \
+  --port 8020
+```
+
+`--dry-run` prints the resolved configuration and exits 0.

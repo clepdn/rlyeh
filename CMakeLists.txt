@@ -701,6 +701,10 @@ if(BUILD_TESTING)
             $<TARGET_FILE:strata-router-test-child>
     )
     add_test(
+        NAME strata-front-router
+        COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_strata_router.py
+    )
+    add_test(
         NAME strata-sim-smoke
         COMMAND strata-sim
             --trace ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/route_trace_v1.txt
