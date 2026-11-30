@@ -137,22 +137,33 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
               << profile.expert_cache_slots << " drafter=" << (runtime.drafter() != nullptr ? "on" : "off") << '\n';
     const auto prompt = std::span(ids).first(prefill_tokens);
 
-    // 1. plain greedy
-    auto started = Clock::now();
-    check(runtime.append(prompt));
-    const double prefill_seconds = seconds_since(started);
-    std::vector<std::uint32_t> plain;
-    started = Clock::now();
-    for (std::uint32_t i = 0; i < decode_tokens; ++i) {
-        const auto logits = runtime.logits();
-        std::uint32_t best = 0;
-        for (std::uint32_t v = 1; v < logits.size(); ++v) {
-            if (logits[v] > logits[best]) best = v;
+    // One greedy decode of `count` tokens from a fresh sequence: prefill, then
+    // one-token appends. Run twice, it is the gate's control.
+    const auto decode_plain = [&](std::uint32_t count) {
+        check(runtime.reset());
+        auto started = Clock::now();
+        check(runtime.append(prompt));
+        const double prefill = seconds_since(started);
+        std::vector<std::uint32_t> tokens;
+        started = Clock::now();
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto logits = runtime.logits();
+            std::uint32_t best = 0;
+            for (std::uint32_t v = 1; v < logits.size(); ++v) {
+                if (logits[v] > logits[best]) best = v;
+            }
+            tokens.push_back(best);
+            check(runtime.append(std::span<const std::uint32_t>(&best, 1)));
         }
-        plain.push_back(best);
-        check(runtime.append(std::span<const std::uint32_t>(&best, 1)));
-    }
-    const double plain_seconds = seconds_since(started);
+        return std::make_pair(tokens, std::make_pair(prefill, seconds_since(started)));
+    };
+
+    // 1. plain greedy
+    auto first = decode_plain(decode_tokens);
+    const std::vector<std::uint32_t>& plain = first.first;
+    const double prefill_seconds = first.second.first;
+    const double plain_seconds = first.second.second;
+    auto started = Clock::now();
 
     // 2. the same through the drafter
     SequenceLedger ledger;
@@ -176,13 +187,28 @@ int run_speculation(const char* ids_path, std::uint32_t prefill_tokens, std::uin
     const auto& spec = result.generated_token_ids;
     std::size_t matching = 0;
     for (std::size_t i = 0; i < std::min(plain.size(), spec.size()); ++i) matching += plain[i] == spec[i] ? 1U : 0U;
+    // The spec run prefills inside generate_sequence_speculative, the plain loop
+    // does not: compare decode against decode.
+    const double spec_prefill = result.metrics.prefill_seconds;
+    const double spec_decode = std::max(0.0, spec_seconds - spec_prefill);
     std::cout.precision(4);
     std::cout << "plain  tokens=" << plain.size() << " seconds=" << plain_seconds
               << " tok/s=" << static_cast<double>(plain.size()) / plain_seconds << '\n';
-    std::cout << "spec   tokens=" << spec.size() << " seconds=" << spec_seconds
-              << " tok/s=" << static_cast<double>(spec.size()) / spec_seconds
+    std::cout << "spec   tokens=" << spec.size() << " seconds=" << spec_decode
+              << " tok/s=" << (spec_decode > 0.0 ? static_cast<double>(spec.size()) / spec_decode : 0.0)
+              << " prefill=" << spec_prefill
               << " blocks=" << result.metrics.verify_blocks.value_or(0)
               << " accepted/block=" << result.metrics.accepted_per_block.value_or(0.0) << '\n';
+    // The control: a second plain decode, after the speculative run has moved the
+    // expert residency. If these two disagree the target's own bits depend on
+    // residency and the identity comparison above is between two moving targets.
+    const auto second = decode_plain(decode_tokens);
+    std::size_t control = 0;
+    for (std::size_t i = 0; i < std::min(plain.size(), second.first.size()); ++i) {
+        control += plain[i] == second.first[i] ? 1U : 0U;
+    }
+    std::cout << "control " << control << "/" << std::min(plain.size(), second.first.size())
+              << " plain-vs-plain tokens match\n";
     std::cout << "identity " << matching << "/" << std::min(plain.size(), spec.size()) << " tokens match";
     if (matching != std::min(plain.size(), spec.size())) {
         for (std::size_t i = 0; i < matching; ++i) std::cout << ' ';

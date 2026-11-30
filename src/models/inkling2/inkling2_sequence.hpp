@@ -41,6 +41,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <new>
 #include <random>
@@ -618,6 +620,21 @@ struct SpeculationPlan {
         if (!checked.ok()) {
             result.errors = std::move(checked.errors);
             break;
+        }
+        // STRATA_INKLING2_SPEC_DEBUG: what a block proposed against what the
+        // target chose at those positions, for the first few blocks of a turn.
+        // The two rows are the acceptance measurement's own evidence.
+        if (const char* debug = std::getenv("STRATA_INKLING2_SPEC_DEBUG");
+            debug != nullptr && *debug != '\0' && blocks < 3) {
+            std::fprintf(stderr, "[spec] block %llu at %u width %zu anchor %u: drafts",
+                         static_cast<unsigned long long>(blocks), start_position,
+                         static_cast<std::size_t>(drafts), best);
+            for (int i = 0; i < drafts; ++i) std::fprintf(stderr, " %u", candidates[static_cast<std::size_t>(i) + 1]);
+            std::fprintf(stderr, " | target");
+            for (int i = 0; i < drafts; ++i) {
+                std::fprintf(stderr, " %u", argmax(std::span(rows).subspan(static_cast<std::size_t>(i) * vocab, vocab)));
+            }
+            std::fprintf(stderr, " | kept %zu\n", keep);
         }
         consumed.push_back(best);
         for (std::size_t i = 0; i < keep; ++i) consumed.push_back(candidates[i + 1]);
