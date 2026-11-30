@@ -41,12 +41,6 @@ struct Random {
     }
 };
 
-std::array<float, kDim> rotated(const std::array<float, kDim>& vector) {
-    std::array<float, kDim> copy = vector;
-    kv4_rotate(copy.data());
-    return copy;
-}
-
 // `count` keys of one head, rotated, the layout sparse_page_sketch expects.
 std::vector<float> rotated_page(Random& random, int count) {
     std::vector<float> rows(static_cast<std::size_t>(count) * kDim);
@@ -79,7 +73,8 @@ TEST_CASE("Inkling 2 sparse: a page's sketch bounds every key it holds") {
         const float bound = sparse_page_score(query.data(), sketch);
         REQUIRE(bound >= best);
         worst_slack = std::min(worst_slack, static_cast<double>(bound - best));
-        worst_ratio = std::max(worst_ratio, static_cast<double>(bound - best) / std::max(1.0, std::fabs(best)));
+        worst_ratio = std::max(worst_ratio,
+                              static_cast<double>(bound - best) / std::max(1.0, static_cast<double>(std::fabs(best))));
     }
     std::printf("  bound stays above every key (worst slack %.3g, worst relative slack %.2f)\n", worst_slack,
                 worst_ratio);

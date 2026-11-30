@@ -120,8 +120,6 @@ struct Ring {
     }
 };
 
-float round_kv(float x) { return __half2float(__float2half_rn(x)); }
-
 // The `count` rotated rows of one (page, KV head) that the sketch kernel reads,
 // built on the host from the same ring.
 std::vector<float> page_rows(const Ring& ring, int page, int head) {
@@ -157,13 +155,6 @@ float host_page_score(const SparsePageSketch* page, const float* rotated_query) 
         best = std::max(best, sparse_page_score(rotated_query + g * kDim, page[0]));
     }
     return best;
-}
-
-// The kernel's monotone image of a score.
-unsigned sparse_key_bits(float value) {
-    unsigned bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    return (bits & 0x80000000U) != 0U ? ~bits : (bits | 0x80000000U);
 }
 
 void run(int slots, int position) {
