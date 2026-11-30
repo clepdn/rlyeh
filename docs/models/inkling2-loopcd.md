@@ -155,10 +155,10 @@ explicitly rather than silently drop the guidance.
 | `LoopCD` host cases (spec parser, the paper's weight, the combine, zero-weight identity) | megatron SM75 build and homura CPU build | pass |
 | whole model-free suite with a home that holds no fixtures | megatron `build-sm75` | 538/685, 143 skipped, and the four failures are the pre-existing unrelated ones (Gemma 4 image decoder, two Kimi disk cases, placement block device) |
 | SM61 compile of every kernel and the test binary | homura `build-cu61` (`-DSTRATA_CUDA_ALLOW_PRE_SM75=ON`) | builds and links |
-| real checkpoint, `z1` against the in-tree F32 CPU reference (same 6-token prompt, one prefill row) | homura GTX 1080 (SM61) | relative L2 **2.1e-5**, max abs **5.1e-4**, for both the adaptive and the fixed run |
-| the same, guided logits | homura GTX 1080 | fixed weight: 3e-3 or better; adaptive: dominated by the weight itself, see below |
-| device bit-identity cases (`tests/test_inkling2_loopcd.cpp`) | megatron SM75 | pending: the box went to the user, homura went offline mid-run |
-| decode tok/s and the ARC-Challenge comparison | - | pending for the same reason |
+| five device cases over the synthetic fixture: the pass-1 exit reproducing the final logits bit for bit when it *is* the final exit, `fixed:0` equal to off bit for bit, the guided logits equal to the device weight applied to the two vocabularies it reports, every row of a batched step guided with its own weight, and a visit-major page guided exactly like the chunked path | megatron RTX 2080 SUPER (SM75) | all five pass; the device's adaptive weight for the fixture's logits is 0.0262452 against the host's 0.0262453 |
+| real checkpoint, `z1` against the in-tree F32 CPU reference (6-token prompt) | homura GTX 1080 (SM61) | relative L2 **2.1e-5**, max abs **5.1e-4** |
+| the same, guided logits | homura GTX 1080 | fixed weight: relative L2 **3.9e-5**, max abs 1.4e-3; adaptive: **1.4e-2**, dominated by the weight itself (device 0.4536 against the reference's 0.4690) |
+| decode tok/s and the ARC-Challenge comparison | - | **not run**: `modelrun` refuses below 20 GiB available and the box has been held by the desktop and by other agents' benchmarks; the two commands below are ready |
 
 The reference logits are reproduced an order of magnitude more tightly than the
 final logits are (2.1e-5 against the CPU reference here, while
@@ -166,16 +166,22 @@ final logits are (2.1e-5 against the CPU reference here, while
 and its depth mix has one stream fewer, so the two sides' arithmetic order
 matters less.
 
-The *guided* logits on that prompt are another matter, and it is a property of
-the method rather than of this implementation. The adaptive weight is the top-2
-margin of z3, and after six tokens the two leaders are within a few percent of
-each other; a device-vs-reference logit difference of ~1e-3 then moves the
-margin from 0.469 to 0.5 (the clamp). That difference multiplies `z3 - z1`,
-which is large by construction, so the guided logits differ by ~3% relative on
-that row. With a fixed weight - the same number on both sides - the guided
-logits agree to 3e-3. `tests/test_inkling2_loopcd.cpp` pins the exact
-composition of z3, z1 and w bit for bit, so this is a statement about how
-sensitive the *adaptive rule* is, not about a divergence in the guided path.
+The *adaptive* guided logits carry a 1.4e-2 relative difference on that prompt,
+and it is a property of the rule rather than of this implementation: the weight
+is the top-2 margin of z3, after six tokens the two leaders are within a few
+percent of each other, and a device-vs-reference logit difference of ~1e-3 moves
+the margin from 0.469 to 0.454. That difference multiplies `z3 - z1`, which is
+large by construction. With a fixed weight - the same number on both sides - the
+guided logits agree to 3.9e-5, and `tests/test_inkling2_loopcd.cpp` pins the
+exact composition of z3, z1 and w bit for bit, so the guided path itself carries
+no divergence.
+
+One finding worth recording for anyone extending these tests: the synthetic
+fixture is numerically fragile outside a page of eight and a handful of token
+sequences - its activations reach `inf`, at which point the softcap saturates and
+z1 and z3 become equal bit for bit, or the off path's own logits go to NaN. That
+is the fixture, not this flag; the device cases use an in-range prompt and skip
+with a message if it overflows anyway.
 
 ## Running the measurements
 
