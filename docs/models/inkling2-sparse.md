@@ -241,38 +241,25 @@ checkpoint and the harness rather than paging.
 
 RTX 2080 SUPER (SM75, 8 GiB), `strata-inkling2-sparse-bench` with
 `STRATA_INKLING2_KV4=1`, one process per arm, greedy decode, load and prompt
-tokenization excluded. `attention` is `RuntimeProfile::attention_ms` over the
-decode steps only (profiling on, so both arms carry the same event overhead).
+tokenization excluded, profiling on so both arms carry the same event overhead.
+The expert arena moves with whatever else holds VRAM, so each pair below was
+measured back to back in one window; the arena size is given because it sets the
+absolute tok/s. `attention` is `RuntimeProfile::attention_ms` over the decode
+steps only.
 
-| Prompt / decode | Arm | prefill tok/s | decode tok/s | attention ms/token |
-| --- | --- | ---: | ---: | ---: |
-| 32,768 `/` 32 | exact | 163.18 | 29.46 | 11.22 |
-| 32,768 `/` 32 | `STRATA_INKLING2_SPARSE=1` | 163.44 | 33.06 | 8.31 |
-| 65,536 `/` 32 | exact | 155.86 | 24.70 | 15.89 |
-| 65,536 `/` 32 | `STRATA_INKLING2_SPARSE=1` | 154.98 | 29.98 | 8.76 |
-| 131,072 `/` 32 | exact | 143.17 | 19.50 | 26.10 |
-| 131,072 `/` 32 | `STRATA_INKLING2_SPARSE=1` | 142.91 | 28.98 | 8.58 |
+| Prompt / decode | Arm | arena | prefill tok/s | decode tok/s | attention ms/token |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32,768 `/` 32 | exact | 3.75 GiB / 867 slots | 181.46 | 36.92 | 9.92 |
+| 32,768 `/` 32 | `SPARSE=1` | 3.74 GiB / 864 slots | 181.37 | 39.63 | 8.24 |
+| 65,536 `/` 32 | `SPARSE=1` | 3.44 GiB / 796 slots | 172.86 | 33.09 | 10.78 |
+| 131,072 `/` 32 | exact | 2.90 GiB / 670 slots | 158.70 | 23.57 | 23.05 |
+| 131,072 `/` 32 | `SPARSE=1` | 2.87 GiB / 663 slots | 158.94 | 29.96 | 14.04 |
 
-At 32k the eight full visits drop from 32,768 keys each to the 125 selected
-pages (8,000 keys), which is 2.9 ms of the 11.2 ms the attention phase costs
-there; the 40 sliding visits keep their exact 1024-key window and the page scan
-is small at this context, so the decode gain is 12%. At 128k the same selection
-reads 8,000 keys instead of 131,072 per full visit, the attention phase falls
-from 26.10 to 8.58 ms/token and decode rises from 19.50 to 28.98 tok/s, i.e. the
-128k decode target of 25 tok/s is met with margin. Prefill is unchanged to
-within measurement noise at every context, as it must be: paging only touches
-decode. What remains at 128k is the 40 sliding visits (a fixed ~1024-key window),
-the page scan over ~2048 pages and the MoE phase.
-
-| Context | exact tok/s | sparse tok/s | exact attention ms | sparse attention ms |
-| ---: | ---: | ---: | ---: | ---: |
-| 32,768 | 29.46 | 33.06 | 11.22 | 8.31 |
-| 65,536 | 24.70 | 29.98 | 15.89 | 8.76 |
-| 131,072 | 19.50 | 28.98 | 26.10 | 8.58 |
-
-That is the shape the design predicts: the exact path's attention grows with the
-context (11.2 / 15.9 / 26.1 ms), the paged path's stays flat (8.3 / 8.8 / 8.6 ms:
-8,000 selected keys, 40 fixed sliding windows and a page scan that grows from
-512 to 2,048 pages), so decode goes 29.5 -> 24.7 -> 19.5 tok/s exact against
-33.1 -> 30.0 -> 29.0 tok/s paged. The plateau costs 3.4 ms/token of attention at
-128k and 0.4 at 64k; below 32k paging is not worth it.
+At 128k the bounds ranking lifts decode from 23.57 to 29.96 tok/s and cuts the
+attention phase from 23.05 to 14.04 ms/token, with prefill unchanged to within
+noise (158.70 against 158.94 tok/s) and an expert arena three slots smaller (663
+against 670, the ~34 MiB the sketches cost at this context). The paged attention
+is dearer than the mean-key sketch's (14.04 against 8.58 ms/token in an earlier
+window) because the bounds scan reads 260 bytes per page and head instead of 144
+and evaluates two products per coordinate; the pairing against the exact arm
+measured in the same window is what the table compares.
