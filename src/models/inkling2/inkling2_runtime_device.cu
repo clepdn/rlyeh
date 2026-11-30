@@ -554,6 +554,7 @@ bool RuntimeDevice::configure_experts(const RuntimeWeights& w, const RuntimeOpti
         // copy, and promote() refuses a plan over it. The CPU workers stay off
         // (the runtime clears cpu_threads), because these are device pointers.
         std::memset(s.resident_host, 1, kTableEntries);
+        std::fill(s.active.begin(), s.active.end(), 1);
         s.totals.expert_cache_slots = 0;
         s.totals.expert_cache_bytes = s.totals.vram_expert_bytes;
         std::size_t free{}, capacity{};
