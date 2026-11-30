@@ -340,6 +340,9 @@ add_library(strata_inkling2_device STATIC
     # The cartridge layout, index and planner: host-only, so the model-free
     # tests and the packer share exactly the code a mount runs.
     src/models/inkling2/inkling2_cartridge.cpp
+    # Sparse page sketches and their host oracle, same ownership: the kernels
+    # that produce these bytes live in this target.
+    src/models/inkling2/inkling2_sparse.cpp
 )
 target_include_directories(strata_inkling2_device PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(STRATA_HAS_INKLING2_CUDA)
@@ -392,6 +395,26 @@ if(STRATA_HAS_INKLING2_CUDA)
         strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
     target_link_directories(strata-inkling2-kv4-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
     add_test(NAME strata-inkling2-kv4-device COMMAND strata-inkling2-kv4-device)
+
+    # Standalone check of opt-in sparse paging: the device page sketch, the
+    # page selection and paged attention against the host oracle in
+    # inkling2_sparse.hpp. Like the four-bit check it uses no tensor cores and
+    # also runs on the SM61 fallback build.
+    add_executable(strata-inkling2-sparse-device
+        tests/cuda/inkling2_sparse_device.cu
+        src/models/inkling2/inkling2_sparse.cpp
+        src/models/inkling2/inkling2_kv4.cpp
+    )
+    target_include_directories(strata-inkling2-sparse-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(strata-inkling2-sparse-device PROPERTIES
+        CUDA_ARCHITECTURES "${STRATA_INKLING2_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata-inkling2-sparse-device PRIVATE
+        strata_kernels "${CUDAToolkit_LIBRARY_DIR}/libcudart_static.a" dl rt Threads::Threads)
+    target_link_directories(strata-inkling2-sparse-device PRIVATE "${CUDAToolkit_LIBRARY_DIR}")
+    add_test(NAME strata-inkling2-sparse-device COMMAND strata-inkling2-sparse-device)
 endif()
 
 add_library(strata_app STATIC
@@ -631,6 +654,7 @@ if(BUILD_TESTING)
         tests/test_inkling2_attention.cpp
         tests/test_inkling2_kv4.cpp
         tests/test_inkling2_cartridge.cpp
+        tests/test_inkling2_sparse.cpp
         tests/test_inkling2_runtime.cpp
         tests/test_inkling2_prefill_span.cpp
         tests/test_inkling_runtime.cpp
@@ -699,6 +723,30 @@ if(BUILD_TESTING)
         set_tests_properties(strata-inkling2-long-${mode} PROPERTIES
             LABELS "inkling2-long" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${long_timeout})
     endforeach()
+
+    # Opt-in sparse paging of the eight full-attention visits
+    # (docs/models/inkling2-sparse.md): the same needle recall and prefill/decode
+    # benchmark with STRATA_INKLING2_SPARSE flipped between runs. `selftest`
+    # touches no CUDA, model or GGUF, so it also runs under the build wrapper;
+    # the real-model modes skip without a checkpoint. Deliberately serial: each
+    # one owns the device for minutes.
+    if(STRATA_HAS_INKLING2_CUDA)
+        add_executable(strata-inkling2-sparse-bench tests/inkling2_sparse_bench.cpp)
+        target_link_libraries(strata-inkling2-sparse-bench PRIVATE strata_core)
+        foreach(mode selftest needle-32k needle-100k bench-32k bench-64k bench-128k)
+            add_test(NAME strata-inkling2-sparse-${mode}
+                COMMAND strata-inkling2-sparse-bench ${mode})
+            if(mode STREQUAL "selftest")
+                set(sparse_timeout 600)
+            else()
+                # 128k prefill plus 32 decode tokens; the expert cache makes
+                # this minutes-to-hours, never a default-suite cost.
+                set(sparse_timeout 43200)
+            endif()
+            set_tests_properties(strata-inkling2-sparse-${mode} PROPERTIES
+                LABELS "inkling2-sparse" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT ${sparse_timeout})
+        endforeach()
+    endif()
 
     add_executable(strata-router-test-child tests/router_test_child.cpp)
     add_test(

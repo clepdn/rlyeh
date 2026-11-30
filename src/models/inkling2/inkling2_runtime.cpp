@@ -3,6 +3,7 @@
 #include "inkling2_cpu_workers.hpp"
 #include "inkling2_runtime_device.hpp"
 #include "strata/models/inkling2/inkling2_prefill_span.hpp"
+#include "strata/models/inkling2/inkling2_sparse.hpp"
 #include "strata/engine/expert_frequency.hpp"
 #include "strata/models/inkling2/inkling2_checkpoint.hpp"
 
@@ -251,7 +252,9 @@ bool apply_environment(RuntimeOptions& o, std::string& error) {
            flag("STRATA_INKLING2_GROUPED_PREFILL", o.grouped_prefill) &&
            flag("STRATA_INKLING2_PRELOAD", o.preload_experts) &&
            count("STRATA_INKLING2_PREFILL_SPAN", o.prefill_span, 65535) &&
-           flag("STRATA_INKLING2_KV4", o.kv4);
+           count("STRATA_INKLING2_SPARSE_TOPK", o.sparse_top_pages, kSparseMaxTopPages) &&
+           flag("STRATA_INKLING2_KV4", o.kv4) &&
+           flag("STRATA_INKLING2_SPARSE", o.sparse);
 }
 
 std::vector<ExpertLayerSpec> expert_layers(const RuntimeWeights& w) {

@@ -60,6 +60,17 @@ struct RuntimeOptions {
     // exact FP16, in every sequence and in prompt-boundary snapshots too.
     // Default off: exact FP16 KV.
     bool kv4{false};
+    // Sparse paging of the eight full-attention visits at decode
+    // (docs/models/inkling2-sparse.md): a generated token reads only the pages
+    // whose low-bit key sketch matches its query, plus a sink page and a recent
+    // window, instead of the whole context. Prefill, the 40 sliding visits and
+    // prompt-boundary snapshots are unchanged. Default off; the exact path is
+    // bit-identical when it is off.
+    bool sparse{false};
+    // Selected pages per decode row and KV head, always-on pages included.
+    // 0 selects the runtime's default (kSparseTopPages, 125); the limit is
+    // kSparseMaxTopPages (256), which trades decode time for context coverage.
+    std::uint32_t sparse_top_pages{0};
 };
 
 struct RuntimeProfile {
