@@ -183,21 +183,35 @@ one counter write and the rejected rows are simply never read again.
 | --- | --- | --- |
 | Attention KV rings (48 visits) | `position % slots` | none: rows past the kept position are never attended and are overwritten by the next forward |
 | KV4 ring (opt-in) | same | same |
-| Short-conv history (k/v/post, per visit) | `position & 3` | none |
-| FFN post-conv history (per visit) | `position & 3` | none |
+| Short-conv history (k/v/post, per visit) | `position & 15` | none |
+| FFN post-conv history (per visit) | `position & 15` | none |
 | Attention position counters | exact | set to `p+k+1` |
 | Runtime `slot_position` | exact | set to `p+k+1` |
 | Loop controllers, residual bank | forward-local scratch | none |
 
 The short-conv and FFN histories are shift registers today
 (`[channel][3]`, shifted per token), which is why the runtime cannot rewind at
-all. This work makes them 4-slot rings indexed by the absolute position: `q`
-reads the taps of `q-1, q-2, q-3` from slots `(q-i) & 3` (a position `< 0` reads
-zero, which is what a fresh sequence has) and writes `q & 3`. The conv itself is
-the same four-tap FMA in the same order, so single-token forwards keep their
-bits - the existing goldens are the check. `4` slots suffice: a forward of `k`
-rows writes positions `p..p+k-1` and a row's taps are at most 3 positions back,
-so 4 distinct slots cover it for any `k`.
+all. This work makes them 16-slot rings indexed by the absolute position: `q`
+reads the taps of `q-1, q-2, q-3` from slots `(q-i) & 15` (a position `< 0`
+reads zero, which is what a fresh sequence has) and writes `q & 15`. The conv
+itself is the same four-tap FMA in the same order, so single-token forwards keep
+their bits - the existing goldens are the check.
+
+**The ring must be wider than a verify, not just wider than a block's own
+reads.** A first cut used 4 slots on the argument that a forward of `k` rows
+writes `p..p+k-1` and a row reads at most 3 positions back, so 4 distinct slots
+cover any `k`. That is true *inside* one forward and wrong *across* a rewind: the
+verify writes up to 8 positions and keeps only a prefix, and a rejected row at
+`q` writes the slot of `q-16`, i.e. `q, q-4, q-8, q-12` share it. With 4 slots,
+rejecting the rows at `p+1, p+2` (what a width-2 block does whenever it lands
+nothing) overwrote the taps of `p-3, p-2`, which the very next forward's
+convolution reads. The result was a wrong residual from the first token after the
+block on: small enough to leave the argmax alone for tens of tokens and then flip
+a near-tie, which is exactly the shape of the gate's 65/96 and 41/96 failures at
+contexts and prompts where nothing rewinds (rows past the kept prefix are never
+attended, and the sliding KV ring is `window + chunk - 1` wide, so only the conv
+rings were exposed). 16 slots cover 8 written rows plus the 3 a convolution reads
+back, and a power of two keeps the index a mask.
 
 Rollback also has to work with the prompt-boundary snapshot: a restore puts the
 position back and the rings are position-addressed, so the restored state is
@@ -382,7 +396,45 @@ Still open:
 
 # Handoff notes
 
-(none: the notes above replace the previous round's.)
+## Round 4 (lead-mtp4): the drafter's taps were read at the wrong pitch
+
+The tap buffer is `[5][page][hidden]` on the device, where `page` is the prefill
+page the buffer was sized for (`RuntimeDevice::rows` = `max(prefill_span,
+chunk)`). Its *slot* pitch is therefore `page * hidden` for every forward, while
+`Inkling2Runtime::tap_stride()` returned `last_tap_rows * hidden` — the row count
+of the forward that had just run. Those two agree only when the last forward
+filled a whole page:
+
+- a one-token append leaves `tap_stride() == hidden`, so tap 1 of the row was
+  read a `hidden` past tap 0 — i.e. inside slot 0, at the *embedding* rows of the
+  next few tokens, not at the residual taps. `compute_f_rnn` therefore mixed four
+  unrelated vectors, and `write_context` projected them into the context ring.
+  With 1024-token prefill pages and a 1024-token prompt that is why the first
+  block of a turn proposed garbage (`drafts 1 11` against the target's `220 92`)
+  even though the device block matches the reference 7/7 with taps it built
+  itself: the block's arithmetic was never wrong, its conditioning was.
+- a short tail page (`count < page`) had the same fault inside the prefill.
+
+`tap_stride()` is now the buffer's slot pitch (`tap_rows() * hidden`), and
+`tap_last_rows()` reports the rows the last forward wrote, so the tap row of the
+last committed position is `tap_last_rows() - 1`. The runtime test that checks
+the embedding tap ("the embedding tap equals the anchor embedding") asserts both
+numbers and reads slot 4 at `4 * tap_stride()`, so the contract is checked, not
+just used.
+
+Two more conditioning faults in the same loop:
+
+- the plain-append branch (draft width 0, i.e. every probe's and every
+  backed-off step's token) never wrote its context row, so after any run of plain
+  appends the drafter's ring had holes and every later block attended to a stale
+  suffix. It writes the row now.
+- a reused runtime state (the live sequence by exact extension, or a snapshot
+  restore) hands the drafter a prefix whose rows an *earlier* request wrote. The
+  rows are a function of the taps of a forward that is over, so nothing can
+  rebuild a missing one: `DrafterLedger` records the tokens the ring holds, and
+  both reuse paths are taken only when it covers the reused prefix. An agent
+  client that rewrites its prompt tail now gets a full prefill (correct, slower)
+  instead of a block conditioned on another prompt's rows.
 
 ### Running the drafter's device tests off megatron
 
